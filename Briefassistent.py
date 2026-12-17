@@ -20,7 +20,7 @@ except ImportError:
 APP_NAME = "BriefAssistent"
 BOOTSTRAP_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "bootstrap.json"
 DEFAULT_LOG_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "pc.log"
-ICON_FILENAME = "piepmatz.png"
+ICO_ICON_FILENAME = "piepmatz_button.ico"
 
 
 def resource_path(relative_name: str) -> Path:
@@ -356,15 +356,15 @@ class WordEngine:
 
 
 class SetupDialog(tk.Toplevel):
-    def __init__(self, parent, title: str, reason: str, current_db: str, current_tpl: str, app_icon=None):
+    def __init__(self, parent, title: str, reason: str, current_db: str, current_tpl: str, ico_path: Path | None = None):
         super().__init__(parent)
         self.title(title)
         self.resizable(False, False)
         self.result = None
 
-        if app_icon:
+        if ico_path and ico_path.exists():
             try:
-                self.iconphoto(True, app_icon)
+                self.iconbitmap(default=str(ico_path))
             except Exception:
                 pass
 
@@ -454,14 +454,12 @@ class BriefAssistentApp(tk.Tk):
         self.geometry("920x700")
         self.minsize(820, 620)
 
-        self.app_icon = None
-        icon_file = resource_path(ICON_FILENAME)
-        if icon_file.exists():
+        self.ico_file = resource_path(ICO_ICON_FILENAME)
+        if self.ico_file.exists():
             try:
-                self.app_icon = tk.PhotoImage(file=str(icon_file))
-                self.iconphoto(True, self.app_icon)
+                self.iconbitmap(default=str(self.ico_file))
             except Exception as exc:
-                write_log("WARN", f"Icon konnte nicht geladen werden ({icon_file}): {exc}")
+                write_log("WARN", f"ICO-Icon konnte nicht geladen werden ({self.ico_file}): {exc}")
 
         self.db_path: Path | None = None
         self.tpl_path: Path | None = None
@@ -510,7 +508,7 @@ class BriefAssistentApp(tk.Tk):
                 )
 
         self.withdraw()
-        dlg = SetupDialog(self, "Erst- / Nachkonfiguration", reason, db_str, tpl_str, app_icon=self.app_icon)
+        dlg = SetupDialog(self, "Erst- / Nachkonfiguration", reason, db_str, tpl_str, ico_path=self.ico_file)
         self.wait_window(dlg)
         if dlg.result is None:
             return False
