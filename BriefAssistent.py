@@ -351,7 +351,6 @@ def send_outlook_template_mail(
         html_body = mail.HTMLBody or ""
         text_body = mail.Body or ""
 
-        # Erst bm_Text ersetzen (falls im Textkörper selbst z. B. [bm_neuerPreis] steht, wird es direkt danach ersetzt!)
         ordered_keys = ["bm_Text"] + [k for k in base_placeholders if k != "bm_Text"]
 
         replaced_text_in_html = False
@@ -553,12 +552,15 @@ class WordEngine:
                 if shp.Height > max_h:
                     shp.Height = max_h
             else:
-                rng.InsertFile(
-                    FileName=str(att),
-                    ConfirmConversions=False,
-                    Link=False,
-                    Attachment=False,
-                )
+                try:
+                    rng.InsertFile(
+                        FileName=str(att),
+                        ConfirmConversions=False,
+                        Link=False,
+                        Attachment=False,
+                    )
+                except Exception as exc:
+                    write_log("WARN", f"Anlage konnte nicht in Word eingefügt werden ({att.name}): {exc}")
 
         if doc.Sections.Count > brief_sections:
             for s_idx in range(brief_sections + 1, doc.Sections.Count + 1):
@@ -1380,7 +1382,7 @@ class DokuDingsApp(tk.Tk):
                     if word_ctx is not None:
                         word_ctx.generate_letter(
                             data=d,
-                            attachments=self.attachments if not need_mail else [],
+                            attachments=self.attachments,
                             number_attachments=self.v_num_anhang.get(),
                             center_attachments=self.v_center_anhang.get(),
                             pdf_output=pdf_path,
