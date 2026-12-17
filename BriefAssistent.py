@@ -311,8 +311,7 @@ class WordEngine:
             r_bm.Text = clean_txt
             doc.Bookmarks.Add(Name=bm_name, Range=r_bm)
 
-    def _compact_attachment_section(self, sec) -> None:
-        # Kompaktes Layout (ca. 1,0 cm Ränder, 0,5 cm Kopf-/Fußabstand) nur für diesen Abschnitt
+    def _compact_attachment_section(self, sec, center_vertical: bool = False) -> None:
         try:
             ps = sec.PageSetup
             ps.TopMargin = 28.35
@@ -321,6 +320,7 @@ class WordEngine:
             ps.RightMargin = 28.35
             ps.HeaderDistance = 14.2
             ps.FooterDistance = 14.2
+            ps.VerticalAlignment = 1 if center_vertical else 0
         except Exception:
             pass
 
@@ -332,7 +332,7 @@ class WordEngine:
         except Exception:
             pass
 
-    def _attach_files(self, doc, attachments: list[Path], number_attachments: bool) -> None:
+    def _attach_files(self, doc, attachments: list[Path], number_attachments: bool, center_vertical: bool = False) -> None:
         brief_sections = doc.Sections.Count
 
         for att in attachments:
@@ -347,7 +347,7 @@ class WordEngine:
             rng.InsertBreak(2)
 
             att_sec = doc.Sections(doc.Sections.Count)
-            self._compact_attachment_section(att_sec)
+            self._compact_attachment_section(att_sec, center_vertical=center_vertical)
 
             max_w = att_sec.PageSetup.PageWidth - att_sec.PageSetup.LeftMargin - att_sec.PageSetup.RightMargin
             max_h = att_sec.PageSetup.PageHeight - att_sec.PageSetup.TopMargin - att_sec.PageSetup.BottomMargin - 12
@@ -373,7 +373,7 @@ class WordEngine:
                     Link=False,
                     Attachment=False,
                 )
-                self._compact_attachment_section(att_sec)
+                self._compact_attachment_section(att_sec, center_vertical=center_vertical)
 
         if not number_attachments and doc.Sections.Count > brief_sections:
             for s_idx in range(brief_sections + 1, doc.Sections.Count + 1):
@@ -401,6 +401,7 @@ class WordEngine:
         data: dict,
         attachments: list[Path],
         number_attachments: bool,
+        center_attachments: bool = False,
         pdf_output: Path | None = None,
         print_job: bool = False,
         send_mail: bool = False,
@@ -414,7 +415,12 @@ class WordEngine:
                 self._set_placeholder(doc, key, val)
 
             if attachments:
-                self._attach_files(doc, attachments, number_attachments)
+                self._attach_files(
+                    doc,
+                    attachments,
+                    number_attachments,
+                    center_vertical=center_attachments,
+                )
 
             if pdf_output is not None:
                 pdf_output.parent.mkdir(parents=True, exist_ok=True)
@@ -536,8 +542,8 @@ class BriefAssistentApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Brief- & Serienbrief-Assistent v1.0")
-        self.geometry("920x700")
-        self.minsize(820, 620)
+        self.geometry("960x720")
+        self.minsize(840, 640)
 
         self.ico_file = resource_path(ICO_ICON_FILENAME)
         if self.ico_file.exists():
@@ -550,7 +556,10 @@ class BriefAssistentApp(tk.Tk):
         self.tpl_path: Path | None = None
         self.db: MeDatabase | None = None
         self.records: list[dict] = []
+        self.selected_indices: set[int] = set()
         self.attachments: list[Path] = []
+        self._is_running = False
+        self._stop_requested = False
 
         if not self._ensure_configuration():
             self.destroy()
@@ -627,12 +636,24 @@ class BriefAssistentApp(tk.Tk):
 
         footer = ttk.Frame(self, padding=(10, 4, 10, 10))
         footer.pack(fill="x")
+
+        status_box = ttk.Frame(footer)
+        status_box.pack(side="left", fill="x", expand=True, padx=(0, 12))
+
         self.var_status = tk.StringVar(value="Bereit.")
-        ttk.Label(footer, textvariable=self.var_status).pack(side="left")
-        ttk.Button(footer, text="Einstellungen speichern", command=self._save_settings_from_ui).pack(
-            side="right", padx=(6, 0)
-        )
-        ttk.Button(footer, text="PDF / Druck erzeugen", command=self._run_generation).pack(side="right")
+        ttk.Label(status_box, textvariable=self.var_status).pack(anchor="w")
+
+        self.progress = ttk.Progressbar(status_box, mode="determinate", length=280)
+        self.progress.pack(anchor="w", pady=(3, 0))
+
+        self.btn_stop = ttk.Button(footer, text="Stopp", command=self._request_stop, state="disabled")
+        self.btn_stop.pack(side="right", padx=(6, 0))
+
+        self.btn_save = ttk.Button(footer, text="Einstellungen speichern", command=self._save_settings_from_ui)
+        self.btn_save.pack(side="right", padx=(6, 0))
+
+        self.btn_run = ttk.Button(footer, text="PDF / Druck erzeugen", command=self._run_generation)
+        self.btn_run.pack(side="right")
 
     def _build_tab_einzel(self) -> None:
         f = self.tab_einzel
@@ -671,7 +692,7 @@ class BriefAssistentApp(tk.Tk):
     def _build_tab_serie(self) -> None:
         f = self.tab_serie
         f.columnconfigure(1, weight=1)
-        f.rowconfigure(2, weight=1)
+        f.rowconfigure(3, weight=1)
 
         self.v_use_serie = tk.BooleanVar(value=False)
         self.v_import_file = tk.StringVar()
@@ -684,10 +705,72 @@ class BriefAssistentApp(tk.Tk):
         ttk.Entry(f, textvariable=self.v_import_file).grid(row=1, column=1, sticky="ew")
         ttk.Button(f, text="Importieren...", command=self._browse_import_file).grid(row=1, column=2, padx=(6, 0))
 
-        self.tree = ttk.Treeview(f, show="headings", height=14)
-        self.tree.grid(row=2, column=0, columnspan=3, sticky="nsew", pady=(10, 4))
+        sel_bar = ttk.Frame(f)
+        sel_bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 4))
+        ttk.Button(sel_bar, text="Alle an", command=self._select_all_records).pack(side="left", padx=(0, 6))
+        ttk.Button(sel_bar, text="Alle aus", command=self._deselect_all_records).pack(side="left", padx=(0, 12))
+        ttk.Label(sel_bar, text="Klick auf eine Zeile schaltet ☑ / ☐ um.").pack(side="left")
+
+        tree_wrap = ttk.Frame(f)
+        tree_wrap.grid(row=3, column=0, columnspan=3, sticky="nsew")
+        tree_wrap.columnconfigure(0, weight=1)
+        tree_wrap.rowconfigure(0, weight=1)
+
+        self.tree = ttk.Treeview(tree_wrap, show="tree headings", height=13)
+        self.tree.heading("#0", text="Aktiv")
+        self.tree.column("#0", width=56, minwidth=56, stretch=False, anchor="center")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+
+        ysb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
+
         self.var_rec_count = tk.StringVar(value="Keine Datensätze geladen.")
-        ttk.Label(f, textvariable=self.var_rec_count).grid(row=3, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, textvariable=self.var_rec_count).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+    def _update_rec_count_label(self) -> None:
+        if not self.records:
+            self.var_rec_count.set("Keine Datensätze geladen.")
+            return
+        self.var_rec_count.set(
+            f"{len(self.selected_indices)} von {len(self.records)} Datensätzen für den Versand ausgewählt."
+        )
+
+    def _on_tree_click(self, event) -> None:
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            return
+        try:
+            idx = int(row_id)
+        except ValueError:
+            return
+        if idx in self.selected_indices:
+            self.selected_indices.remove(idx)
+            self.tree.item(row_id, text="☐")
+        else:
+            self.selected_indices.add(idx)
+            self.tree.item(row_id, text="☑")
+        self._update_rec_count_label()
+
+    def _select_all_records(self) -> None:
+        if not self.records:
+            return
+        self.selected_indices = set(range(len(self.records)))
+        for idx in range(len(self.records)):
+            self.tree.item(str(idx), text="☑")
+        self._update_rec_count_label()
+
+    def _deselect_all_records(self) -> None:
+        if not self.records:
+            return
+        self.selected_indices.clear()
+        for idx in range(len(self.records)):
+            self.tree.item(str(idx), text="☐")
+        self._update_rec_count_label()
 
     def _build_tab_anhang(self) -> None:
         f = self.tab_anhang
@@ -706,20 +789,27 @@ class BriefAssistentApp(tk.Tk):
 
         self.v_num_anhang = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="Anlagen mitnummerieren (Kopf-/Fußzeile behalten)", variable=self.v_num_anhang).grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(6, 12)
+            row=2, column=0, columnspan=3, sticky="w", pady=(6, 2)
         )
+
+        self.v_center_anhang = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            f,
+            text="Anlagen vertikal mittig ausrichten (PageSetup.VerticalAlignment)",
+            variable=self.v_center_anhang,
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
         self.v_out_pdf = tk.BooleanVar(value=True)
         self.v_out_print = tk.BooleanVar(value=False)
         self.v_out_mail = tk.BooleanVar(value=False)
         self.v_pdf_dir = tk.StringVar()
 
-        ttk.Label(f, text="PDF-Exportordner:").grid(row=3, column=0, sticky="w", padx=(0, 8))
-        ttk.Entry(f, textvariable=self.v_pdf_dir).grid(row=3, column=1, sticky="ew")
-        ttk.Button(f, text="Wählen...", command=self._browse_pdf_dir).grid(row=3, column=2, padx=(6, 0))
+        ttk.Label(f, text="PDF-Exportordner:").grid(row=4, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(f, textvariable=self.v_pdf_dir).grid(row=4, column=1, sticky="ew")
+        ttk.Button(f, text="Wählen...", command=self._browse_pdf_dir).grid(row=4, column=2, padx=(6, 0))
 
         opts = ttk.Frame(f)
-        opts.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        opts.grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Checkbutton(opts, text="Als PDF speichern", variable=self.v_out_pdf).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(opts, text="Direkt drucken", variable=self.v_out_print).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(opts, text="In Outlook öffnen (mit PDF)", variable=self.v_out_mail).pack(side="left")
@@ -789,9 +879,10 @@ class BriefAssistentApp(tk.Tk):
         self.v_import_file.set(p)
         try:
             self.records = read_records(Path(p))
+            self.selected_indices = set(range(len(self.records)))
             self._populate_tree()
             self.v_use_serie.set(True)
-            self.var_rec_count.set(f"{len(self.records)} Datensätze geladen.")
+            self._update_rec_count_label()
             write_log("INFO", f"{len(self.records)} Datensätze importiert aus {p}")
         except Exception as exc:
             messagebox.showerror("Import-Fehler", str(exc))
@@ -800,14 +891,18 @@ class BriefAssistentApp(tk.Tk):
     def _populate_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         if not self.records:
+            self.tree["columns"] = []
             return
         cols = list(self.records[0].keys())
         self.tree["columns"] = cols
+        self.tree.heading("#0", text="Aktiv")
+        self.tree.column("#0", width=56, minwidth=56, stretch=False, anchor="center")
         for c in cols:
             self.tree.heading(c, text=c)
-            self.tree.column(c, width=120, anchor="w")
-        for rec in self.records:
-            self.tree.insert("", "end", values=[rec.get(c, "") for c in cols])
+            self.tree.column(c, width=125, anchor="w")
+        for idx, rec in enumerate(self.records):
+            mark = "☑" if idx in self.selected_indices else "☐"
+            self.tree.insert("", "end", iid=str(idx), text=mark, values=[rec.get(c, "") for c in cols])
 
     def _add_attachment(self) -> None:
         init_dir = self.v_dir_anhang.get() or str(Path.home())
@@ -839,6 +934,8 @@ class BriefAssistentApp(tk.Tk):
         self.v_dir_import.set(cfg.get("dir_import", ""))
         self.v_dir_anhang.set(cfg.get("dir_anhang", ""))
         self.v_pdf_dir.set(cfg.get("dir_pdf", ""))
+        self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
+        self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
 
     def _save_settings_from_ui(self) -> None:
         if not self.db_path or not self.db_path.parent.exists():
@@ -857,12 +954,24 @@ class BriefAssistentApp(tk.Tk):
                 "dir_import": self.v_dir_import.get(),
                 "dir_anhang": self.v_dir_anhang.get(),
                 "dir_pdf": self.v_pdf_dir.get(),
+                "num_anhang": "1" if self.v_num_anhang.get() else "0",
+                "center_anhang": "1" if self.v_center_anhang.get() else "0",
             }
         )
         self.var_status.set("Einstellungen in me.db gespeichert.")
         write_log("INFO", "Persönliche Einstellungen in me.db gespeichert.")
 
+    def _request_stop(self) -> None:
+        if self._is_running:
+            self._stop_requested = True
+            self.btn_stop.configure(state="disabled")
+            self.var_status.set("Stopp angefordert – breche nach aktuellem Brief ab...")
+            write_log("INFO", "Abbruch durch Benutzer angefordert.")
+
     def _run_generation(self) -> None:
+        if self._is_running:
+            return
+
         if not self.tpl_path or not self.tpl_path.exists():
             if not self._ensure_configuration(
                 force_dialog=True, reason="vorlage.docm ist nicht erreichbar. Bitte Pfad aktualisieren:"
@@ -902,7 +1011,11 @@ class BriefAssistentApp(tk.Tk):
             if not self.records:
                 messagebox.showwarning("Keine Daten", "Im Serienbrief-Modus bitte zuerst eine CSV/Excel-Datei laden.")
                 return
-            for rec in self.records:
+            chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
+            if not chosen:
+                messagebox.showwarning("Keine Auswahl", "Bitte mindestens einen Datensatz ankreuzen (☑).")
+                return
+            for rec in chosen:
                 d = dict(base_data)
                 d["bm_Anschrift"] = build_address_block(rec)
                 d["bm_Anrede"] = build_salutation(rec)
@@ -923,18 +1036,33 @@ class BriefAssistentApp(tk.Tk):
             label = self.v_firma.get().strip() or self.v_person.get().strip() or "Einzelbrief"
             jobs.append((label, d, self.v_mail_to.get().strip()))
 
+        self._is_running = True
+        self._stop_requested = False
+        self.progress.configure(maximum=len(jobs), value=0)
+        self.btn_run.configure(state="disabled")
+        self.btn_save.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+
+        done_count = 0
+        cancelled = False
+
         try:
             with WordEngine(self.tpl_path) as engine:
                 for idx, (label, d, mail_to) in enumerate(jobs, start=1):
+                    if self._stop_requested:
+                        cancelled = True
+                        break
                     prefix = f"{idx:03d}_" if self.v_use_serie.get() else ""
                     fname = sanitize_filename(f"{prefix}{betreff}_{label}_{datum}") + ".pdf"
                     pdf_path = (pdf_dir / fname) if (pdf_dir and (self.v_out_pdf.get() or self.v_out_mail.get())) else None
                     self.var_status.set(f"Erzeuge {idx}/{len(jobs)}: {label} ...")
                     self.update_idletasks()
+
                     engine.generate_letter(
                         data=d,
                         attachments=self.attachments,
                         number_attachments=self.v_num_anhang.get(),
+                        center_attachments=self.v_center_anhang.get(),
                         pdf_output=pdf_path,
                         print_job=self.v_out_print.get(),
                         send_mail=self.v_out_mail.get(),
@@ -942,15 +1070,31 @@ class BriefAssistentApp(tk.Tk):
                         mail_subject=betreff,
                         mail_body=f"Sehr geehrte Damen und Herren,\n\nanbei erhalten Sie unser Schreiben vom {datum}.",
                     )
+                    done_count += 1
+                    self.progress.configure(value=done_count)
+                    self.update_idletasks()
                     write_log("INFO", f"Erzeugt ({idx}/{len(jobs)}): {pdf_path or label}")
-            self.var_status.set(f"Fertig: {len(jobs)} Brief(e) verarbeitet.")
-            messagebox.showinfo("Fertig", f"{len(jobs)} Brief(e) erfolgreich verarbeitet.")
+
+            if cancelled:
+                self.var_status.set(f"Gestoppt: {done_count} von {len(jobs)} Brief(en) erzeugt.")
+                messagebox.showinfo("Gestoppt", f"Vorgang gestoppt ({done_count} von {len(jobs)} Brief(en) erzeugt).")
+            else:
+                self.var_status.set(f"Fertig: {done_count} Brief(e) verarbeitet.")
+                messagebox.showinfo("Fertig", f"{done_count} Brief(e) erfolgreich verarbeitet.")
         except Exception as exc:
             write_log("ERROR", f"Ausführung fehlgeschlagen: {exc}")
             self.var_status.set("Fehler aufgetreten (Details in pc.log).")
             messagebox.showerror("Fehler", str(exc))
+        finally:
+            self._is_running = False
+            self._stop_requested = False
+            self.btn_stop.configure(state="disabled")
+            self.btn_run.configure(state="normal")
+            self.btn_save.configure(state="normal")
 
     def _on_close(self) -> None:
+        if self._is_running:
+            self._stop_requested = True
         try:
             self._save_settings_from_ui()
         except Exception:
