@@ -25,10 +25,10 @@ jobs:
 
       - name: Build Executable with PyInstaller
         run: |
-          pyinstaller --noconfirm --onedir --noconsole --name "BriefAssistent" BriefAssistent.py
+          pyinstaller --noconfirm --onefile --noconsole --collect-all pywin32 --collect-all win32com --add-data "piepmatz.png;." --name "BriefAssistent" BriefAssistent.py
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BriefAssistent-EXE
-          path: dist/BriefAssistent/
+          name: BriefAssistent-Portable
+          path: dist/BriefAssistent.exe
