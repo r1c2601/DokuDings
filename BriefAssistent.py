@@ -1,5 +1,6 @@
 import csv
 import datetime
+import html
 import json
 import os
 import re
@@ -21,6 +22,7 @@ APP_NAME = "DokuDings"
 BOOTSTRAP_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "bootstrap.json"
 DEFAULT_LOG_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "pc.log"
 ICO_ICON_FILENAME = "piepmatz_button.ico"
+MAIL_TEMPLATE_FILENAME = "mailvorlage.oft"
 
 
 def resource_path(relative_name: str) -> Path:
@@ -217,6 +219,78 @@ def build_salutation(rec: dict) -> str:
     return "Sehr geehrte Damen und Herren,"
 
 
+def send_outlook_template_mail(
+    template_oft: Path,
+    mail_to: str,
+    subject: str,
+    placeholders: dict[str, str],
+    attachments: list[Path],
+) -> None:
+    if not HAS_WIN32:
+        raise RuntimeError("pywin32 ist nicht installiert.")
+    if not template_oft.exists():
+        raise FileNotFoundError(
+            f"Outlook-Vorlage nicht gefunden: {template_oft}\n"
+            f"Bitte '{MAIL_TEMPLATE_FILENAME}' im Ordner von me.db ablegen."
+        )
+    if not mail_to or not mail_to.strip():
+        raise ValueError("Keine Empfänger-E-Mail-Adresse angegeben.")
+
+    outlook = win32com.client.Dispatch("Outlook.Application")
+    mail = None
+    try:
+        mail = outlook.CreateItemFromTemplate(str(template_oft))
+        mail.To = mail_to.strip()
+        if subject:
+            mail.Subject = subject
+
+        html_body = mail.HTMLBody or ""
+        text_body = mail.Body or ""
+
+        replaced_text_in_html = False
+        for key, val in placeholders.items():
+            needle = f"[{key}]"
+            norm_txt = (val or "").replace("\r\n", "\n").replace("\r", "\n")
+            html_val = "<br>".join(html.escape(line) for line in norm_txt.split("\n"))
+            if needle in html_body:
+                html_body = html_body.replace(needle, html_val)
+                if key == "bm_Text":
+                    replaced_text_in_html = True
+            if needle in text_body:
+                text_body = text_body.replace(needle, norm_txt)
+
+        if html_body:
+            if not replaced_text_in_html and placeholders.get("bm_Text"):
+                norm_txt = placeholders["bm_Text"].replace("\r\n", "\n").replace("\r", "\n")
+                intro_html = "<p>" + "<br>".join(html.escape(line) for line in norm_txt.split("\n")) + "</p>"
+                lower_html = html_body.lower()
+                body_pos = lower_html.find("<body")
+                if body_pos != -1:
+                    gt_pos = html_body.find(">", body_pos)
+                    if gt_pos != -1:
+                        html_body = html_body[: gt_pos + 1] + intro_html + html_body[gt_pos + 1 :]
+                    else:
+                        html_body = intro_html + html_body
+                else:
+                    html_body = intro_html + html_body
+            mail.HTMLBody = html_body
+        else:
+            norm_txt = (placeholders.get("bm_Text") or "").replace("\r\n", "\n").replace("\r", "\n")
+            if norm_txt and f"[bm_Text]" not in (mail.Body or ""):
+                mail.Body = f"{norm_txt}\n\n{text_body}".strip()
+            else:
+                mail.Body = text_body
+
+        for att in attachments:
+            if att and att.exists():
+                mail.Attachments.Add(str(att))
+
+        mail.Send()
+    finally:
+        mail = None
+        outlook = None
+
+
 class WordEngine:
     def __init__(self, template_path: Path):
         self.template_path = template_path
@@ -408,10 +482,6 @@ class WordEngine:
         center_attachments: bool = False,
         pdf_output: Path | None = None,
         print_job: bool = False,
-        send_mail: bool = False,
-        mail_to: str = "",
-        mail_subject: str = "",
-        mail_body: str = "",
     ) -> None:
         doc = self.word.Documents.Add(Template=str(self.template_path))
         try:
@@ -437,15 +507,6 @@ class WordEngine:
 
             if print_job:
                 doc.PrintOut(Background=False)
-
-            if send_mail and mail_to and pdf_output is not None and pdf_output.exists():
-                outlook = win32com.client.Dispatch("Outlook.Application")
-                mail = outlook.CreateItem(0)
-                mail.To = mail_to
-                mail.Subject = mail_subject
-                mail.Body = mail_body
-                mail.Attachments.Add(str(pdf_output))
-                mail.Display(False)
         finally:
             doc.Close(SaveChanges=0)
 
@@ -656,7 +717,7 @@ class DokuDingsApp(tk.Tk):
         self.btn_save = ttk.Button(footer, text="Einstellungen speichern", command=self._save_settings_from_ui)
         self.btn_save.pack(side="right", padx=(6, 0))
 
-        self.btn_run = ttk.Button(footer, text="PDF / Druck erzeugen", command=self._run_generation)
+        self.btn_run = ttk.Button(footer, text="PDF / Druck / Mail starten", command=self._run_generation)
         self.btn_run.pack(side="right")
 
     def _build_tab_einzel(self) -> None:
@@ -688,7 +749,7 @@ class DokuDingsApp(tk.Tk):
             ttk.Label(f, text=label).grid(row=row_idx, column=0, sticky="w", pady=3, padx=(0, 8))
             ttk.Entry(f, textvariable=var).grid(row=row_idx, column=1, sticky="ew", pady=3)
 
-        ttk.Label(f, text="Brieftext:").grid(row=len(fields), column=0, sticky="nw", pady=(6, 3))
+        ttk.Label(f, text="Brieftext / Mailtext:").grid(row=len(fields), column=0, sticky="nw", pady=(6, 3))
         self.txt_body = scrolledtext.ScrolledText(f, height=12, wrap="word")
         self.txt_body.grid(row=len(fields), column=1, sticky="nsew", pady=(6, 3))
         f.rowconfigure(len(fields), weight=1)
@@ -816,7 +877,16 @@ class DokuDingsApp(tk.Tk):
         opts.grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Checkbutton(opts, text="Als PDF speichern", variable=self.v_out_pdf).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(opts, text="Direkt drucken", variable=self.v_out_print).pack(side="left", padx=(0, 16))
-        ttk.Checkbutton(opts, text="In Outlook öffnen (mit PDF)", variable=self.v_out_mail).pack(side="left")
+        ttk.Checkbutton(
+            opts, text="Direkt per Outlook senden (aus mailvorlage.oft)", variable=self.v_out_mail
+        ).pack(side="left")
+
+        mail_tpl_path = (self.db_path.parent / MAIL_TEMPLATE_FILENAME) if self.db_path else Path(MAIL_TEMPLATE_FILENAME)
+        ttk.Label(
+            f,
+            text=f"Mailvorlage erwartet unter: {mail_tpl_path}",
+            foreground="#555555",
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
     def _build_tab_cfg(self) -> None:
         f = self.tab_cfg
@@ -983,26 +1053,37 @@ class DokuDingsApp(tk.Tk):
         if self._is_running:
             self._stop_requested = True
             self.btn_stop.configure(state="disabled")
-            self.var_status.set("Stopp angefordert – breche nach aktuellem Brief ab...")
+            self.var_status.set("Stopp angefordert – breche nach aktuellem Durchlauf ab...")
             write_log("INFO", "Abbruch durch Benutzer angefordert.")
 
     def _run_generation(self) -> None:
         if self._is_running:
             return
 
-        if not self.tpl_path or not self.tpl_path.exists():
+        need_word = self.v_out_pdf.get() or self.v_out_print.get()
+        need_mail = self.v_out_mail.get()
+
+        if not need_word and not need_mail:
+            messagebox.showwarning("Keine Ausgabe", "Bitte PDF, Druck oder Outlook-Versand auswählen.")
+            return
+
+        if need_word and (not self.tpl_path or not self.tpl_path.exists()):
             if not self._ensure_configuration(
                 force_dialog=True, reason="vorlage.docm ist nicht erreichbar. Bitte Pfad aktualisieren:"
             ):
                 return
 
-        if not self.v_out_pdf.get() and not self.v_out_print.get() and not self.v_out_mail.get():
-            messagebox.showwarning("Keine Ausgabe", "Bitte PDF, Druck oder Outlook auswählen.")
+        pdf_dir = Path(self.v_pdf_dir.get().strip()) if self.v_pdf_dir.get().strip() else None
+        if self.v_out_pdf.get() and pdf_dir is None:
+            messagebox.showwarning("Kein Zielordner", "Bitte einen PDF-Exportordner auswählen.")
             return
 
-        pdf_dir = Path(self.v_pdf_dir.get().strip()) if self.v_pdf_dir.get().strip() else None
-        if (self.v_out_pdf.get() or self.v_out_mail.get()) and pdf_dir is None:
-            messagebox.showwarning("Kein Zielordner", "Bitte einen PDF-Exportordner auswählen.")
+        mail_tpl_path = (self.db_path.parent / MAIL_TEMPLATE_FILENAME) if self.db_path else None
+        if need_mail and (not mail_tpl_path or not mail_tpl_path.exists()):
+            messagebox.showwarning(
+                "Mailvorlage fehlt",
+                f"Die Datei '{MAIL_TEMPLATE_FILENAME}' wurde im Ordner von me.db nicht gefunden:\n{mail_tpl_path}",
+            )
             return
 
         self._save_settings_from_ui()
@@ -1065,40 +1146,54 @@ class DokuDingsApp(tk.Tk):
         cancelled = False
 
         try:
-            with WordEngine(self.tpl_path) as engine:
+            word_ctx = WordEngine(self.tpl_path) if need_word else None
+            if word_ctx is not None:
+                word_ctx.__enter__()
+            try:
                 for idx, (label, d, mail_to) in enumerate(jobs, start=1):
                     if self._stop_requested:
                         cancelled = True
                         break
                     prefix = f"{idx:03d}_" if self.v_use_serie.get() else ""
                     fname = sanitize_filename(f"{prefix}{betreff}_{label}_{datum}") + ".pdf"
-                    pdf_path = (pdf_dir / fname) if (pdf_dir and (self.v_out_pdf.get() or self.v_out_mail.get())) else None
-                    self.var_status.set(f"Erzeuge {idx}/{len(jobs)}: {label} ...")
+                    pdf_path = (pdf_dir / fname) if (pdf_dir and self.v_out_pdf.get()) else None
+                    self.var_status.set(f"Verarbeite {idx}/{len(jobs)}: {label} ...")
                     self.update_idletasks()
 
-                    engine.generate_letter(
-                        data=d,
-                        attachments=self.attachments,
-                        number_attachments=self.v_num_anhang.get(),
-                        center_attachments=self.v_center_anhang.get(),
-                        pdf_output=pdf_path,
-                        print_job=self.v_out_print.get(),
-                        send_mail=self.v_out_mail.get(),
-                        mail_to=mail_to,
-                        mail_subject=betreff,
-                        mail_body=f"Sehr geehrte Damen und Herren,\n\nanbei erhalten Sie unser Schreiben vom {datum}.",
-                    )
+                    if word_ctx is not None:
+                        word_ctx.generate_letter(
+                            data=d,
+                            attachments=self.attachments if not need_mail else [],
+                            number_attachments=self.v_num_anhang.get(),
+                            center_attachments=self.v_center_anhang.get(),
+                            pdf_output=pdf_path,
+                            print_job=self.v_out_print.get(),
+                        )
+
+                    if need_mail:
+                        mail_atts = list(self.attachments)
+                        send_outlook_template_mail(
+                            template_oft=mail_tpl_path,
+                            mail_to=mail_to,
+                            subject=betreff,
+                            placeholders=d,
+                            attachments=mail_atts,
+                        )
+
                     done_count += 1
                     self.progress.configure(value=done_count)
                     self.update_idletasks()
-                    write_log("INFO", f"Erzeugt ({idx}/{len(jobs)}): {pdf_path or label}")
+                    write_log("INFO", f"Verarbeitet ({idx}/{len(jobs)}): {pdf_path or label} | Mail={need_mail}")
+            finally:
+                if word_ctx is not None:
+                    word_ctx.__exit__(None, None, None)
 
             if cancelled:
-                self.var_status.set(f"Gestoppt: {done_count} von {len(jobs)} Brief(en) erzeugt.")
-                messagebox.showinfo("Gestoppt", f"Vorgang gestoppt ({done_count} von {len(jobs)} Brief(en) erzeugt).")
+                self.var_status.set(f"Gestoppt: {done_count} von {len(jobs)} Durchlauf/Durchläufen erledigt.")
+                messagebox.showinfo("Gestoppt", f"Vorgang gestoppt ({done_count} von {len(jobs)} erledigt).")
             else:
-                self.var_status.set(f"Fertig: {done_count} Brief(e) verarbeitet.")
-                messagebox.showinfo("Fertig", f"{done_count} Brief(e) erfolgreich verarbeitet.")
+                self.var_status.set(f"Fertig: {done_count} Eintrag/Einträge verarbeitet.")
+                messagebox.showinfo("Fertig", f"{done_count} Eintrag/Einträge erfolgreich verarbeitet.")
         except Exception as exc:
             write_log("ERROR", f"Ausführung fehlgeschlagen: {exc}")
             self.var_status.set("Fehler aufgetreten (Details in pc.log).")
