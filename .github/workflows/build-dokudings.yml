@@ -21,14 +21,14 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller pywin32 openpyxl
+          pip install pyinstaller pywin32
 
       - name: Build Executable with PyInstaller
         run: |
-          pyinstaller --noconfirm --onedir --collect-all pywin32 --collect-all win32com --name "BriefAssistent" BriefAssistent.py
+          pyinstaller --noconfirm --onedir --name "MiniTest" MiniTest.py
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BriefAssistent-EXE
-          path: dist/BriefAssistent/
+          name: MiniTest-EXE
+          path: dist/MiniTest/
