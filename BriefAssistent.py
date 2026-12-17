@@ -8,6 +8,8 @@ import sqlite3
 import sys
 import traceback
 import tkinter as tk
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -52,6 +54,71 @@ def load_bootstrap() -> dict:
 def save_bootstrap(data: dict) -> None:
     BOOTSTRAP_PATH.parent.mkdir(parents=True, exist_ok=True)
     BOOTSTRAP_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def read_text_from_file(file_path: Path) -> str:
+    ext = file_path.suffix.lower()
+    if ext == ".txt":
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                return file_path.read_text(encoding=enc)
+            except UnicodeDecodeError:
+                continue
+        raise ValueError("TXT-Kodierung konnte nicht erkannt werden.")
+    elif ext == ".docx":
+        with zipfile.ZipFile(file_path, "r") as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        paragraphs = []
+        for p in root.findall(".//w:body/w:p", ns):
+            texts = [t.text for t in p.findall(".//w:t", ns) if t.text]
+            paragraphs.append("".join(texts))
+        return "\n".join(paragraphs).strip()
+    else:
+        raise ValueError(f"Nicht unterstütztes Textformat: {ext} (erlaubt: .docx, .txt)")
+
+
+def format_eur(value: str) -> str:
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    if "€" in s:
+        return s
+    cleaned = s.replace(" ", "").replace("\u00a0", "")
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        cleaned = cleaned.replace(",", ".")
+    try:
+        num = float(cleaned)
+        formatted = f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"{formatted} €"
+    except ValueError:
+        return s
+
+
+def format_percent(value: str) -> str:
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    if "%" in s:
+        return s
+    cleaned = s.replace(",", ".")
+    try:
+        num = float(cleaned)
+        if 0 < abs(num) < 1:
+            num *= 100.0
+        return f"{num:.1f} %".replace(".", ",")
+    except ValueError:
+        return s
 
 
 class MeDatabase:
@@ -246,6 +313,9 @@ def send_outlook_template_mail(
         "bm_Betreff": subject or "",
         "bm_Datum": "",
         "bm_Mail": mail_to.strip(),
+        "bm_neuerPreis": "",
+        "bm_AlterPreis": "",
+        "bm_Steigerung_Prozent": "",
     }
     for k, v in (placeholders or {}).items():
         base_placeholders[k] = "" if v is None else str(v)
@@ -281,8 +351,12 @@ def send_outlook_template_mail(
         html_body = mail.HTMLBody or ""
         text_body = mail.Body or ""
 
+        # Erst bm_Text ersetzen (falls im Textkörper selbst z. B. [bm_neuerPreis] steht, wird es direkt danach ersetzt!)
+        ordered_keys = ["bm_Text"] + [k for k in base_placeholders if k != "bm_Text"]
+
         replaced_text_in_html = False
-        for key, val in base_placeholders.items():
+        for key in ordered_keys:
+            val = base_placeholders.get(key, "")
             needle = f"[{key}]"
             norm_txt = val.replace("\r\n", "\n").replace("\r", "\n")
             html_val = "<br>".join(html.escape(line) for line in norm_txt.split("\n")) if norm_txt else ""
@@ -521,8 +595,9 @@ class WordEngine:
     ) -> None:
         doc = self.word.Documents.Add(Template=str(self.template_path))
         try:
-            for key, val in data.items():
-                self._set_placeholder(doc, key, val)
+            ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
+            for key in ordered_keys:
+                self._set_placeholder(doc, key, data[key])
 
             if attachments:
                 self._attach_files(
@@ -642,9 +717,9 @@ class SetupDialog(tk.Toplevel):
 class DokuDingsApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("DokuDings (Mail Merge Assistant) v1.0")
-        self.geometry("960x720")
-        self.minsize(840, 640)
+        self.title("DokuDings (Mail Merge Assistant) v1.1")
+        self.geometry("980x740")
+        self.minsize(860, 660)
 
         self.ico_file = resource_path(ICO_ICON_FILENAME)
         if self.ico_file.exists():
@@ -657,6 +732,7 @@ class DokuDingsApp(tk.Tk):
         self.tpl_path: Path | None = None
         self.db: MeDatabase | None = None
         self.records: list[dict] = []
+        self.visible_indices: list[int] = []
         self.selected_indices: set[int] = set()
         self.attachments: list[Path] = []
         self._is_running = False
@@ -785,39 +861,80 @@ class DokuDingsApp(tk.Tk):
             ttk.Label(f, text=label).grid(row=row_idx, column=0, sticky="w", pady=3, padx=(0, 8))
             ttk.Entry(f, textvariable=var).grid(row=row_idx, column=1, sticky="ew", pady=3)
 
-        ttk.Label(f, text="Brieftext / Mailtext:").grid(row=len(fields), column=0, sticky="nw", pady=(6, 3))
-        self.txt_body = scrolledtext.ScrolledText(f, height=12, wrap="word")
-        self.txt_body.grid(row=len(fields), column=1, sticky="nsew", pady=(6, 3))
-        f.rowconfigure(len(fields), weight=1)
+        body_hdr = ttk.Frame(f)
+        body_hdr.grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(6, 2))
+        ttk.Label(body_hdr, text="Brieftext / Mailtext (Platzhalter wie [bm_neuerPreis] nutzbar):").pack(side="left")
+        ttk.Button(body_hdr, text="Text aus .docx / .txt laden...", command=self._import_body_text).pack(side="right")
+
+        self.txt_body = scrolledtext.ScrolledText(f, height=11, wrap="word")
+        self.txt_body.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="nsew", pady=(2, 3))
+        f.rowconfigure(len(fields) + 1, weight=1)
+
+    def _import_body_text(self) -> None:
+        init_dir = self.v_dir_import.get() or str(Path.home())
+        p = filedialog.askopenfilename(
+            initialdir=init_dir,
+            title="Textvorlage (.docx / .txt) laden",
+            filetypes=[("Word / Text", "*.docx *.txt"), ("Alle Dateien", "*.*")],
+        )
+        if not p:
+            return
+        try:
+            content = read_text_from_file(Path(p))
+            self.txt_body.delete("1.0", "end")
+            self.txt_body.insert("1.0", content)
+            self.var_status.set(f"Text geladen aus: {Path(p).name}")
+            write_log("INFO", f"Brieftext importiert aus {p}")
+        except Exception as exc:
+            messagebox.showerror("Import-Fehler", str(exc))
+            write_log("ERROR", f"Textimport fehlgeschlagen ({p}): {exc}")
 
     def _build_tab_serie(self) -> None:
         f = self.tab_serie
         f.columnconfigure(1, weight=1)
-        f.rowconfigure(3, weight=1)
+        f.rowconfigure(4, weight=1)
 
         self.v_use_serie = tk.BooleanVar(value=False)
         self.v_import_file = tk.StringVar()
+        self.v_filter_col = tk.StringVar(value="Alle Spalten")
+        self.v_filter_text = tk.StringVar()
 
         ttk.Checkbutton(
             f, text="Serienbrief-Modus aktiv (nutzt CSV/Excel statt Einzelbrief-Empfänger)", variable=self.v_use_serie
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
 
         ttk.Label(f, text="CSV/Excel-Datei:").grid(row=1, column=0, sticky="w", padx=(0, 8))
         ttk.Entry(f, textvariable=self.v_import_file).grid(row=1, column=1, sticky="ew")
         ttk.Button(f, text="Importieren...", command=self._browse_import_file).grid(row=1, column=2, padx=(6, 0))
 
+        flt_bar = ttk.Frame(f)
+        flt_bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        ttk.Label(flt_bar, text="Filter:").pack(side="left", padx=(0, 6))
+        self.cmb_filter_col = ttk.Combobox(
+            flt_bar, textvariable=self.v_filter_col, state="readonly", width=18, values=["Alle Spalten"]
+        )
+        self.cmb_filter_col.pack(side="left", padx=(0, 6))
+        self.cmb_filter_col.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
+
+        ent_flt = ttk.Entry(flt_bar, textvariable=self.v_filter_text, width=28)
+        ent_flt.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ent_flt.bind("<KeyRelease>", lambda _e: self._apply_filter())
+        ttk.Button(flt_bar, text="Filter löschen", command=self._clear_filter).pack(side="left")
+
         sel_bar = ttk.Frame(f)
-        sel_bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 4))
-        ttk.Button(sel_bar, text="Alle an", command=self._select_all_records).pack(side="left", padx=(0, 6))
-        ttk.Button(sel_bar, text="Alle aus", command=self._deselect_all_records).pack(side="left", padx=(0, 12))
-        ttk.Label(sel_bar, text="Klick auf eine Zeile schaltet ☑ / ☐ um.").pack(side="left")
+        sel_bar.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(4, 4))
+        ttk.Button(sel_bar, text="Alle an", command=self._select_all_records).pack(side="left", padx=(0, 4))
+        ttk.Button(sel_bar, text="Alle aus", command=self._deselect_all_records).pack(side="left", padx=(0, 10))
+        ttk.Button(sel_bar, text="Gefilterte an", command=self._select_visible_records).pack(side="left", padx=(0, 4))
+        ttk.Button(sel_bar, text="Gefilterte aus", command=self._deselect_visible_records).pack(side="left", padx=(0, 10))
+        ttk.Label(sel_bar, text="Klick auf Zeile schaltet ☑ / ☐ um.").pack(side="left")
 
         tree_wrap = ttk.Frame(f)
-        tree_wrap.grid(row=3, column=0, columnspan=3, sticky="nsew")
+        tree_wrap.grid(row=4, column=0, columnspan=3, sticky="nsew")
         tree_wrap.columnconfigure(0, weight=1)
         tree_wrap.rowconfigure(0, weight=1)
 
-        self.tree = ttk.Treeview(tree_wrap, show="tree headings", height=13)
+        self.tree = ttk.Treeview(tree_wrap, show="tree headings", height=12)
         self.tree.heading("#0", text="Aktiv")
         self.tree.column("#0", width=56, minwidth=56, stretch=False, anchor="center")
         self.tree.grid(row=0, column=0, sticky="nsew")
@@ -831,15 +948,44 @@ class DokuDingsApp(tk.Tk):
         self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
 
         self.var_rec_count = tk.StringVar(value="Keine Datensätze geladen.")
-        ttk.Label(f, textvariable=self.var_rec_count).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(f, textvariable=self.var_rec_count).grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
     def _update_rec_count_label(self) -> None:
         if not self.records:
             self.var_rec_count.set("Keine Datensätze geladen.")
             return
         self.var_rec_count.set(
-            f"{len(self.selected_indices)} von {len(self.records)} Datensätzen für den Versand ausgewählt."
+            f"{len(self.selected_indices)} von {len(self.records)} ausgewählt | "
+            f"Angezeigt (Filter): {len(self.visible_indices)}"
         )
+
+    def _clear_filter(self) -> None:
+        self.v_filter_col.set("Alle Spalten")
+        self.v_filter_text.set("")
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        if not self.records:
+            self.visible_indices = []
+            self._populate_tree()
+            self._update_rec_count_label()
+            return
+        col = self.v_filter_col.get()
+        needle = self.v_filter_text.get().strip().lower()
+        if not needle:
+            self.visible_indices = list(range(len(self.records)))
+        else:
+            vis = []
+            for idx, rec in enumerate(self.records):
+                if col == "Alle Spalten":
+                    if any(needle in str(v).lower() for v in rec.values()):
+                        vis.append(idx)
+                else:
+                    if needle in str(rec.get(col, "")).lower():
+                        vis.append(idx)
+            self.visible_indices = vis
+        self._populate_tree()
+        self._update_rec_count_label()
 
     def _on_tree_click(self, event) -> None:
         row_id = self.tree.identify_row(event.y)
@@ -861,16 +1007,32 @@ class DokuDingsApp(tk.Tk):
         if not self.records:
             return
         self.selected_indices = set(range(len(self.records)))
-        for idx in range(len(self.records)):
-            self.tree.item(str(idx), text="☑")
+        for idx in self.visible_indices:
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☑")
         self._update_rec_count_label()
 
     def _deselect_all_records(self) -> None:
         if not self.records:
             return
         self.selected_indices.clear()
-        for idx in range(len(self.records)):
-            self.tree.item(str(idx), text="☐")
+        for idx in self.visible_indices:
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☐")
+        self._update_rec_count_label()
+
+    def _select_visible_records(self) -> None:
+        for idx in self.visible_indices:
+            self.selected_indices.add(idx)
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☑")
+        self._update_rec_count_label()
+
+    def _deselect_visible_records(self) -> None:
+        for idx in self.visible_indices:
+            self.selected_indices.discard(idx)
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☐")
         self._update_rec_count_label()
 
     def _build_tab_anhang(self) -> None:
@@ -981,6 +1143,11 @@ class DokuDingsApp(tk.Tk):
     def _load_records_from_path(self, file_path: Path, activate_serie: bool = True) -> None:
         self.records = read_records(file_path)
         self.selected_indices = set(range(len(self.records)))
+        self.visible_indices = list(range(len(self.records)))
+        cols = list(self.records[0].keys()) if self.records else []
+        self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
+        self.v_filter_col.set("Alle Spalten")
+        self.v_filter_text.set("")
         self._populate_tree()
         if activate_serie:
             self.v_use_serie.set(True)
@@ -1014,7 +1181,8 @@ class DokuDingsApp(tk.Tk):
         for c in cols:
             self.tree.heading(c, text=c)
             self.tree.column(c, width=125, anchor="w")
-        for idx, rec in enumerate(self.records):
+        for idx in self.visible_indices:
+            rec = self.records[idx]
             mark = "☑" if idx in self.selected_indices else "☐"
             self.tree.insert("", "end", iid=str(idx), text=mark, values=[rec.get(c, "") for c in cols])
 
@@ -1141,6 +1309,9 @@ class DokuDingsApp(tk.Tk):
             "bm_Text": body_text,
             "bm_Anlage": f"Anlage: {anlage_names}" if anlage_names else "",
             "bm_Anlagen": f"Anlage: {anlage_names}" if anlage_names else "",
+            "bm_neuerPreis": "",
+            "bm_AlterPreis": "",
+            "bm_Steigerung_Prozent": "",
         }
 
         jobs = []
@@ -1156,6 +1327,11 @@ class DokuDingsApp(tk.Tk):
                 d = dict(base_data)
                 d["bm_Anschrift"] = build_address_block(rec)
                 d["bm_Anrede"] = build_salutation(rec)
+                d["bm_neuerPreis"] = format_eur(pick_value(rec, "NeuerPreis", "Neuer Preis", "bm_neuerPreis"))
+                d["bm_AlterPreis"] = format_eur(pick_value(rec, "AlterPreis", "Alter Preis", "bm_AlterPreis"))
+                d["bm_Steigerung_Prozent"] = format_percent(
+                    pick_value(rec, "Steigerung_Prozent", "Steigerung", "Erhoehung", "bm_Steigerung_Prozent")
+                )
                 label = pick_value(rec, "Firma", "Person", "Name", "Nachname", "Vorname") or "Empfaenger"
                 mail_to = pick_value(rec, "Mail", "EMail", "E-Mail")
                 d["bm_Mail"] = mail_to
