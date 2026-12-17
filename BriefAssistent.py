@@ -311,10 +311,29 @@ class WordEngine:
             r_bm.Text = clean_txt
             doc.Bookmarks.Add(Name=bm_name, Range=r_bm)
 
+    def _compact_attachment_section(self, sec) -> None:
+        # Kompaktes Layout (ca. 1,0 cm Ränder, 0,5 cm Kopf-/Fußabstand) nur für diesen Abschnitt
+        try:
+            ps = sec.PageSetup
+            ps.TopMargin = 28.35
+            ps.BottomMargin = 28.35
+            ps.LeftMargin = 28.35
+            ps.RightMargin = 28.35
+            ps.HeaderDistance = 14.2
+            ps.FooterDistance = 14.2
+        except Exception:
+            pass
+
+        try:
+            pfmt = sec.Range.ParagraphFormat
+            pfmt.SpaceBefore = 0
+            pfmt.SpaceAfter = 0
+            pfmt.LineSpacingRule = 0
+        except Exception:
+            pass
+
     def _attach_files(self, doc, attachments: list[Path], number_attachments: bool) -> None:
         brief_sections = doc.Sections.Count
-        max_w = doc.PageSetup.PageWidth - doc.PageSetup.LeftMargin - doc.PageSetup.RightMargin
-        max_h = doc.PageSetup.PageHeight - doc.PageSetup.TopMargin - doc.PageSetup.BottomMargin - 20
 
         for att in attachments:
             if not att.exists():
@@ -327,10 +346,16 @@ class WordEngine:
             rng.Collapse(0)
             rng.InsertBreak(2)
 
-            rng = doc.Content
+            att_sec = doc.Sections(doc.Sections.Count)
+            self._compact_attachment_section(att_sec)
+
+            max_w = att_sec.PageSetup.PageWidth - att_sec.PageSetup.LeftMargin - att_sec.PageSetup.RightMargin
+            max_h = att_sec.PageSetup.PageHeight - att_sec.PageSetup.TopMargin - att_sec.PageSetup.BottomMargin - 12
+
+            rng = att_sec.Range
             rng.Collapse(0)
             if ext in ("jpg", "jpeg", "png", "bmp"):
-                shp = doc.InlineShapes.AddPicture(
+                shp = att_sec.Range.InlineShapes.AddPicture(
                     FileName=str(att),
                     LinkToFile=False,
                     SaveWithDocument=True,
@@ -348,6 +373,7 @@ class WordEngine:
                     Link=False,
                     Attachment=False,
                 )
+                self._compact_attachment_section(att_sec)
 
         if not number_attachments and doc.Sections.Count > brief_sections:
             for s_idx in range(brief_sections + 1, doc.Sections.Count + 1):
