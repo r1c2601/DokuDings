@@ -25,7 +25,7 @@ jobs:
 
       - name: Build Executable with PyInstaller
         run: |
-          pyinstaller --noconfirm --onedir --name "BriefAssistent" BriefAssistent.py
+          pyinstaller --noconfirm --onedir --noconsole --name "BriefAssistent" BriefAssistent.py
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
