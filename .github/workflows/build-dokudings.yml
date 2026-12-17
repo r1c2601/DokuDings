@@ -1,4 +1,4 @@
-name: Build Windows Executable
+name: Build DokuDings Portable
 
 on:
   push:
@@ -6,28 +6,28 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.12"
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller pywin32 openpyxl
+          pip install pyinstaller openpyxl pywin32
 
-      - name: Build Executable with PyInstaller
+      - name: Build executable with PyInstaller
         run: |
-          pyinstaller --noconfirm --onefile --noconsole --collect-all pywin32 --collect-all win32com --icon "piepmatz_button.ico" --add-data "piepmatz_button.ico;." --name "BriefAssistent" BriefAssistent.py
+          pyinstaller --noconfirm --onefile --windowed --name BriefAssistent --hidden-import openpyxl --hidden-import win32com.client BriefAssistent.py
 
-      - name: Upload Artifact
+      - name: Upload portable EXE artifact
         uses: actions/upload-artifact@v4
         with:
           name: BriefAssistent-Portable
