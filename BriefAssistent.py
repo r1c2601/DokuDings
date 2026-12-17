@@ -17,7 +17,7 @@ except ImportError:
     HAS_WIN32 = False
 
 
-APP_NAME = "BriefAssistent"
+APP_NAME = "DokuDings"
 BOOTSTRAP_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "bootstrap.json"
 DEFAULT_LOG_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "pc.log"
 ICO_ICON_FILENAME = "piepmatz_button.ico"
@@ -355,6 +355,8 @@ class WordEngine:
             rng = att_sec.Range
             rng.Collapse(0)
             if ext in ("jpg", "jpeg", "png", "bmp"):
+                if center_vertical:
+                    rng.ParagraphFormat.Alignment = 1
                 shp = att_sec.Range.InlineShapes.AddPicture(
                     FileName=str(att),
                     LinkToFile=False,
@@ -373,28 +375,30 @@ class WordEngine:
                     Link=False,
                     Attachment=False,
                 )
-                self._compact_attachment_section(att_sec, center_vertical=center_vertical)
 
-        if not number_attachments and doc.Sections.Count > brief_sections:
+        if doc.Sections.Count > brief_sections:
             for s_idx in range(brief_sections + 1, doc.Sections.Count + 1):
                 sec = doc.Sections(s_idx)
-                sec.PageSetup.DifferentFirstPageHeaderFooter = False
+                self._compact_attachment_section(sec, center_vertical=center_vertical)
 
-                hdr = sec.Headers(1)
-                hdr.LinkToPrevious = False
-                for t_idx in range(hdr.Range.Tables.Count, 0, -1):
-                    hdr.Range.Tables(t_idx).Delete()
-                hdr.Range.Text = ""
+                if not number_attachments:
+                    sec.PageSetup.DifferentFirstPageHeaderFooter = False
 
-                for f_idx in (1, 2, 3):
-                    try:
-                        ftr = sec.Footers(f_idx)
-                        ftr.LinkToPrevious = False
-                        for t_idx in range(ftr.Range.Tables.Count, 0, -1):
-                            ftr.Range.Tables(t_idx).Delete()
-                        ftr.Range.Text = ""
-                    except Exception:
-                        pass
+                    hdr = sec.Headers(1)
+                    hdr.LinkToPrevious = False
+                    for t_idx in range(hdr.Range.Tables.Count, 0, -1):
+                        hdr.Range.Tables(t_idx).Delete()
+                    hdr.Range.Text = ""
+
+                    for f_idx in (1, 2, 3):
+                        try:
+                            ftr = sec.Footers(f_idx)
+                            ftr.LinkToPrevious = False
+                            for t_idx in range(ftr.Range.Tables.Count, 0, -1):
+                                ftr.Range.Tables(t_idx).Delete()
+                            ftr.Range.Text = ""
+                        except Exception:
+                            pass
 
     def generate_letter(
         self,
@@ -538,10 +542,10 @@ class SetupDialog(tk.Toplevel):
         self.destroy()
 
 
-class BriefAssistentApp(tk.Tk):
+class DokuDingsApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Brief- & Serienbrief-Assistent v1.0")
+        self.title("DokuDings (Mail Merge Assistant) v1.0")
         self.geometry("960x720")
         self.minsize(840, 640)
 
@@ -868,6 +872,15 @@ class BriefAssistentApp(tk.Tk):
     def _browse_pdf_dir(self) -> None:
         self._browse_dir_into(self.v_pdf_dir)
 
+    def _load_records_from_path(self, file_path: Path, activate_serie: bool = True) -> None:
+        self.records = read_records(file_path)
+        self.selected_indices = set(range(len(self.records)))
+        self._populate_tree()
+        if activate_serie:
+            self.v_use_serie.set(True)
+        self._update_rec_count_label()
+        write_log("INFO", f"{len(self.records)} Datensätze importiert aus {file_path}")
+
     def _browse_import_file(self) -> None:
         init_dir = self.v_dir_import.get() or str(Path.home())
         p = filedialog.askopenfilename(
@@ -878,12 +891,7 @@ class BriefAssistentApp(tk.Tk):
             return
         self.v_import_file.set(p)
         try:
-            self.records = read_records(Path(p))
-            self.selected_indices = set(range(len(self.records)))
-            self._populate_tree()
-            self.v_use_serie.set(True)
-            self._update_rec_count_label()
-            write_log("INFO", f"{len(self.records)} Datensätze importiert aus {p}")
+            self._load_records_from_path(Path(p), activate_serie=True)
         except Exception as exc:
             messagebox.showerror("Import-Fehler", str(exc))
             write_log("ERROR", f"Import-Fehler bei {p}: {exc}")
@@ -936,6 +944,15 @@ class BriefAssistentApp(tk.Tk):
         self.v_pdf_dir.set(cfg.get("dir_pdf", ""))
         self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
+        last_imp = cfg.get("last_import_file", "")
+        if last_imp:
+            self.v_import_file.set(last_imp)
+            imp_path = Path(last_imp)
+            if imp_path.exists():
+                try:
+                    self._load_records_from_path(imp_path, activate_serie=False)
+                except Exception as exc:
+                    write_log("WARN", f"Letzte Tabelle konnte nicht automatisch geladen werden ({imp_path}): {exc}")
 
     def _save_settings_from_ui(self) -> None:
         if not self.db_path or not self.db_path.parent.exists():
@@ -956,6 +973,7 @@ class BriefAssistentApp(tk.Tk):
                 "dir_pdf": self.v_pdf_dir.get(),
                 "num_anhang": "1" if self.v_num_anhang.get() else "0",
                 "center_anhang": "1" if self.v_center_anhang.get() else "0",
+                "last_import_file": self.v_import_file.get(),
             }
         )
         self.var_status.set("Einstellungen in me.db gespeichert.")
@@ -1104,7 +1122,7 @@ class BriefAssistentApp(tk.Tk):
 
 if __name__ == "__main__":
     try:
-        app = BriefAssistentApp()
+        app = DokuDingsApp()
         app.mainloop()
     except Exception as exc:
         tb = traceback.format_exc()
