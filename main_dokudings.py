@@ -93,7 +93,10 @@ class DokuDingsApp(tk.Tk):
 
         saved_data_db = cfg.get("data_db_path")
         self.data_db_path: Path | None = Path(saved_data_db) if saved_data_db else None
-        self.data_db_readonly: bool = bool(cfg.get("data_db_readonly", False))
+        self.data_db_readonly: bool = bool(cfg.get("data_db_readonly", True))
+        if "data_db_readonly" not in cfg:
+            cfg["data_db_readonly"] = True
+            save_bootstrap(cfg)
         if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
             init_data_db(self.data_db_path)
 
