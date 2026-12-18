@@ -66,7 +66,8 @@ class DokuDingsApp(tk.Tk):
         cfg = load_bootstrap()
         saved_data_db = cfg.get("data_db_path")
         self.data_db_path: Path | None = Path(saved_data_db) if saved_data_db else None
-        if self.data_db_path and self.data_db_path.exists():
+        self.data_db_readonly: bool = bool(cfg.get("data_db_readonly", False))
+        if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
             init_data_db(self.data_db_path)
 
         saved_tpl = cfg.get("vorlage_path")
@@ -92,7 +93,10 @@ class DokuDingsApp(tk.Tk):
         self.after(100, self._poll_job_queue)
         self.bind("<F4>", lambda _e: self._on_exit())
         self.protocol("WM_DELETE_WINDOW", self._on_exit)
-        write_log("INFO", f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path}")
+        write_log(
+            "INFO",
+            f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
+        )
 
     # ------------------------------------------------- me.db (settings)
     def _ensure_settings_table(self) -> None:
@@ -132,34 +136,9 @@ class DokuDingsApp(tk.Tk):
 
     # --------------------------------------------------------------- UI
     def _build_ui(self) -> None:
-        # Kopfleiste: data.db-Pfad + kontextsensitive Checkbox
-        top = ttk.LabelFrame(self, text="Datenbank (data.db)", padding=8)
-        top.pack(fill=tk.X, padx=10, pady=(8, 4))
-
-        ttk.Label(top, text="data.db:").grid(row=0, column=0, sticky=tk.W, padx=(0, 6))
-        self.db_path_var = tk.StringVar(value="")
-        ttk.Entry(top, textvariable=self.db_path_var, state="readonly").grid(
-            row=0, column=1, sticky=tk.EW, padx=(0, 6)
-        )
-        top.columnconfigure(1, weight=1)
-
-        ttk.Button(top, text="data.db wählen…", command=self._choose_data_db).grid(
-            row=0, column=2, padx=(0, 8)
-        )
-
-        self.local_link_var = tk.BooleanVar(value=False)
-        self.local_link_chk = ttk.Checkbutton(
-            top,
-            text="Im Programmverzeichnis verknüpft",
-            variable=self.local_link_var,
-            command=self._on_local_link_toggle,
-        )
-        self.local_link_chk.grid(row=0, column=3, sticky=tk.W)
-        self.local_link_chk.grid_remove()
-
-        # Notebook mit allen 5 Modulen in EINER EXE
+        # Notebook mit allen 5 Modulen in EINER EXE (ohne obere DB-Leiste)
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
 
         self.tab_einzel = ttk.Frame(self.notebook, padding=10)
         self.tab_serie = ttk.Frame(self.notebook, padding=10)
@@ -179,6 +158,7 @@ class DokuDingsApp(tk.Tk):
             self.tab_stamm,
             get_db_path=lambda: self.data_db_path,
             on_status=self.status_var_set,
+            get_read_only=lambda: self.data_db_readonly,
         )
         self.stamm_view.pack(fill=tk.BOTH, expand=True)
         self._build_tab_anhang()
@@ -541,10 +521,40 @@ class DokuDingsApp(tk.Tk):
         self.lst_anhang.delete(idx)
         del self.attachments[idx]
 
-    # ------------------------------------------------- Tab 5: Profil & Signatur
+    # --------------------------------------- Tab 5: Profil, Pfade & Signatur
     def _build_tab_cfg(self) -> None:
         f = self.tab_cfg
         f.columnconfigure(1, weight=1)
+
+        # Getrennte data.db-Konfiguration (nur hier in den Einstellungen sichtbar)
+        db_box = ttk.LabelFrame(f, text="Kontakt- & Preisdatenbank (data.db – getrennt von me.db)", padding=8)
+        db_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        db_box.columnconfigure(1, weight=1)
+
+        self.db_path_var = tk.StringVar(value=str(self.data_db_path) if self.data_db_path else "")
+        ttk.Label(db_box, text="data.db:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(db_box, textvariable=self.db_path_var, state="readonly").grid(
+            row=0, column=1, sticky="ew", padx=(0, 6)
+        )
+        ttk.Button(db_box, text="data.db wählen…", command=self._choose_data_db).grid(row=0, column=2)
+
+        self.readonly_var = tk.BooleanVar(value=self.data_db_readonly)
+        ttk.Checkbutton(
+            db_box,
+            text="Nur lesend öffnen (Abteilungs-Share)",
+            variable=self.readonly_var,
+            command=self._on_readonly_toggle,
+        ).grid(row=1, column=1, sticky="w", pady=(6, 0))
+
+        self.local_link_var = tk.BooleanVar(value=False)
+        self.local_link_chk = ttk.Checkbutton(
+            db_box,
+            text="Im Programmverzeichnis verknüpft",
+            variable=self.local_link_var,
+            command=self._on_local_link_toggle,
+        )
+        self.local_link_chk.grid(row=1, column=2, sticky="w", pady=(6, 0))
+        self.local_link_chk.grid_remove()
 
         self.v_me_name = tk.StringVar()
         self.v_me_pos = tk.StringVar()
@@ -558,7 +568,7 @@ class DokuDingsApp(tk.Tk):
         self.v_sign_rel = tk.StringVar()
 
         ttk.Label(f, text="Persönlicher Briefkopf-Block (me.db)", font=("Segoe UI", 9, "bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 6)
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
         rows = [
             ("Name (Ansprechpartner):", self.v_me_name),
@@ -571,7 +581,7 @@ class DokuDingsApp(tk.Tk):
             ("Standardordner Anlagen:", self.v_dir_anhang),
             ("Word-Vorlage (vorlage.docm):", self.v_tpl_path),
         ]
-        for idx, (label, var) in enumerate(rows, start=1):
+        for idx, (label, var) in enumerate(rows, start=2):
             ttk.Label(f, text=label).grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 8))
             entry = ttk.Entry(f, textvariable=var)
             entry.grid(row=idx, column=1, sticky="ew", pady=3)
@@ -586,23 +596,23 @@ class DokuDingsApp(tk.Tk):
                 )
 
         # Unterschrift-Upload mit automatischer Weiß-Freistellung
-        ttk.Separator(f, orient="horizontal").grid(row=11, column=0, columnspan=3, sticky="ew", pady=10)
-        ttk.Label(f, text="Unterschrift (images/):").grid(row=12, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Separator(f, orient="horizontal").grid(row=12, column=0, columnspan=3, sticky="ew", pady=10)
+        ttk.Label(f, text="Unterschrift (images/):").grid(row=13, column=0, sticky="w", pady=4, padx=(0, 8))
         sign_row = ttk.Frame(f)
-        sign_row.grid(row=12, column=1, columnspan=2, sticky="w", pady=4)
+        sign_row.grid(row=13, column=1, columnspan=2, sticky="w", pady=4)
         ttk.Entry(sign_row, textvariable=self.v_sign_rel, width=36, state="readonly").pack(
             side="left", padx=(0, 8)
         )
         ttk.Button(sign_row, text="Bild hochladen (PNG/JPG)…", command=self._upload_signature).pack(side="left")
 
         self.sign_preview_lbl = ttk.Label(f, text="(Keine Vorschau)", relief=tk.GROOVE)
-        self.sign_preview_lbl.grid(row=13, column=1, sticky="w", pady=6, ipadx=8, ipady=8)
+        self.sign_preview_lbl.grid(row=14, column=1, sticky="w", pady=6, ipadx=8, ipady=8)
 
         ttk.Label(f, text=f"Aktive me.db: {self.me_db_path}", foreground="#555555").grid(
-            row=14, column=0, columnspan=3, sticky="w", pady=(6, 0)
+            row=15, column=0, columnspan=3, sticky="w", pady=(6, 0)
         )
         ttk.Label(f, text=f"Lokales Log (PC): {DEFAULT_LOG_PATH}", foreground="#555555").grid(
-            row=15, column=0, columnspan=3, sticky="w"
+            row=16, column=0, columnspan=3, sticky="w"
         )
 
     def _browse_dir_into(self, var: tk.StringVar) -> None:
@@ -685,7 +695,8 @@ class DokuDingsApp(tk.Tk):
         if not path_str:
             return
         chosen = Path(path_str)
-        init_data_db(chosen)
+        if not self.data_db_readonly:
+            init_data_db(chosen)
         self.data_db_path = chosen
         cfg = load_bootstrap()
         cfg["data_db_path"] = str(chosen)
@@ -693,6 +704,13 @@ class DokuDingsApp(tk.Tk):
         self._update_db_path_ui()
         self.stamm_view.reload_data()
         self.status_var_set(f"Verbunden mit {chosen.name} | {APP_VERSION}")
+
+    def _on_readonly_toggle(self) -> None:
+        self.data_db_readonly = bool(self.readonly_var.get())
+        cfg = load_bootstrap()
+        cfg["data_db_readonly"] = self.data_db_readonly
+        save_bootstrap(cfg)
+        self.stamm_view.reload_data()
 
     def _on_local_link_toggle(self) -> None:
         if not self.local_link_var.get() and self.data_db_path:
