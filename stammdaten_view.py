@@ -150,6 +150,7 @@ class StammdatenView(ttk.Frame):
             "extern_key",
             "firma",
             "person",
+            "abteilung",
             "plz",
             "ort",
             "klasse_code",
@@ -157,6 +158,7 @@ class StammdatenView(ttk.Frame):
             "neuer_preis",
             "differenz",
             "sendung_aktiv",
+            "mail",
         )
         wrap = ttk.Frame(self, padding=(6, 0, 6, 4))
         wrap.pack(fill=tk.BOTH, expand=True)
@@ -164,11 +166,14 @@ class StammdatenView(ttk.Frame):
         wrap.rowconfigure(0, weight=1)
 
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
+        self.tree.tag_configure("readonly_row", foreground="#666666", background="#f3f4f6")
+
         headers = {
             "id": "ID",
             "extern_key": "Key",
             "firma": "Firma",
             "person": "Person",
+            "abteilung": "Abteilung",
             "plz": "PLZ",
             "ort": "Ort",
             "klasse_code": "Klasse",
@@ -176,31 +181,36 @@ class StammdatenView(ttk.Frame):
             "neuer_preis": "Neuer Preis",
             "differenz": "Diff.",
             "sendung_aktiv": "Aktiv",
+            "mail": "E-Mail",
         }
         widths = {
             "id": 55,
-            "extern_key": 150,
-            "firma": 210,
-            "person": 150,
+            "extern_key": 170,
+            "firma": 220,
+            "person": 160,
+            "abteilung": 140,
             "plz": 70,
-            "ort": 140,
+            "ort": 150,
             "klasse_code": 65,
             "alter_preis": 95,
             "neuer_preis": 95,
             "differenz": 85,
             "sendung_aktiv": 60,
+            "mail": 200,
         }
         for c in cols:
             self.tree.heading(c, text=headers[c])
             anchor = tk.E if c in ("alter_preis", "neuer_preis", "differenz") else tk.W
-            self.tree.column(c, width=widths[c], anchor=anchor)
+            self.tree.column(c, width=widths[c], anchor=anchor, stretch=False)
 
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<Double-1>", lambda _e: self._edit_row())
 
         ysb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=ysb.set)
+        xsb = ttk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
 
         self.info_var = tk.StringVar(value="0 Datensätze")
         ttk.Label(self, textvariable=self.info_var, padding=(8, 2, 8, 6), foreground="#444444").pack(
@@ -273,7 +283,8 @@ class StammdatenView(ttk.Frame):
                 continue
             if q:
                 hay = " ".join(
-                    str(r.get(k) or "") for k in ("extern_key", "firma", "person", "plz", "ort", "mail")
+                    str(r.get(k) or "")
+                    for k in ("extern_key", "firma", "person", "abteilung", "plz", "ort", "mail")
                 ).lower()
                 if q not in hay:
                     continue
@@ -284,12 +295,14 @@ class StammdatenView(ttk.Frame):
 
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        tags = ("readonly_row",) if self.get_read_only() else ()
         for r in self.filtered_rows:
             vals = (
                 r["id"],
                 r.get("extern_key") or "",
                 r.get("firma") or "",
                 r.get("person") or "",
+                r.get("abteilung") or "",
                 r.get("plz") or "",
                 r.get("ort") or "",
                 r.get("klasse_code") or "",
@@ -297,9 +310,11 @@ class StammdatenView(ttk.Frame):
                 f"{float(r.get('neuer_preis') or 0):.2f}",
                 f"{float(r.get('differenz') or 0):.2f}",
                 "Ja" if int(r.get("sendung_aktiv") or 0) else "Nein",
+                r.get("mail") or "",
             )
-            self.tree.insert("", tk.END, iid=str(r["id"]), values=vals)
-        self.info_var.set(f"Angezeigt: {len(self.filtered_rows)} von {len(self.all_rows)} Kunden")
+            self.tree.insert("", tk.END, iid=str(r["id"]), values=vals, tags=tags)
+        ro_hint = " · READ-ONLY (Suche & Scrollen aktiv)" if self.get_read_only() else ""
+        self.info_var.set(f"Angezeigt: {len(self.filtered_rows)} von {len(self.all_rows)} Kunden{ro_hint}")
 
     def _selected_row(self) -> Optional[dict]:
         sel = self.tree.selection()
