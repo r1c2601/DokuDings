@@ -65,7 +65,6 @@ def _compute_prices(
     steigerung_pct: float | None,
     neuer_preis: float | None,
 ) -> tuple[float | None, float | None, float | None]:
-    # Falls 0.045 statt 4.5 eingegeben wurde, heuristisch in Prozent umrechnen
     pct = steigerung_pct
     if pct is not None and 0 < abs(pct) < 1:
         pct = pct * 100.0
@@ -83,9 +82,16 @@ def _compute_prices(
 
 
 class StammdatenView(ttk.Frame):
-    def __init__(self, parent: tk.Misc, get_db_path, on_status=None) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        get_db_path,
+        on_status=None,
+        get_read_only=lambda: False,
+    ) -> None:
         super().__init__(parent, padding=6)
         self.get_db_path = get_db_path
+        self.get_read_only = get_read_only
         self.on_status = on_status or (lambda _msg: None)
 
         self.all_rows: list[dict[str, Any]] = []
@@ -93,7 +99,6 @@ class StammdatenView(ttk.Frame):
         self.filter_vars: dict[str, tk.StringVar] = {}
         self.filter_entries: list[ttk.Entry] = []
 
-        self.dirty = False
         self.worker_thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.msg_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -103,9 +108,7 @@ class StammdatenView(ttk.Frame):
         self.after(100, self._poll_queue)
         self.reload_data()
 
-    # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
-        # Filter-Kopfzeile mit synchronem horizontalem Scrollen
         filter_outer = ttk.Frame(self)
         filter_outer.pack(fill=tk.X, pady=(0, 2))
 
@@ -113,12 +116,10 @@ class StammdatenView(ttk.Frame):
         self.filter_canvas.pack(fill=tk.X, expand=True)
 
         self.filter_inner = ttk.Frame(self.filter_canvas)
-        self.filter_window = self.filter_canvas.create_window(
-            (0, 0), window=self.filter_inner, anchor="nw"
-        )
+        self.filter_canvas.create_window((0, 0), window=self.filter_inner, anchor="nw")
 
         total_width = 0
-        for col_id, col_label, width in COLUMNS:
+        for col_id, _col_label, width in COLUMNS:
             var = tk.StringVar()
             var.trace_add("write", lambda *_args: self._apply_filters())
             self.filter_vars[col_id] = var
@@ -131,7 +132,6 @@ class StammdatenView(ttk.Frame):
         self.filter_inner.configure(width=total_width, height=28)
         self.filter_canvas.configure(scrollregion=(0, 0, total_width, 28))
 
-        # Tabelle + Scrollbars
         table_frame = ttk.Frame(self)
         table_frame.pack(fill=tk.BOTH, expand=True)
 
@@ -146,7 +146,6 @@ class StammdatenView(ttk.Frame):
         self.h_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self._on_hscroll)
 
         self.tree.configure(yscrollcommand=self.v_scroll.set, xscrollcommand=self._on_tree_xscroll)
-
         self.tree.grid(row=0, column=0, sticky=tk.NSEW)
         self.v_scroll.grid(row=0, column=1, sticky=tk.NS)
         self.h_scroll.grid(row=1, column=0, sticky=tk.EW)
@@ -154,13 +153,11 @@ class StammdatenView(ttk.Frame):
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
 
-        # Fortschrittsbalken für Hintergrund-Jobs
         prog_frame = ttk.Frame(self)
         prog_frame.pack(fill=tk.X, pady=(4, 2))
         self.progress = ttk.Progressbar(prog_frame, mode="determinate")
         self.progress.pack(fill=tk.X, expand=True)
 
-        # Aktionsleiste unten
         btns = ttk.Frame(self)
         btns.pack(fill=tk.X, pady=(4, 0))
 
@@ -168,7 +165,8 @@ class StammdatenView(ttk.Frame):
         self.btn_edit = ttk.Button(btns, text="Bearbeiten", command=self._open_edit_dialog_selected)
         self.btn_reload = ttk.Button(btns, text="Neu laden", command=self.reload_data)
         self.btn_reset_filter = ttk.Button(btns, text="Filter löschen", command=self.reset_filters)
-        self.btn_import = ttk.Button(btns, text="Import CSV/Excel…", command=self._start_import_csv)
+        self.btn_import = ttk.Button(btns, text="Import CSV…", command=self._start_import_csv)
+        self.btn_export = ttk.Button(btns, text="Export CSV…", command=self._export_csv)
         self.btn_stop = ttk.Button(btns, text="Stop", command=self._request_stop, state=tk.DISABLED)
 
         for b in (
@@ -177,11 +175,11 @@ class StammdatenView(ttk.Frame):
             self.btn_reload,
             self.btn_reset_filter,
             self.btn_import,
+            self.btn_export,
         ):
             b.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_stop.pack(side=tk.RIGHT)
-
         self.tree.bind("<Double-1>", lambda _e: self._open_edit_dialog_selected())
 
     def _on_hscroll(self, *args) -> None:
@@ -223,16 +221,20 @@ class StammdatenView(ttk.Frame):
         self.tree.see(target)
         return "break"
 
-    # ------------------------------------------------------------ Daten
     def reload_data(self) -> None:
         db_path = self.get_db_path()
-        if not db_path:
+        read_only = bool(self.get_read_only())
+        self._apply_readonly_state(read_only)
+
+        if not db_path or not Path(db_path).exists():
             self.all_rows = []
             self._apply_filters()
             self.on_status("Keine data.db verbunden.")
             return
 
-        init_data_db(db_path)
+        if not read_only:
+            init_data_db(db_path)
+
         conn = connect_sqlite(db_path)
         try:
             rows = conn.execute("SELECT * FROM kunden ORDER BY firma, id").fetchall()
@@ -241,7 +243,13 @@ class StammdatenView(ttk.Frame):
             conn.close()
 
         self._apply_filters()
-        self.on_status(f"{len(self.all_rows)} Datensätze aus {Path(db_path).name} geladen.")
+        mode_lbl = " (Read-only)" if read_only else ""
+        self.on_status(f"{len(self.all_rows)} Datensätze aus {Path(db_path).name} geladen{mode_lbl}.")
+
+    def _apply_readonly_state(self, read_only: bool) -> None:
+        write_state = tk.DISABLED if read_only else tk.NORMAL
+        for b in (self.btn_new, self.btn_edit, self.btn_import):
+            b.configure(state=write_state)
 
     def reset_filters(self) -> None:
         for var in self.filter_vars.values():
@@ -277,16 +285,44 @@ class StammdatenView(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         for row in self.filtered_rows:
             vals = [
-                "Ja" if col == "sendung_aktiv" and row.get(col) else ("Nein" if col == "sendung_aktiv" else ("" if row.get(col) is None else row.get(col)))
+                "Ja"
+                if col == "sendung_aktiv" and row.get(col)
+                else ("Nein" if col == "sendung_aktiv" else ("" if row.get(col) is None else row.get(col)))
                 for col, _lbl, _w in COLUMNS
             ]
             self.tree.insert("", tk.END, iid=str(row["id"]), values=vals)
 
-    # ------------------------------------------------------- Bearbeiten
+    def _export_csv(self) -> None:
+        if not self.filtered_rows:
+            messagebox.showinfo("Kein Export", "Es gibt keine angezeigten Datensätze zum Exportieren.", parent=self)
+            return
+        target = filedialog.asksaveasfilename(
+            parent=self,
+            title="Stammdaten als CSV exportieren",
+            defaultextension=".csv",
+            initialfile="stammdaten_export.csv",
+            filetypes=[("CSV-Datei", "*.csv"), ("Alle Dateien", "*.*")],
+        )
+        if not target:
+            return
+        col_ids = [c[0] for c in COLUMNS]
+        with Path(target).open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=col_ids, delimiter=";", extrasaction="ignore")
+            writer.writeheader()
+            for row in self.filtered_rows:
+                writer.writerow({k: ("" if row.get(k) is None else row.get(k)) for k in col_ids})
+        self.on_status(f"{len(self.filtered_rows)} Datensätze nach {Path(target).name} exportiert.")
+
     def _open_edit_dialog_new(self) -> None:
+        if self.get_read_only():
+            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
+            return
         self._open_edit_dialog(None)
 
     def _open_edit_dialog_selected(self) -> None:
+        if self.get_read_only():
+            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
+            return
         sel = self.tree.selection()
         if not sel:
             return
@@ -298,7 +334,7 @@ class StammdatenView(ttk.Frame):
     def _open_edit_dialog(self, row: dict[str, Any] | None) -> None:
         db_path = self.get_db_path()
         if not db_path:
-            messagebox.showwarning("Keine Datenbank", "Bitte zuerst eine data.db verbinden.", parent=self)
+            messagebox.showwarning("Keine Datenbank", "Bitte in den Einstellungen eine data.db verbinden.", parent=self)
             return
 
         dlg = tk.Toplevel(self)
@@ -384,7 +420,6 @@ class StammdatenView(ttk.Frame):
                         )
             finally:
                 conn.close()
-
             dlg.destroy()
             self.reload_data()
 
@@ -400,11 +435,11 @@ class StammdatenView(ttk.Frame):
         ttk.Button(btn_bar, text="Speichern", command=save_record).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(btn_bar, text="Verwerfen / Schließen", command=on_close).pack(side=tk.LEFT)
 
-    # ------------------------------------------------- Worker + Stop
     def _set_busy(self, busy: bool) -> None:
         state = tk.DISABLED if busy else tk.NORMAL
-        for b in (self.btn_new, self.btn_edit, self.btn_reload, self.btn_reset_filter, self.btn_import):
+        for b in (self.btn_reload, self.btn_reset_filter, self.btn_export):
             b.configure(state=state)
+        self._apply_readonly_state(bool(self.get_read_only()) or busy)
         self.btn_stop.configure(state=tk.NORMAL if busy else tk.DISABLED)
 
     def _request_stop(self) -> None:
@@ -412,9 +447,12 @@ class StammdatenView(ttk.Frame):
         self.on_status("Abbruch angefordert – Transaktion wird zurückgerollt…")
 
     def _start_import_csv(self) -> None:
+        if self.get_read_only():
+            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
+            return
         db_path = self.get_db_path()
         if not db_path:
-            messagebox.showwarning("Keine Datenbank", "Bitte zuerst eine data.db verbinden.", parent=self)
+            messagebox.showwarning("Keine Datenbank", "Bitte in den Einstellungen eine data.db verbinden.", parent=self)
             return
         csv_file = filedialog.askopenfilename(
             parent=self,
@@ -446,8 +484,7 @@ class StammdatenView(ttk.Frame):
         imported = 0
         try:
             with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-                reader = csv.DictReader(fh, delimiter=";")
-                rows = list(reader)
+                rows = list(csv.DictReader(fh, delimiter=";"))
 
             total = max(1, len(rows))
             conn.execute("BEGIN")
