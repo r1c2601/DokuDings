@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import sqlite3
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -8,6 +9,16 @@ from typing import Callable, Optional
 
 from brief_engine import read_records, write_log
 from db_core import connect_sqlite, init_data_db
+
+
+def _open_db(db_path: Path, read_only: bool = False) -> sqlite3.Connection:
+    conn = connect_sqlite(db_path)
+    if read_only:
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except Exception:
+            pass
+    return conn
 
 
 class StammdatenView(ttk.Frame):
@@ -177,7 +188,7 @@ class StammdatenView(ttk.Frame):
         if not self.get_read_only():
             init_data_db(db_path)
 
-        conn = connect_sqlite(db_path, read_only=self.get_read_only())
+        conn = _open_db(db_path, read_only=self.get_read_only())
         try:
             rows = conn.execute(
                 """
@@ -274,7 +285,7 @@ class StammdatenView(ttk.Frame):
             parent=self,
         ):
             return
-        conn = connect_sqlite(db_path, read_only=False)
+        conn = _open_db(db_path, read_only=False)
         try:
             with conn:
                 conn.execute("DELETE FROM kunden WHERE id = ?", (row["id"],))
@@ -310,7 +321,7 @@ class StammdatenView(ttk.Frame):
         if not step2:
             return
 
-        conn = connect_sqlite(db_path, read_only=False)
+        conn = _open_db(db_path, read_only=False)
         try:
             with conn:
                 conn.execute("DELETE FROM preis_historie")
@@ -413,7 +424,7 @@ class StammdatenView(ttk.Frame):
                 vars_map["hinweis"].get().strip(),
             )
 
-            conn = connect_sqlite(db_path, read_only=False)
+            conn = _open_db(db_path, read_only=False)
             try:
                 with conn:
                     if row is None:
@@ -494,7 +505,7 @@ class StammdatenView(ttk.Frame):
                 return default
 
         imported = 0
-        conn = connect_sqlite(db_path, read_only=False)
+        conn = _open_db(db_path, read_only=False)
         try:
             with conn:
                 for rec in records:
@@ -509,11 +520,21 @@ class StammdatenView(ttk.Frame):
                     alt_p = to_float(rec.get("alter_preis"))
                     kost_pct = to_float(rec.get("kostensteigerung_pct"))
                     neu_p = to_float(rec.get("neuer_preis"))
-                    diff_p = to_float(rec.get("differenz")) if rec.get("differenz") not in (None, "") else round(neu_p - alt_p, 2)
-                    pct = to_float(rec.get("steigerung_prozent")) if rec.get("steigerung_prozent") not in (None, "") else (
-                        round(((neu_p - alt_p) / alt_p) * 100.0, 2) if alt_p > 0 else 0.0
+                    diff_p = (
+                        to_float(rec.get("differenz"))
+                        if rec.get("differenz") not in (None, "")
+                        else round(neu_p - alt_p, 2)
                     )
-                    aktiv = 1 if str(rec.get("sendung_aktiv") or "1").strip().lower() in ("1", "true", "ja", "yes") else 0
+                    pct = (
+                        to_float(rec.get("steigerung_prozent"))
+                        if rec.get("steigerung_prozent") not in (None, "")
+                        else (round(((neu_p - alt_p) / alt_p) * 100.0, 2) if alt_p > 0 else 0.0)
+                    )
+                    aktiv = (
+                        1
+                        if str(rec.get("sendung_aktiv") or "1").strip().lower() in ("1", "true", "ja", "yes")
+                        else 0
+                    )
 
                     conn.execute(
                         """
@@ -602,7 +623,7 @@ class StammdatenView(ttk.Frame):
         dlg.grab_set()
         dlg.geometry("640x300")
 
-        conn = connect_sqlite(db_path, read_only=self.get_read_only())
+        conn = _open_db(db_path, read_only=self.get_read_only())
         try:
             rows = [dict(r) for r in conn.execute("SELECT * FROM preis_klassen ORDER BY code").fetchall()]
         finally:
@@ -618,7 +639,9 @@ class StammdatenView(ttk.Frame):
         editors = []
         for r_idx, r in enumerate(rows, start=1):
             v_name = tk.StringVar(value=str(r.get("bezeichnung") or ""))
-            v_q = tk.StringVar(value=str(r.get("weitergabe_quote") if r.get("weitergabe_quote") is not None else 1.0))
+            v_q = tk.StringVar(
+                value=str(r.get("weitergabe_quote") if r.get("weitergabe_quote") is not None else 1.0)
+            )
             v_cap = tk.StringVar(value="" if r.get("max_steigerung_pct") is None else str(r.get("max_steigerung_pct")))
             v_desc = tk.StringVar(value=str(r.get("beschreibung") or ""))
 
@@ -633,7 +656,7 @@ class StammdatenView(ttk.Frame):
             if self.get_read_only():
                 messagebox.showwarning("Read-only", "Im Abteilungs-Share (Read-only) nicht speicherbar.", parent=dlg)
                 return
-            conn_w = connect_sqlite(db_path, read_only=False)
+            conn_w = _open_db(db_path, read_only=False)
             try:
                 with conn_w:
                     for code, v_name, v_q, v_cap, v_desc in editors:
@@ -685,9 +708,9 @@ class StammdatenView(ttk.Frame):
         ttk.Entry(frm, textvariable=v_kost).grid(row=1, column=1, sticky=tk.EW, pady=6)
 
         ttk.Label(frm, text="Rechenbasis:").grid(row=2, column=0, sticky=tk.W, pady=6)
-        ttk.Combobox(
-            frm, textvariable=v_basis, state="readonly", values=["neuer_preis", "alter_preis"]
-        ).grid(row=2, column=1, sticky=tk.EW, pady=6)
+        ttk.Combobox(frm, textvariable=v_basis, state="readonly", values=["neuer_preis", "alter_preis"]).grid(
+            row=2, column=1, sticky=tk.EW, pady=6
+        )
 
         def run_hike() -> None:
             try:
@@ -698,7 +721,7 @@ class StammdatenView(ttk.Frame):
                 return
 
             basis_col = "neuer_preis" if v_basis.get() == "neuer_preis" else "alter_preis"
-            conn = connect_sqlite(db_path, read_only=False)
+            conn = _open_db(db_path, read_only=False)
             try:
                 klassen = {
                     int(r["code"]): dict(r)
@@ -711,7 +734,9 @@ class StammdatenView(ttk.Frame):
                         basis = float(k.get(basis_col) or k.get("alter_preis") or 0.0)
                         if basis <= 0:
                             continue
-                        kl = klassen.get(int(k.get("klasse_code") or 1), {"weitergabe_quote": 1.0, "max_steigerung_pct": None})
+                        kl = klassen.get(
+                            int(k.get("klasse_code") or 1), {"weitergabe_quote": 1.0, "max_steigerung_pct": None}
+                        )
                         quote = float(kl.get("weitergabe_quote") if kl.get("weitergabe_quote") is not None else 1.0)
                         pct = kost * quote
                         cap = kl.get("max_steigerung_pct")
