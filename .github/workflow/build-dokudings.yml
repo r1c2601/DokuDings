@@ -1,0 +1,78 @@
+name: Build DokuDings v1.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Versionskennzeichen (z. B. v1.2)"
+        required: false
+        default: "v1.2"
+        type: string
+      clean_build:
+        description: "Vorher build/ und dist/ komplett löschen"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: build-dokudings-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller pillow openpyxl pywin32
+
+      - name: Alte Build-Artefakte aufräumen
+        if: inputs.clean_build
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, dist, *.spec
+
+      - name: DokuDings.exe (--onefile) bauen
+        shell: pwsh
+        run: |
+          $addDataArgs = @()
+          if (Test-Path "piepmatz_button.ico") {
+            $addDataArgs += @("--add-data", "piepmatz_button.ico;.")
+          }
+          if (Test-Path "mailvorlage.oft") {
+            $addDataArgs += @("--add-data", "mailvorlage.oft;.")
+          }
+
+          $iconArgs = @()
+          if (Test-Path "piepmatz_button.ico") {
+            $iconArgs = @("--icon", "piepmatz_button.ico")
+          }
+
+          pyinstaller `
+            --noconfirm `
+            --onefile `
+            --windowed `
+            --name "DokuDings" `
+            --hidden-import "PIL._tkinter_finder" `
+            --hidden-import "win32com.client" `
+            @iconArgs `
+            @addDataArgs `
+            main_dokudings.py
+
+      - name: EXE als Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: DokuDings-${{ inputs.app_version }}-win64
+          path: dist/DokuDings.exe
+          if-no-files-found: error
