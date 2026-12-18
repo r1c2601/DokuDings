@@ -10,6 +10,28 @@ from typing import Callable, Optional
 from brief_engine import read_records, write_log
 from db_core import connect_sqlite, init_data_db
 
+KUNDEN_EXTRA_COLUMNS: dict[str, str] = {
+    "extern_key": "TEXT",
+    "firma": "TEXT",
+    "person": "TEXT",
+    "abteilung": "TEXT",
+    "strasse": "TEXT",
+    "plz": "TEXT",
+    "ort": "TEXT",
+    "region": "TEXT",
+    "telefon": "TEXT",
+    "mail": "TEXT",
+    "klasse_code": "INTEGER DEFAULT 1",
+    "kategorie": "TEXT",
+    "sendung_aktiv": "INTEGER DEFAULT 1",
+    "alter_preis": "REAL DEFAULT 0",
+    "kostensteigerung_pct": "REAL DEFAULT 0",
+    "steigerung_prozent": "REAL DEFAULT 0",
+    "neuer_preis": "REAL DEFAULT 0",
+    "differenz": "REAL DEFAULT 0",
+    "hinweis": "TEXT",
+}
+
 
 def _open_db(db_path: Path, read_only: bool = False) -> sqlite3.Connection:
     conn = connect_sqlite(db_path)
@@ -19,6 +41,37 @@ def _open_db(db_path: Path, read_only: bool = False) -> sqlite3.Connection:
         except Exception:
             pass
     return conn
+
+
+def _get_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    cols: set[str] = set()
+    for r in rows:
+        if isinstance(r, sqlite3.Row):
+            cols.add(str(r["name"]))
+        else:
+            cols.add(str(r[1]))
+    return cols
+
+
+def _ensure_kunden_schema(db_path: Path, read_only: bool) -> set[str]:
+    conn = _open_db(db_path, read_only=read_only)
+    try:
+        existing = _get_table_columns(conn, "kunden")
+        if read_only:
+            return existing
+
+        missing = [col for col in KUNDEN_EXTRA_COLUMNS if col not in existing]
+        if missing:
+            with conn:
+                for col in missing:
+                    col_def = KUNDEN_EXTRA_COLUMNS[col]
+                    conn.execute(f"ALTER TABLE kunden ADD COLUMN {col} {col_def}")
+                    write_log("INFO", f"DB-Migration: Spalte kunden.{col} ergänzt in {db_path}")
+            existing = _get_table_columns(conn, "kunden")
+        return existing
+    finally:
+        conn.close()
 
 
 class StammdatenView(ttk.Frame):
@@ -188,16 +241,19 @@ class StammdatenView(ttk.Frame):
         if not self.get_read_only():
             init_data_db(db_path)
 
+        cols = _ensure_kunden_schema(db_path, read_only=self.get_read_only())
+        select_exprs = []
+        for col in ("id", *KUNDEN_EXTRA_COLUMNS.keys()):
+            if col in cols:
+                select_exprs.append(col)
+            elif col != "id":
+                select_exprs.append(f"'' AS {col}")
+
+        order_by = "firma COLLATE NOCASE, id" if "firma" in cols else "id"
         conn = _open_db(db_path, read_only=self.get_read_only())
         try:
             rows = conn.execute(
-                """
-                SELECT id, extern_key, firma, person, abteilung, strasse, plz, ort, region,
-                       telefon, mail, klasse_code, kategorie, sendung_aktiv,
-                       alter_preis, kostensteigerung_pct, steigerung_prozent, neuer_preis, differenz, hinweis
-                FROM kunden
-                ORDER BY firma COLLATE NOCASE, id
-                """
+                f"SELECT {', '.join(select_exprs)} FROM kunden ORDER BY {order_by}"
             ).fetchall()
             self.all_rows = [dict(r) for r in rows]
         finally:
@@ -424,30 +480,23 @@ class StammdatenView(ttk.Frame):
                 vars_map["hinweis"].get().strip(),
             )
 
+            cols = _ensure_kunden_schema(db_path, read_only=False)
+            col_names = list(KUNDEN_EXTRA_COLUMNS.keys())
             conn = _open_db(db_path, read_only=False)
             try:
                 with conn:
                     if row is None:
+                        placeholders = ",".join("?" for _ in col_names)
                         conn.execute(
-                            """
-                            INSERT INTO kunden(
-                                extern_key, firma, person, abteilung, strasse, plz, ort, region,
-                                telefon, mail, klasse_code, kategorie, sendung_aktiv,
-                                alter_preis, kostensteigerung_pct, steigerung_prozent, neuer_preis, differenz, hinweis
-                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                            """,
+                            f"INSERT INTO kunden({', '.join(col_names)}) VALUES({placeholders})",
                             payload,
                         )
                     else:
+                        set_clause = ", ".join(f"{c}=?" for c in col_names if c in cols)
+                        filtered_vals = [val for c, val in zip(col_names, payload) if c in cols]
                         conn.execute(
-                            """
-                            UPDATE kunden SET
-                                extern_key=?, firma=?, person=?, abteilung=?, strasse=?, plz=?, ort=?, region=?,
-                                telefon=?, mail=?, klasse_code=?, kategorie=?, sendung_aktiv=?,
-                                alter_preis=?, kostensteigerung_pct=?, steigerung_prozent=?, neuer_preis=?, differenz=?, hinweis=?
-                            WHERE id=?
-                            """,
-                            payload + (row["id"],),
+                            f"UPDATE kunden SET {set_clause} WHERE id=?",
+                            [*filtered_vals, row["id"]],
                         )
             finally:
                 conn.close()
@@ -504,6 +553,7 @@ class StammdatenView(ttk.Frame):
             except ValueError:
                 return default
 
+        _ensure_kunden_schema(db_path, read_only=False)
         imported = 0
         conn = _open_db(db_path, read_only=False)
         try:
