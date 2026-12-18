@@ -1,931 +1,750 @@
 from __future__ import annotations
 
 import csv
-import datetime
-import queue
-import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Any
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable, Optional
 
+from brief_engine import read_records, write_log
 from db_core import connect_sqlite, init_data_db
-from ui_dialogs import confirm_unsaved_changes
-
-COLUMNS = [
-    ("id", "ID", 55),
-    ("extern_key", "Key", 120),
-    ("firma", "Firma", 180),
-    ("person", "Ansprechpartner", 140),
-    ("plz", "PLZ", 70),
-    ("ort", "Ort", 120),
-    ("region", "Region", 95),
-    ("klasse_code", "Klasse", 70),
-    ("kategorie", "Kategorie", 105),
-    ("sendung_aktiv", "Aktiv", 60),
-    ("alter_preis", "Alter Preis", 90),
-    ("kostensteigerung_pct", "Kosten %", 85),
-    ("steigerung_prozent", "Effektiv %", 85),
-    ("neuer_preis", "Neuer Preis", 95),
-    ("differenz", "Differenz", 85),
-    ("hinweis", "Hinweis", 190),
-]
-
-EDITABLE_COLS = [
-    "extern_key",
-    "firma",
-    "person",
-    "plz",
-    "ort",
-    "region",
-    "klasse_code",
-    "individueller_faktor",
-    "kategorie",
-    "sendung_aktiv",
-    "alter_preis",
-    "kostensteigerung_pct",
-    "steigerung_prozent",
-    "neuer_preis",
-    "hinweis",
-]
-
-DEFAULT_CLASSES = [
-    ("1", "Klasse 1 – volle Weitergabe", 1.0, None, 10),
-    ("2", "Klasse 2 – hoch (85 %)", 0.85, None, 20),
-    ("3", "Klasse 3 – standard (70 %)", 0.70, None, 30),
-    ("4", "Klasse 4 – kulant (50 %)", 0.50, None, 40),
-    ("5", "Klasse 5 – Bestandsschutz (0 %)", 0.0, 0.0, 50),
-]
-
-
-def _parse_float(raw: str | None) -> float | None:
-    if raw is None:
-        return None
-    s = str(raw).strip().replace("€", "").replace("%", "").replace(" ", "")
-    if not s:
-        return None
-    if "," in s and "." in s:
-        s = s.replace(".", "").replace(",", ".")
-    elif "," in s:
-        s = s.replace(",", ".")
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
-def _compute_prices(
-    alter_preis: float | None,
-    steigerung_pct: float | None,
-    neuer_preis: float | None,
-) -> tuple[float | None, float | None, float | None]:
-    pct = steigerung_pct
-    if pct is not None and 0 < abs(pct) < 1:
-        pct = pct * 100.0
-
-    if alter_preis is not None and pct is not None and neuer_preis is None:
-        neuer_preis = round(alter_preis * (1.0 + pct / 100.0), 2)
-    elif alter_preis is not None and neuer_preis is not None and pct is None and alter_preis != 0:
-        pct = round(((neuer_preis - alter_preis) / alter_preis) * 100.0, 2)
-
-    differenz = None
-    if alter_preis is not None and neuer_preis is not None:
-        differenz = round(neuer_preis - alter_preis, 2)
-
-    return pct, neuer_preis, differenz
-
-
-def berechne_jahreserhoehung(
-    alter_preis: float | None,
-    kostensteigerung_pct: float | None,
-    weitergabe_quote: float,
-    individueller_faktor: float | None = None,
-    max_steigerung_pct: float | None = None,
-) -> tuple[float | None, float | None, float | None]:
-    if alter_preis is None or kostensteigerung_pct is None:
-        return None, None, None
-
-    quote = individueller_faktor if individueller_faktor is not None else weitergabe_quote
-    effektiv_pct = kostensteigerung_pct * quote
-    if max_steigerung_pct is not None:
-        effektiv_pct = min(effektiv_pct, max_steigerung_pct)
-
-    effektiv_pct = round(effektiv_pct, 2)
-    neuer_preis = round(alter_preis * (1.0 + effektiv_pct / 100.0), 2)
-    differenz = round(neuer_preis - alter_preis, 2)
-    return effektiv_pct, neuer_preis, differenz
-
-
-def ensure_pricing_schema(db_path: Path) -> None:
-    """Legt preis_klassen, preis_historie und fehlende Spalten in kunden sicher an."""
-    init_data_db(db_path)
-    conn = connect_sqlite(db_path)
-    try:
-        with conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS preis_klassen (
-                    code TEXT PRIMARY KEY,
-                    bezeichnung TEXT NOT NULL,
-                    weitergabe_quote REAL NOT NULL DEFAULT 1.0,
-                    max_steigerung_pct REAL,
-                    sort_order INTEGER NOT NULL DEFAULT 0
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS preis_historie (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    kunde_id INTEGER NOT NULL REFERENCES kunden(id),
-                    jahr INTEGER NOT NULL,
-                    klasse_code TEXT,
-                    alter_preis REAL,
-                    kostensteigerung_pct REAL,
-                    weitergabe_quote REAL,
-                    neuer_preis REAL,
-                    erstellt_am TEXT DEFAULT (datetime('now', 'localtime'))
-                )
-                """
-            )
-            existing_cols = {
-                r["name"] for r in conn.execute("PRAGMA table_info(kunden)").fetchall()
-            }
-            for col_name, col_def in (
-                ("klasse_code", "TEXT"),
-                ("individueller_faktor", "REAL"),
-                ("kostensteigerung_pct", "REAL"),
-            ):
-                if col_name not in existing_cols:
-                    conn.execute(f"ALTER TABLE kunden ADD COLUMN {col_name} {col_def}")
-
-            cnt = conn.execute("SELECT COUNT(*) AS n FROM preis_klassen").fetchone()["n"]
-            if cnt == 0:
-                conn.executemany(
-                    """
-                    INSERT INTO preis_klassen
-                    (code, bezeichnung, weitergabe_quote, max_steigerung_pct, sort_order)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    DEFAULT_CLASSES,
-                )
-    finally:
-        conn.close()
-
-
-class PreisKlassenDialog(tk.Toplevel):
-    """Pflege der flexiblen Kunden-/Preisklassen (z. B. 1..5, A..E)."""
-
-    def __init__(self, parent: tk.Misc, db_path: Path, on_changed=None) -> None:
-        super().__init__(parent)
-        self.title("Preis- & Kundenklassen verwalten")
-        self.geometry("680x420")
-        self.transient(parent)
-        self.grab_set()
-        self.db_path = db_path
-        self.on_changed = on_changed or (lambda: None)
-
-        self._build_ui()
-        self._load()
-
-    def _build_ui(self) -> None:
-        cols = ("code", "bezeichnung", "weitergabe_quote", "max_steigerung_pct", "sort_order")
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=10)
-        headers = [
-            ("code", "Code", 70),
-            ("bezeichnung", "Bezeichnung", 240),
-            ("weitergabe_quote", "Quote (1.0=100%)", 120),
-            ("max_steigerung_pct", "Deckel %", 90),
-            ("sort_order", "Sort", 60),
-        ]
-        for cid, label, w in headers:
-            self.tree.heading(cid, text=label)
-            self.tree.column(cid, width=w, anchor=tk.W)
-        self.tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
-        self.tree.bind("<<TreeviewSelect>>", self._on_select)
-
-        form = ttk.LabelFrame(self, text="Klasse anlegen / bearbeiten", padding=8)
-        form.pack(fill=tk.X, padx=10, pady=(0, 6))
-
-        self.v_code = tk.StringVar()
-        self.v_bez = tk.StringVar()
-        self.v_quote = tk.StringVar(value="1.0")
-        self.v_deckel = tk.StringVar()
-        self.v_sort = tk.StringVar(value="10")
-
-        ttk.Label(form, text="Code:").grid(row=0, column=0, sticky=tk.W, padx=(0, 4))
-        ttk.Entry(form, textvariable=self.v_code, width=8).grid(row=0, column=1, sticky=tk.W, padx=(0, 10))
-        ttk.Label(form, text="Bezeichnung:").grid(row=0, column=2, sticky=tk.W, padx=(0, 4))
-        ttk.Entry(form, textvariable=self.v_bez, width=30).grid(row=0, column=3, sticky=tk.EW)
-        form.columnconfigure(3, weight=1)
-
-        ttk.Label(form, text="Quote (0..1):").grid(row=1, column=0, sticky=tk.W, pady=(6, 0), padx=(0, 4))
-        ttk.Entry(form, textvariable=self.v_quote, width=8).grid(row=1, column=1, sticky=tk.W, pady=(6, 0))
-        ttk.Label(form, text="Deckel % (opt.):").grid(row=1, column=2, sticky=tk.W, pady=(6, 0), padx=(0, 4))
-        row2 = ttk.Frame(form)
-        row2.grid(row=1, column=3, sticky=tk.W, pady=(6, 0))
-        ttk.Entry(row2, textvariable=self.v_deckel, width=10).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Label(row2, text="Sort:").pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(row2, textvariable=self.v_sort, width=6).pack(side=tk.LEFT)
-
-        btns = ttk.Frame(self, padding=(10, 0, 10, 10))
-        btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Speichern", command=self._save).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(btns, text="Löschen", command=self._delete).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(btns, text="Schließen", command=self.destroy).pack(side=tk.RIGHT)
-
-    def _load(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        conn = connect_sqlite(self.db_path)
-        try:
-            rows = conn.execute("SELECT * FROM preis_klassen ORDER BY sort_order, code").fetchall()
-            for r in rows:
-                self.tree.insert(
-                    "",
-                    tk.END,
-                    iid=r["code"],
-                    values=(
-                        r["code"],
-                        r["bezeichnung"],
-                        r["weitergabe_quote"],
-                        "" if r["max_steigerung_pct"] is None else r["max_steigerung_pct"],
-                        r["sort_order"],
-                    ),
-                )
-        finally:
-            conn.close()
-
-    def _on_select(self, _evt) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            return
-        vals = self.tree.item(sel[0], "values")
-        self.v_code.set(vals[0])
-        self.v_bez.set(vals[1])
-        self.v_quote.set(vals[2])
-        self.v_deckel.set(vals[3])
-        self.v_sort.set(vals[4])
-
-    def _save(self) -> None:
-        code = self.v_code.get().strip()
-        bez = self.v_bez.get().strip()
-        quote = _parse_float(self.v_quote.get())
-        deckel = _parse_float(self.v_deckel.get())
-        sort_val = int(_parse_float(self.v_sort.get()) or 0)
-        if not code or not bez or quote is None:
-            messagebox.showwarning("Eingabe fehlt", "Code, Bezeichnung und Quote sind Pflichtfelder.", parent=self)
-            return
-        conn = connect_sqlite(self.db_path)
-        try:
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO preis_klassen
-                    (code, bezeichnung, weitergabe_quote, max_steigerung_pct, sort_order)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(code) DO UPDATE SET
-                        bezeichnung=excluded.bezeichnung,
-                        weitergabe_quote=excluded.weitergabe_quote,
-                        max_steigerung_pct=excluded.max_steigerung_pct,
-                        sort_order=excluded.sort_order
-                    """,
-                    (code, bez, quote, deckel, sort_val),
-                )
-        finally:
-            conn.close()
-        self._load()
-        self.on_changed()
-
-    def _delete(self) -> None:
-        code = self.v_code.get().strip()
-        if not code:
-            return
-        if not messagebox.askyesno("Löschen", f"Klasse '{code}' wirklich löschen?", parent=self):
-            return
-        conn = connect_sqlite(self.db_path)
-        try:
-            with conn:
-                conn.execute("DELETE FROM preis_klassen WHERE code=?", (code,))
-        finally:
-            conn.close()
-        self._load()
-        self.on_changed()
 
 
 class StammdatenView(ttk.Frame):
     def __init__(
         self,
         parent: tk.Misc,
-        get_db_path,
-        on_status=None,
-        get_read_only=lambda: False,
+        get_db_path: Callable[[], Optional[Path]],
+        on_status: Callable[[str], None],
+        get_read_only: Optional[Callable[[], bool]] = None,
     ) -> None:
-        super().__init__(parent, padding=6)
+        super().__init__(parent)
         self.get_db_path = get_db_path
-        self.get_read_only = get_read_only
-        self.on_status = on_status or (lambda _msg: None)
+        self.on_status = on_status
+        self.get_read_only = get_read_only or (lambda: False)
 
-        self.all_rows: list[dict[str, Any]] = []
-        self.filtered_rows: list[dict[str, Any]] = []
-        self.filter_vars: dict[str, tk.StringVar] = {}
-        self.filter_entries: list[ttk.Entry] = []
-
-        self.worker_thread: threading.Thread | None = None
-        self.stop_event = threading.Event()
-        self.msg_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.all_rows: list[dict] = []
+        self.filtered_rows: list[dict] = []
+        self.write_widgets: list[tk.Widget] = []
 
         self._build_ui()
-        self._bind_keys()
-        self.after(100, self._poll_queue)
         self.reload_data()
 
     def _build_ui(self) -> None:
-        filter_outer = ttk.Frame(self)
-        filter_outer.pack(fill=tk.X, pady=(0, 2))
+        top = ttk.Frame(self, padding=(6, 6, 6, 4))
+        top.pack(fill=tk.X)
 
-        self.filter_canvas = tk.Canvas(filter_outer, height=30, highlightthickness=0)
-        self.filter_canvas.pack(fill=tk.X, expand=True)
+        ttk.Label(top, text="Suche:").pack(side=tk.LEFT, padx=(0, 4))
+        self.search_var = tk.StringVar()
+        ent = ttk.Entry(top, textvariable=self.search_var, width=28)
+        ent.pack(side=tk.LEFT, padx=(0, 6))
+        ent.bind("<KeyRelease>", lambda _e: self._apply_filter())
 
-        self.filter_inner = ttk.Frame(self.filter_canvas)
-        self.filter_canvas.create_window((0, 0), window=self.filter_inner, anchor="nw")
+        ttk.Label(top, text="Klasse:").pack(side=tk.LEFT, padx=(6, 4))
+        self.klasse_var = tk.StringVar(value="Alle")
+        cmb_k = ttk.Combobox(
+            top,
+            textvariable=self.klasse_var,
+            state="readonly",
+            width=8,
+            values=["Alle", "1", "2", "3", "4", "5"],
+        )
+        cmb_k.pack(side=tk.LEFT, padx=(0, 6))
+        cmb_k.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
 
-        total_width = 0
-        for col_id, _col_label, width in COLUMNS:
-            var = tk.StringVar()
-            var.trace_add("write", lambda *_args: self._apply_filters())
-            self.filter_vars[col_id] = var
+        ttk.Button(top, text="Neu laden", command=self.reload_data).pack(side=tk.LEFT, padx=2)
 
-            entry = ttk.Entry(self.filter_inner, textvariable=var)
-            entry.place(x=total_width, y=2, width=width - 2, height=24)
-            self.filter_entries.append(entry)
-            total_width += width
+        btn_new = ttk.Button(top, text="Neu", command=self._add_row)
+        btn_new.pack(side=tk.LEFT, padx=2)
+        self.write_widgets.append(btn_new)
 
-        self.filter_inner.configure(width=total_width, height=28)
-        self.filter_canvas.configure(scrollregion=(0, 0, total_width, 28))
+        btn_edit = ttk.Button(top, text="Bearbeiten", command=self._edit_row)
+        btn_edit.pack(side=tk.LEFT, padx=2)
+        self.write_widgets.append(btn_edit)
 
-        table_frame = ttk.Frame(self)
-        table_frame.pack(fill=tk.BOTH, expand=True)
+        btn_del = ttk.Button(top, text="Löschen", command=self._delete_row)
+        btn_del.pack(side=tk.LEFT, padx=2)
+        self.write_widgets.append(btn_del)
 
-        col_ids = [c[0] for c in COLUMNS]
-        self.tree = ttk.Treeview(table_frame, columns=col_ids, show="headings", selectmode="browse")
+        btn_clear = ttk.Button(top, text="Daten leeren…", command=self._clear_all_customer_data)
+        btn_clear.pack(side=tk.LEFT, padx=(2, 8))
+        self.write_widgets.append(btn_clear)
 
-        for col_id, col_label, width in COLUMNS:
-            self.tree.heading(col_id, text=col_label, command=lambda cid=col_id: self._sort_by(cid))
-            self.tree.column(col_id, width=width, minwidth=50, stretch=False, anchor=tk.W)
+        btn_imp = ttk.Button(top, text="Import CSV/Excel…", command=self._import_file)
+        btn_imp.pack(side=tk.LEFT, padx=2)
+        self.write_widgets.append(btn_imp)
 
-        self.v_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.h_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self._on_hscroll)
+        ttk.Button(top, text="Export CSV…", command=self._export_csv).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="Preis-Klassen", command=self._open_klassen_dialog).pack(side=tk.LEFT, padx=(10, 2))
 
-        self.tree.configure(yscrollcommand=self.v_scroll.set, xscrollcommand=self._on_tree_xscroll)
-        self.tree.grid(row=0, column=0, sticky=tk.NSEW)
-        self.v_scroll.grid(row=0, column=1, sticky=tk.NS)
-        self.h_scroll.grid(row=1, column=0, sticky=tk.EW)
+        btn_hike = ttk.Button(top, text="Jahreserhöhung…", command=self._open_hike_dialog)
+        btn_hike.pack(side=tk.LEFT, padx=2)
+        self.write_widgets.append(btn_hike)
 
-        table_frame.rowconfigure(0, weight=1)
-        table_frame.columnconfigure(0, weight=1)
+        cols = (
+            "id",
+            "extern_key",
+            "firma",
+            "person",
+            "plz",
+            "ort",
+            "klasse_code",
+            "alter_preis",
+            "neuer_preis",
+            "differenz",
+            "sendung_aktiv",
+        )
+        wrap = ttk.Frame(self, padding=(6, 0, 6, 4))
+        wrap.pack(fill=tk.BOTH, expand=True)
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
 
-        prog_frame = ttk.Frame(self)
-        prog_frame.pack(fill=tk.X, pady=(4, 2))
-        self.progress = ttk.Progressbar(prog_frame, mode="determinate")
-        self.progress.pack(fill=tk.X, expand=True)
+        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
+        headers = {
+            "id": "ID",
+            "extern_key": "Key",
+            "firma": "Firma",
+            "person": "Person",
+            "plz": "PLZ",
+            "ort": "Ort",
+            "klasse_code": "Klasse",
+            "alter_preis": "Alter Preis",
+            "neuer_preis": "Neuer Preis",
+            "differenz": "Diff.",
+            "sendung_aktiv": "Aktiv",
+        }
+        widths = {
+            "id": 55,
+            "extern_key": 150,
+            "firma": 210,
+            "person": 150,
+            "plz": 70,
+            "ort": 140,
+            "klasse_code": 65,
+            "alter_preis": 95,
+            "neuer_preis": 95,
+            "differenz": 85,
+            "sendung_aktiv": 60,
+        }
+        for c in cols:
+            self.tree.heading(c, text=headers[c])
+            anchor = tk.E if c in ("alter_preis", "neuer_preis", "differenz") else tk.W
+            self.tree.column(c, width=widths[c], anchor=anchor)
 
-        btns = ttk.Frame(self)
-        btns.pack(fill=tk.X, pady=(4, 0))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.bind("<Double-1>", lambda _e: self._edit_row())
 
-        self.btn_new = ttk.Button(btns, text="Neuer Datensatz", command=self._open_edit_dialog_new)
-        self.btn_edit = ttk.Button(btns, text="Bearbeiten", command=self._open_edit_dialog_selected)
-        self.btn_classes = ttk.Button(btns, text="Preis-Klassen", command=self._open_classes_dialog)
-        self.btn_calc = ttk.Button(btns, text="Jahreserhöhung…", command=self._run_yearly_increase)
-        self.btn_reload = ttk.Button(btns, text="Neu laden", command=self.reload_data)
-        self.btn_reset_filter = ttk.Button(btns, text="Filter löschen", command=self.reset_filters)
-        self.btn_import = ttk.Button(btns, text="Import CSV…", command=self._start_import_csv)
-        self.btn_export = ttk.Button(btns, text="Export CSV…", command=self._export_csv)
-        self.btn_stop = ttk.Button(btns, text="Stop", command=self._request_stop, state=tk.DISABLED)
+        ysb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=ysb.set)
+        ysb.grid(row=0, column=1, sticky="ns")
 
-        for b in (
-            self.btn_new,
-            self.btn_edit,
-            self.btn_classes,
-            self.btn_calc,
-            self.btn_reload,
-            self.btn_reset_filter,
-            self.btn_import,
-            self.btn_export,
-        ):
-            b.pack(side=tk.LEFT, padx=(0, 5))
+        self.info_var = tk.StringVar(value="0 Datensätze")
+        ttk.Label(self, textvariable=self.info_var, padding=(8, 2, 8, 6), foreground="#444444").pack(
+            anchor=tk.W
+        )
 
-        self.btn_stop.pack(side=tk.RIGHT)
-        self.tree.bind("<Double-1>", lambda _e: self._open_edit_dialog_selected())
+    def _update_readonly_state(self) -> None:
+        db_path = self.get_db_path()
+        ro = bool(self.get_read_only()) or (db_path is None)
+        state = tk.DISABLED if ro else tk.NORMAL
+        for w in self.write_widgets:
+            w.configure(state=state)
 
-    def _on_hscroll(self, *args) -> None:
-        self.tree.xview(*args)
-        self.filter_canvas.xview(*args)
-
-    def _on_tree_xscroll(self, first: str, last: str) -> None:
-        self.h_scroll.set(first, last)
-        self.filter_canvas.xview_moveto(first)
-
-    def _bind_keys(self) -> None:
-        self.tree.bind("<Prior>", lambda _e: self._jump_rows(-15))
-        self.tree.bind("<Next>", lambda _e: self._jump_rows(15))
-        self.tree.bind("<Home>", lambda _e: self._jump_edge(first=True))
-        self.tree.bind("<End>", lambda _e: self._jump_edge(first=False))
-        for entry in self.filter_entries:
-            entry.bind("<Escape>", lambda _e: self.reset_filters())
-
-    def _jump_rows(self, delta: int) -> str:
-        children = self.tree.get_children()
-        if not children:
-            return "break"
-        sel = self.tree.selection()
-        idx = children.index(sel[0]) if sel else 0
-        new_idx = max(0, min(len(children) - 1, idx + delta))
-        target = children[new_idx]
-        self.tree.selection_set(target)
-        self.tree.focus(target)
-        self.tree.see(target)
-        return "break"
-
-    def _jump_edge(self, first: bool) -> str:
-        children = self.tree.get_children()
-        if not children:
-            return "break"
-        target = children[0] if first else children[-1]
-        self.tree.selection_set(target)
-        self.tree.focus(target)
-        self.tree.see(target)
-        return "break"
+    def _ensure_write_allowed(self) -> Optional[Path]:
+        db_path = self.get_db_path()
+        if db_path is None:
+            messagebox.showwarning("Keine Datenbank", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return None
+        if self.get_read_only():
+            messagebox.showwarning(
+                "Nur lesend geöffnet",
+                "„Nur lesend öffnen (Abteilungs-Share)“ ist aktiv. Schreibende Aktionen sind gesperrt.",
+                parent=self,
+            )
+            return None
+        return db_path
 
     def reload_data(self) -> None:
+        self._update_readonly_state()
         db_path = self.get_db_path()
-        read_only = bool(self.get_read_only())
-        self._apply_readonly_state(read_only)
-
-        if not db_path or not Path(db_path).exists():
-            self.all_rows = []
-            self._apply_filters()
-            self.on_status("Keine data.db verbunden.")
+        self.all_rows = []
+        if not db_path or not db_path.exists():
+            self.filtered_rows = []
+            self._render_tree()
+            self.info_var.set("Keine data.db verbunden.")
             return
 
-        if not read_only:
-            ensure_pricing_schema(Path(db_path))
+        if not self.get_read_only():
+            init_data_db(db_path)
 
-        conn = connect_sqlite(db_path)
+        conn = connect_sqlite(db_path, read_only=self.get_read_only())
         try:
-            rows = conn.execute("SELECT * FROM kunden ORDER BY firma, id").fetchall()
+            rows = conn.execute(
+                """
+                SELECT id, extern_key, firma, person, abteilung, strasse, plz, ort, region,
+                       telefon, mail, klasse_code, kategorie, sendung_aktiv,
+                       alter_preis, kostensteigerung_pct, steigerung_prozent, neuer_preis, differenz, hinweis
+                FROM kunden
+                ORDER BY firma COLLATE NOCASE, id
+                """
+            ).fetchall()
             self.all_rows = [dict(r) for r in rows]
         finally:
             conn.close()
 
-        self._apply_filters()
-        mode_lbl = " (Read-only)" if read_only else ""
-        self.on_status(f"{len(self.all_rows)} Datensätze aus {Path(db_path).name} geladen{mode_lbl}.")
+        self._apply_filter()
+        mode_txt = " (READ-ONLY)" if self.get_read_only() else ""
+        self.on_status(f"Stammdaten geladen: {len(self.all_rows)} Einträge{mode_txt}")
 
-    def _apply_readonly_state(self, read_only: bool) -> None:
-        write_state = tk.DISABLED if read_only else tk.NORMAL
-        for b in (self.btn_new, self.btn_edit, self.btn_classes, self.btn_calc, self.btn_import):
-            b.configure(state=write_state)
+    def _apply_filter(self) -> None:
+        q = self.search_var.get().strip().lower()
+        kl = self.klasse_var.get()
 
-    def reset_filters(self) -> None:
-        for var in self.filter_vars.values():
-            var.set("")
-        self._apply_filters()
+        out = []
+        for r in self.all_rows:
+            if kl != "Alle" and str(r.get("klasse_code", "")) != kl:
+                continue
+            if q:
+                hay = " ".join(
+                    str(r.get(k) or "") for k in ("extern_key", "firma", "person", "plz", "ort", "mail")
+                ).lower()
+                if q not in hay:
+                    continue
+            out.append(r)
 
-    def _apply_filters(self) -> None:
-        active = {
-            col: var.get().strip().lower()
-            for col, var in self.filter_vars.items()
-            if var.get().strip()
-        }
-        if not active:
-            self.filtered_rows = list(self.all_rows)
-        else:
-            self.filtered_rows = [
-                row
-                for row in self.all_rows
-                if all(needle in str(row.get(col) or "").lower() for col, needle in active.items())
-            ]
-        self._render_tree()
-
-    def _sort_by(self, col_id: str) -> None:
-        reverse = getattr(self, "_sort_rev", {}).get(col_id, False)
-        self._sort_rev = {col_id: not reverse}
-        self.filtered_rows.sort(
-            key=lambda r: (r.get(col_id) is None, str(r.get(col_id) or "").lower()),
-            reverse=reverse,
-        )
+        self.filtered_rows = out
         self._render_tree()
 
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
-        for row in self.filtered_rows:
-            vals = [
-                "Ja"
-                if col == "sendung_aktiv" and row.get(col)
-                else ("Nein" if col == "sendung_aktiv" else ("" if row.get(col) is None else row.get(col)))
-                for col, _lbl, _w in COLUMNS
-            ]
-            self.tree.insert("", tk.END, iid=str(row["id"]), values=vals)
+        for r in self.filtered_rows:
+            vals = (
+                r["id"],
+                r.get("extern_key") or "",
+                r.get("firma") or "",
+                r.get("person") or "",
+                r.get("plz") or "",
+                r.get("ort") or "",
+                r.get("klasse_code") or "",
+                f"{float(r.get('alter_preis') or 0):.2f}",
+                f"{float(r.get('neuer_preis') or 0):.2f}",
+                f"{float(r.get('differenz') or 0):.2f}",
+                "Ja" if int(r.get("sendung_aktiv") or 0) else "Nein",
+            )
+            self.tree.insert("", tk.END, iid=str(r["id"]), values=vals)
+        self.info_var.set(f"Angezeigt: {len(self.filtered_rows)} von {len(self.all_rows)} Kunden")
 
-    def _open_classes_dialog(self) -> None:
-        if self.get_read_only():
-            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
-            return
-        db_path = self.get_db_path()
+    def _selected_row(self) -> Optional[dict]:
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        rid = int(sel[0])
+        for r in self.all_rows:
+            if int(r["id"]) == rid:
+                return r
+        return None
+
+    def _add_row(self) -> None:
+        db_path = self._ensure_write_allowed()
         if not db_path:
-            messagebox.showwarning("Keine Datenbank", "Bitte in den Einstellungen eine data.db verbinden.", parent=self)
             return
-        ensure_pricing_schema(Path(db_path))
-        PreisKlassenDialog(self, Path(db_path), on_changed=self.reload_data)
+        self._open_editor_dialog(db_path, row=None)
 
-    def _run_yearly_increase(self) -> None:
-        if self.get_read_only():
-            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
-            return
-        db_path = self.get_db_path()
+    def _edit_row(self) -> None:
+        db_path = self._ensure_write_allowed()
         if not db_path:
-            messagebox.showwarning("Keine Datenbank", "Bitte in den Einstellungen eine data.db verbinden.", parent=self)
             return
+        row = self._selected_row()
+        if not row:
+            messagebox.showinfo("Hinweis", "Bitte zuerst einen Kunden auswählen.", parent=self)
+            return
+        self._open_editor_dialog(db_path, row=row)
 
-        jahr_str = simpledialog.askstring(
-            "Jahreserhöhung",
-            "Für welches Jahr soll die Runde gespeichert werden?",
-            initialvalue=str(datetime.date.today().year),
+    def _delete_row(self) -> None:
+        db_path = self._ensure_write_allowed()
+        if not db_path:
+            return
+        row = self._selected_row()
+        if not row:
+            messagebox.showinfo("Hinweis", "Bitte zuerst einen Kunden auswählen.", parent=self)
+            return
+        if not messagebox.askyesno(
+            "Löschen bestätigen",
+            f"Kunde #{row['id']} ({row.get('firma') or row.get('extern_key')}) wirklich löschen?",
             parent=self,
-        )
-        if not jahr_str or not jahr_str.strip().isdigit():
+        ):
             return
-        jahr = int(jahr_str.strip())
-
-        pct_str = simpledialog.askstring(
-            "Globale Kostensteigerung (%)",
-            "Wie hoch ist die allgemeine Kostensteigerung in % (z. B. 5,5)?",
-            initialvalue="5,0",
-            parent=self,
-        )
-        kosten_pct = _parse_float(pct_str)
-        if kosten_pct is None:
-            return
-
-        ensure_pricing_schema(Path(db_path))
-        conn = connect_sqlite(db_path)
-        updated = 0
+        conn = connect_sqlite(db_path, read_only=False)
         try:
-            klassen = {
-                r["code"]: dict(r)
-                for r in conn.execute("SELECT * FROM preis_klassen").fetchall()
-            }
-            kunden = conn.execute("SELECT * FROM kunden WHERE sendung_aktiv=1").fetchall()
             with conn:
-                for k in kunden:
-                    alt = k["alter_preis"]
-                    if alt is None:
-                        continue
-                    k_code = k["klasse_code"] or "1"
-                    kl = klassen.get(k_code, {"weitergabe_quote": 1.0, "max_steigerung_pct": None})
-                    eff_pct, neu, diff = berechne_jahreserhoehung(
-                        alter_preis=alt,
-                        kostensteigerung_pct=kosten_pct,
-                        weitergabe_quote=float(kl["weitergabe_quote"]),
-                        individueller_faktor=k["individueller_faktor"],
-                        max_steigerung_pct=kl["max_steigerung_pct"],
-                    )
-                    used_quote = (
-                        k["individueller_faktor"]
-                        if k["individueller_faktor"] is not None
-                        else float(kl["weitergabe_quote"])
-                    )
-                    conn.execute(
-                        """
-                        UPDATE kunden SET
-                            kostensteigerung_pct=?,
-                            steigerung_prozent=?,
-                            neuer_preis=?,
-                            differenz=?,
-                            aktualisiert_am=datetime('now', 'localtime')
-                        WHERE id=?
-                        """,
-                        (kosten_pct, eff_pct, neu, diff, k["id"]),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO preis_historie
-                        (kunde_id, jahr, klasse_code, alter_preis, kostensteigerung_pct, weitergabe_quote, neuer_preis)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (k["id"], jahr, k_code, alt, kosten_pct, used_quote, neu),
-                    )
-                    updated += 1
+                conn.execute("DELETE FROM kunden WHERE id = ?", (row["id"],))
+        finally:
+            conn.close()
+        write_log("INFO", f"Kunde gelöscht: id={row['id']} key={row.get('extern_key')}")
+        self.reload_data()
+
+    def _clear_all_customer_data(self) -> None:
+        db_path = self._ensure_write_allowed()
+        if not db_path:
+            return
+        if not self.all_rows:
+            messagebox.showinfo("Bereits leer", "In der Kundendatenbank sind keine Einträge vorhanden.", parent=self)
+            return
+
+        step1 = messagebox.askyesno(
+            "Daten leeren (1/2)",
+            f"Alle {len(self.all_rows)} Kunden und die gesamte Preishistorie aus\n"
+            f"{db_path.name}\n"
+            "unwiderruflich löschen?\n\n"
+            "Die Preis-Klassen (1–5) bleiben erhalten.",
+            parent=self,
+        )
+        if not step1:
+            return
+
+        step2 = messagebox.askyesno(
+            "Endgültige Bestätigung (2/2)",
+            "Wirklich komplett leeren? Vorherige Sicherung der data.db empfohlen.",
+            parent=self,
+        )
+        if not step2:
+            return
+
+        conn = connect_sqlite(db_path, read_only=False)
+        try:
+            with conn:
+                conn.execute("DELETE FROM preis_historie")
+                conn.execute("DELETE FROM kunden")
         finally:
             conn.close()
 
+        write_log("WARN", f"Kundendaten & Preishistorie geleert in {db_path}")
         self.reload_data()
-        messagebox.showinfo(
-            "Jahreserhöhung fertig",
-            f"{updated} aktive Kunden für {jahr} (Kostenbasis {kosten_pct:.2f} %) berechnet und in preis_historie protokolliert.",
-            parent=self,
-        )
+        messagebox.showinfo("Erledigt", "Kunden und Preishistorie wurden geleert.", parent=self)
 
-    def _export_csv(self) -> None:
-        if not self.filtered_rows:
-            messagebox.showinfo("Kein Export", "Es gibt keine angezeigten Datensätze zum Exportieren.", parent=self)
-            return
-        target = filedialog.asksaveasfilename(
-            parent=self,
-            title="Stammdaten als CSV exportieren",
-            defaultextension=".csv",
-            initialfile="stammdaten_export.csv",
-            filetypes=[("CSV-Datei", "*.csv"), ("Alle Dateien", "*.*")],
-        )
-        if not target:
-            return
-        col_ids = [c[0] for c in COLUMNS]
-        with Path(target).open("w", encoding="utf-8-sig", newline="") as fh:
-            writer = csv.DictWriter(fh, fieldnames=col_ids, delimiter=";", extrasaction="ignore")
-            writer.writeheader()
-            for row in self.filtered_rows:
-                writer.writerow({k: ("" if row.get(k) is None else row.get(k)) for k in col_ids})
-        self.on_status(f"{len(self.filtered_rows)} Datensätze nach {Path(target).name} exportiert.")
-
-    def _open_edit_dialog_new(self) -> None:
-        if self.get_read_only():
-            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
-            return
-        self._open_edit_dialog(None)
-
-    def _open_edit_dialog_selected(self) -> None:
-        if self.get_read_only():
-            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
-            return
-        sel = self.tree.selection()
-        if not sel:
-            return
-        row_id = int(sel[0])
-        row = next((r for r in self.all_rows if r["id"] == row_id), None)
-        if row:
-            self._open_edit_dialog(row)
-
-    def _open_edit_dialog(self, row: dict[str, Any] | None) -> None:
-        db_path = self.get_db_path()
-        if not db_path:
-            messagebox.showwarning("Keine Datenbank", "Bitte in den Einstellungen eine data.db verbinden.", parent=self)
-            return
-
-        ensure_pricing_schema(Path(db_path))
+    def _open_editor_dialog(self, db_path: Path, row: Optional[dict]) -> None:
         dlg = tk.Toplevel(self)
-        dlg.title("Datensatz anlegen" if row is None else f"Datensatz #{row['id']} bearbeiten")
+        dlg.title("Kunde anlegen" if row is None else f"Kunde #{row['id']} bearbeiten")
         dlg.transient(self)
         dlg.grab_set()
+        dlg.geometry("520x520")
 
+        fields = [
+            ("extern_key", "Externer Key"),
+            ("firma", "Firma"),
+            ("person", "Person"),
+            ("abteilung", "Abteilung"),
+            ("strasse", "Straße"),
+            ("plz", "PLZ"),
+            ("ort", "Ort"),
+            ("region", "Region"),
+            ("telefon", "Telefon"),
+            ("mail", "E-Mail"),
+            ("klasse_code", "Klasse (1-5)"),
+            ("kategorie", "Kategorie"),
+            ("alter_preis", "Alter Preis"),
+            ("kostensteigerung_pct", "Kostensteigerung %"),
+            ("neuer_preis", "Neuer Preis"),
+            ("hinweis", "Hinweis"),
+        ]
         vars_map: dict[str, tk.StringVar] = {}
-        form = ttk.Frame(dlg, padding=12)
-        form.pack(fill=tk.BOTH, expand=True)
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
 
-        for idx, col in enumerate(EDITABLE_COLS):
-            val = "" if not row or row.get(col) is None else str(row.get(col))
-            if col == "sendung_aktiv" and row:
-                val = "1" if row.get(col) else "0"
-            var = tk.StringVar(value=val)
-            vars_map[col] = var
-            ttk.Label(form, text=f"{col}:").grid(row=idx, column=0, sticky=tk.W, pady=2, padx=(0, 8))
-            ttk.Entry(form, textvariable=var, width=42).grid(row=idx, column=1, sticky=tk.W, pady=2)
+        for i, (key, label) in enumerate(fields):
+            ttk.Label(frm, text=label).grid(row=i, column=0, sticky=tk.W, pady=2, padx=(0, 8))
+            default_val = "1" if (row is None and key == "klasse_code") else str((row or {}).get(key) or "")
+            v = tk.StringVar(value=default_val)
+            vars_map[key] = v
+            ttk.Entry(frm, textvariable=v).grid(row=i, column=1, sticky=tk.EW, pady=2)
 
-        def save_record() -> None:
-            alt = _parse_float(vars_map["alter_preis"].get())
-            kosten_pct = _parse_float(vars_map["kostensteigerung_pct"].get())
-            pct_in = _parse_float(vars_map["steigerung_prozent"].get())
-            neu_in = _parse_float(vars_map["neuer_preis"].get())
-            ind_faktor = _parse_float(vars_map["individueller_faktor"].get())
-            pct, neu, diff = _compute_prices(alt, pct_in, neu_in)
-            aktiv = 1 if vars_map["sendung_aktiv"].get().strip() in ("1", "true", "ja", "yes") else 0
-            ext_key = vars_map["extern_key"].get().strip() or None
-            klasse_code = vars_map["klasse_code"].get().strip() or None
+        aktiv_var = tk.BooleanVar(value=bool((row or {}).get("sendung_aktiv", 1)))
+        ttk.Checkbutton(frm, text="Sendung aktiv", variable=aktiv_var).grid(
+            row=len(fields), column=1, sticky=tk.W, pady=6
+        )
 
-            conn = connect_sqlite(db_path)
+        def save() -> None:
+            def to_float(s: str) -> float:
+                t = s.strip().replace("€", "").replace(" ", "").replace(",", ".")
+                return float(t) if t else 0.0
+
+            ext_key = vars_map["extern_key"].get().strip()
+            firma = vars_map["firma"].get().strip()
+            if not ext_key and not firma:
+                messagebox.showwarning("Pflichtfeld", "Bitte Externer Key oder Firma angeben.", parent=dlg)
+                return
+            if not ext_key:
+                ext_key = f"{firma}|{vars_map['ort'].get().strip()}"
+
+            try:
+                klasse = int(vars_map["klasse_code"].get().strip() or "1")
+                if klasse not in (1, 2, 3, 4, 5):
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("Ungültige Klasse", "Klasse muss 1 bis 5 sein.", parent=dlg)
+                return
+
+            alt_p = to_float(vars_map["alter_preis"].get())
+            kost_pct = to_float(vars_map["kostensteigerung_pct"].get())
+            neu_p = to_float(vars_map["neuer_preis"].get())
+            diff_p = round(neu_p - alt_p, 2)
+            pct = round(((neu_p - alt_p) / alt_p) * 100.0, 2) if alt_p > 0 else 0.0
+
+            payload = (
+                ext_key,
+                firma,
+                vars_map["person"].get().strip(),
+                vars_map["abteilung"].get().strip(),
+                vars_map["strasse"].get().strip(),
+                vars_map["plz"].get().strip(),
+                vars_map["ort"].get().strip(),
+                vars_map["region"].get().strip(),
+                vars_map["telefon"].get().strip(),
+                vars_map["mail"].get().strip(),
+                klasse,
+                vars_map["kategorie"].get().strip(),
+                1 if aktiv_var.get() else 0,
+                alt_p,
+                kost_pct,
+                pct,
+                neu_p,
+                diff_p,
+                vars_map["hinweis"].get().strip(),
+            )
+
+            conn = connect_sqlite(db_path, read_only=False)
             try:
                 with conn:
                     if row is None:
                         conn.execute(
                             """
-                            INSERT INTO kunden (
-                                extern_key, firma, person, plz, ort, region, klasse_code,
-                                individueller_faktor, kategorie, sendung_aktiv, alter_preis,
-                                kostensteigerung_pct, steigerung_prozent, neuer_preis,
-                                differenz, hinweis
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO kunden(
+                                extern_key, firma, person, abteilung, strasse, plz, ort, region,
+                                telefon, mail, klasse_code, kategorie, sendung_aktiv,
+                                alter_preis, kostensteigerung_pct, steigerung_prozent, neuer_preis, differenz, hinweis
+                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                             """,
-                            (
-                                ext_key,
-                                vars_map["firma"].get().strip(),
-                                vars_map["person"].get().strip(),
-                                vars_map["plz"].get().strip(),
-                                vars_map["ort"].get().strip(),
-                                vars_map["region"].get().strip(),
-                                klasse_code,
-                                ind_faktor,
-                                vars_map["kategorie"].get().strip(),
-                                aktiv,
-                                alt,
-                                kosten_pct,
-                                pct,
-                                neu,
-                                diff,
-                                vars_map["hinweis"].get().strip(),
-                            ),
+                            payload,
                         )
                     else:
                         conn.execute(
                             """
                             UPDATE kunden SET
-                                extern_key=?, firma=?, person=?, plz=?, ort=?, region=?,
-                                klasse_code=?, individueller_faktor=?, kategorie=?, sendung_aktiv=?,
-                                alter_preis=?, kostensteigerung_pct=?, steigerung_prozent=?,
-                                neuer_preis=?, differenz=?, hinweis=?,
-                                aktualisiert_am=datetime('now', 'localtime')
+                                extern_key=?, firma=?, person=?, abteilung=?, strasse=?, plz=?, ort=?, region=?,
+                                telefon=?, mail=?, klasse_code=?, kategorie=?, sendung_aktiv=?,
+                                alter_preis=?, kostensteigerung_pct=?, steigerung_prozent=?, neuer_preis=?, differenz=?, hinweis=?
                             WHERE id=?
                             """,
-                            (
-                                ext_key,
-                                vars_map["firma"].get().strip(),
-                                vars_map["person"].get().strip(),
-                                vars_map["plz"].get().strip(),
-                                vars_map["ort"].get().strip(),
-                                vars_map["region"].get().strip(),
-                                klasse_code,
-                                ind_faktor,
-                                vars_map["kategorie"].get().strip(),
-                                aktiv,
-                                alt,
-                                kosten_pct,
-                                pct,
-                                neu,
-                                diff,
-                                vars_map["hinweis"].get().strip(),
-                                row["id"],
-                            ),
+                            payload + (row["id"],),
                         )
             finally:
                 conn.close()
+
             dlg.destroy()
             self.reload_data()
 
-        def on_close() -> None:
-            choice = confirm_unsaved_changes(dlg, action_label="Schließen")
-            if choice == "save":
-                save_record()
-            elif choice == "discard":
-                dlg.destroy()
+        btns = ttk.Frame(dlg, padding=8)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(btns, text="Speichern", command=save).pack(side=tk.RIGHT)
 
-        btn_bar = ttk.Frame(form)
-        btn_bar.grid(row=len(EDITABLE_COLS), column=0, columnspan=2, sticky=tk.E, pady=(10, 0))
-        ttk.Button(btn_bar, text="Speichern", command=save_record).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(btn_bar, text="Verwerfen / Schließen", command=on_close).pack(side=tk.LEFT)
-
-    def _set_busy(self, busy: bool) -> None:
-        state = tk.DISABLED if busy else tk.NORMAL
-        for b in (self.btn_reload, self.btn_reset_filter, self.btn_export):
-            b.configure(state=state)
-        self._apply_readonly_state(bool(self.get_read_only()) or busy)
-        self.btn_stop.configure(state=tk.NORMAL if busy else tk.DISABLED)
-
-    def _request_stop(self) -> None:
-        self.stop_event.set()
-        self.on_status("Abbruch angefordert – Transaktion wird zurückgerollt…")
-
-    def _start_import_csv(self) -> None:
-        if self.get_read_only():
-            messagebox.showinfo("Schreibgeschützt", "data.db ist im Read-only-Modus verbunden.", parent=self)
-            return
-        db_path = self.get_db_path()
+    def _import_file(self) -> None:
+        db_path = self._ensure_write_allowed()
         if not db_path:
-            messagebox.showwarning("Keine Datenbank", "Bitte in den Einstellungen eine data.db verbinden.", parent=self)
             return
-        csv_file = filedialog.askopenfilename(
+        p = filedialog.askopenfilename(
             parent=self,
-            title="CSV-Datei importieren",
-            filetypes=[("CSV-Dateien", "*.csv"), ("Alle Dateien", "*.*")],
+            title="Kunden importieren (CSV / Excel)",
+            filetypes=[
+                ("Tabellen (CSV / Excel)", "*.csv *.xlsx *.xlsm *.xltx"),
+                ("Alle Dateien", "*.*"),
+            ],
         )
-        if not csv_file:
+        if not p:
             return
 
-        ensure_pricing_schema(Path(db_path))
-        self.stop_event.clear()
-        self.progress.configure(value=0, maximum=100)
-        self._set_busy(True)
-
-        self.worker_thread = threading.Thread(
-            target=self._import_worker,
-            args=(Path(csv_file), Path(db_path), self.stop_event, self.msg_queue),
-            daemon=True,
-        )
-        self.worker_thread.start()
-
-    @staticmethod
-    def _import_worker(
-        csv_path: Path,
-        db_path: Path,
-        stop_evt: threading.Event,
-        out_q: queue.Queue[tuple[str, Any]],
-    ) -> None:
-        conn = connect_sqlite(db_path)
-        imported = 0
+        path_obj = Path(p)
         try:
-            with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-                rows = list(csv.DictReader(fh, delimiter=";"))
-
-            total = max(1, len(rows))
-            conn.execute("BEGIN")
-            for idx, r in enumerate(rows, start=1):
-                if stop_evt.is_set():
-                    conn.rollback()
-                    out_q.put(("stopped", f"Import bei Zeile {idx} abgebrochen – Rollback ausgeführt."))
-                    return
-
-                firma = (r.get("firma") or r.get("Firma") or "").strip()
-                ort = (r.get("ort") or r.get("Ort") or "").strip()
-                ext_key = (r.get("extern_key") or "").strip() or f"{firma.lower()}|{ort.lower()}"
-                klasse_code = (r.get("klasse_code") or r.get("Klasse") or "").strip() or None
-                alt = _parse_float(r.get("alter_preis") or r.get("AlterPreis"))
-                kosten_pct = _parse_float(r.get("kostensteigerung_pct") or r.get("Kosten"))
-                pct_in = _parse_float(r.get("steigerung_prozent") or r.get("Steigerung"))
-                neu_in = _parse_float(r.get("neuer_preis") or r.get("NeuerPreis"))
-                pct, neu, diff = _compute_prices(alt, pct_in, neu_in)
-
-                conn.execute(
-                    """
-                    INSERT INTO kunden (
-                        extern_key, firma, person, plz, ort, region, klasse_code, kategorie,
-                        alter_preis, kostensteigerung_pct, steigerung_prozent, neuer_preis,
-                        differenz, hinweis
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(extern_key) DO UPDATE SET
-                        firma=excluded.firma,
-                        person=excluded.person,
-                        plz=excluded.plz,
-                        ort=excluded.ort,
-                        region=excluded.region,
-                        klasse_code=excluded.klasse_code,
-                        kategorie=excluded.kategorie,
-                        alter_preis=excluded.alter_preis,
-                        kostensteigerung_pct=excluded.kostensteigerung_pct,
-                        steigerung_prozent=excluded.steigerung_prozent,
-                        neuer_preis=excluded.neuer_preis,
-                        differenz=excluded.differenz,
-                        hinweis=excluded.hinweis,
-                        aktualisiert_am=datetime('now', 'localtime')
-                    """,
-                    (
-                        ext_key,
-                        firma,
-                        (r.get("person") or "").strip(),
-                        (r.get("plz") or "").strip(),
-                        ort,
-                        (r.get("region") or "").strip(),
-                        klasse_code,
-                        (r.get("kategorie") or "").strip(),
-                        alt,
-                        kosten_pct,
-                        pct,
-                        neu,
-                        diff,
-                        (r.get("hinweis") or "").strip(),
-                    ),
-                )
-                imported += 1
-                if idx % 25 == 0 or idx == len(rows):
-                    out_q.put(("progress", int((idx / total) * 100)))
-
-            conn.commit()
-            out_q.put(("done", f"{imported} Datensätze importiert/aktualisiert."))
+            if path_obj.suffix.lower() == ".csv":
+                with path_obj.open("r", encoding="utf-8-sig", newline="") as f:
+                    sample = f.read(2048)
+                    f.seek(0)
+                    delim = ";" if sample.count(";") >= sample.count(",") else ","
+                    reader = csv.DictReader(f, delimiter=delim)
+                    records = [dict(r) for r in reader]
+            else:
+                records = read_records(path_obj)
         except Exception as exc:
+            messagebox.showerror("Import-Fehler", f"Datei konnte nicht gelesen werden:\n{exc}", parent=self)
+            return
+
+        def to_float(v: object) -> float:
+            s = str(v or "").strip().replace("€", "").replace(" ", "").replace(",", ".")
             try:
-                conn.rollback()
-            except Exception:
-                pass
-            out_q.put(("error", str(exc)))
+                return float(s) if s else 0.0
+            except ValueError:
+                return 0.0
+
+        def to_int(v: object, default: int = 1) -> int:
+            s = str(v or "").strip()
+            try:
+                return int(float(s.replace(",", "."))) if s else default
+            except ValueError:
+                return default
+
+        imported = 0
+        conn = connect_sqlite(db_path, read_only=False)
+        try:
+            with conn:
+                for rec in records:
+                    firma = str(rec.get("firma") or rec.get("Firma") or "").strip()
+                    ort = str(rec.get("ort") or rec.get("Ort") or "").strip()
+                    ext_key = str(rec.get("extern_key") or "").strip() or f"{firma}|{ort}".strip("|")
+                    if not ext_key and not firma:
+                        continue
+                    klasse = to_int(rec.get("klasse_code"), 1)
+                    if klasse not in (1, 2, 3, 4, 5):
+                        klasse = 1
+                    alt_p = to_float(rec.get("alter_preis"))
+                    kost_pct = to_float(rec.get("kostensteigerung_pct"))
+                    neu_p = to_float(rec.get("neuer_preis"))
+                    diff_p = to_float(rec.get("differenz")) if rec.get("differenz") not in (None, "") else round(neu_p - alt_p, 2)
+                    pct = to_float(rec.get("steigerung_prozent")) if rec.get("steigerung_prozent") not in (None, "") else (
+                        round(((neu_p - alt_p) / alt_p) * 100.0, 2) if alt_p > 0 else 0.0
+                    )
+                    aktiv = 1 if str(rec.get("sendung_aktiv") or "1").strip().lower() in ("1", "true", "ja", "yes") else 0
+
+                    conn.execute(
+                        """
+                        INSERT INTO kunden(
+                            extern_key, firma, person, abteilung, strasse, plz, ort, region,
+                            telefon, mail, klasse_code, kategorie, sendung_aktiv,
+                            alter_preis, kostensteigerung_pct, steigerung_prozent, neuer_preis, differenz, hinweis
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(extern_key) DO UPDATE SET
+                            firma=COALESCE(NULLIF(excluded.firma, ''), kunden.firma),
+                            person=COALESCE(NULLIF(excluded.person, ''), kunden.person),
+                            abteilung=COALESCE(NULLIF(excluded.abteilung, ''), kunden.abteilung),
+                            strasse=COALESCE(NULLIF(excluded.strasse, ''), kunden.strasse),
+                            plz=COALESCE(NULLIF(excluded.plz, ''), kunden.plz),
+                            ort=COALESCE(NULLIF(excluded.ort, ''), kunden.ort),
+                            region=COALESCE(NULLIF(excluded.region, ''), kunden.region),
+                            telefon=COALESCE(NULLIF(excluded.telefon, ''), kunden.telefon),
+                            mail=COALESCE(NULLIF(excluded.mail, ''), kunden.mail),
+                            klasse_code=excluded.klasse_code,
+                            kategorie=COALESCE(NULLIF(excluded.kategorie, ''), kunden.kategorie),
+                            sendung_aktiv=excluded.sendung_aktiv,
+                            alter_preis=excluded.alter_preis,
+                            kostensteigerung_pct=excluded.kostensteigerung_pct,
+                            steigerung_prozent=excluded.steigerung_prozent,
+                            neuer_preis=excluded.neuer_preis,
+                            differenz=excluded.differenz,
+                            hinweis=COALESCE(NULLIF(excluded.hinweis, ''), kunden.hinweis)
+                        """,
+                        (
+                            ext_key,
+                            firma,
+                            str(rec.get("person") or "").strip(),
+                            str(rec.get("abteilung") or "").strip(),
+                            str(rec.get("strasse") or "").strip(),
+                            str(rec.get("plz") or "").strip(),
+                            ort,
+                            str(rec.get("region") or "").strip(),
+                            str(rec.get("telefon") or "").strip(),
+                            str(rec.get("mail") or "").strip(),
+                            klasse,
+                            str(rec.get("kategorie") or "").strip(),
+                            aktiv,
+                            alt_p,
+                            kost_pct,
+                            pct,
+                            neu_p,
+                            diff_p,
+                            str(rec.get("hinweis") or "").strip(),
+                        ),
+                    )
+                    imported += 1
         finally:
             conn.close()
 
-    def _poll_queue(self) -> None:
+        self.reload_data()
+        messagebox.showinfo("Import fertig", f"{imported} Datensätze verarbeitet.", parent=self)
+
+    def _export_csv(self) -> None:
+        if not self.filtered_rows:
+            messagebox.showinfo("Export", "Keine Datensätze zum Exportieren vorhanden.", parent=self)
+            return
+        p = filedialog.asksaveasfilename(
+            parent=self,
+            defaultextension=".csv",
+            initialfile="stammdaten_export.csv",
+            filetypes=[("CSV-Datei", "*.csv")],
+        )
+        if not p:
+            return
+        cols = list(self.filtered_rows[0].keys())
+        with open(p, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=cols, delimiter=";")
+            w.writeheader()
+            w.writerows(self.filtered_rows)
+        messagebox.showinfo("Export fertig", f"{len(self.filtered_rows)} Zeilen exportiert.", parent=self)
+
+    def _open_klassen_dialog(self) -> None:
+        db_path = self.get_db_path()
+        if not db_path or not db_path.exists():
+            messagebox.showwarning("Keine Datenbank", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Preis-Klassen (1–5)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("640x300")
+
+        conn = connect_sqlite(db_path, read_only=self.get_read_only())
         try:
-            while True:
-                kind, payload = self.msg_queue.get_nowait()
-                if kind == "progress":
-                    self.progress.configure(value=payload)
-                elif kind == "done":
-                    self.progress.configure(value=100)
-                    self._set_busy(False)
-                    self.on_status(payload)
-                    self.reload_data()
-                elif kind == "stopped":
-                    self.progress.configure(value=0)
-                    self._set_busy(False)
-                    self.on_status(payload)
-                elif kind == "error":
-                    self.progress.configure(value=0)
-                    self._set_busy(False)
-                    self.on_status(f"Fehler: {payload}")
-                    messagebox.showerror("Import-Fehler", payload, parent=self)
-        except queue.Empty:
-            pass
-        self.after(100, self._poll_queue)
+            rows = [dict(r) for r in conn.execute("SELECT * FROM preis_klassen ORDER BY code").fetchall()]
+        finally:
+            conn.close()
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        headers = ["Code", "Bezeichnung", "Weitergabe-Quote", "Max. Steigerung %", "Beschreibung"]
+        for c_idx, h in enumerate(headers):
+            ttk.Label(frm, text=h, font=("Segoe UI", 9, "bold")).grid(row=0, column=c_idx, padx=4, pady=4, sticky=tk.W)
+
+        editors = []
+        for r_idx, r in enumerate(rows, start=1):
+            v_name = tk.StringVar(value=str(r.get("bezeichnung") or ""))
+            v_q = tk.StringVar(value=str(r.get("weitergabe_quote") if r.get("weitergabe_quote") is not None else 1.0))
+            v_cap = tk.StringVar(value="" if r.get("max_steigerung_pct") is None else str(r.get("max_steigerung_pct")))
+            v_desc = tk.StringVar(value=str(r.get("beschreibung") or ""))
+
+            ttk.Label(frm, text=str(r["code"])).grid(row=r_idx, column=0, padx=4, pady=3)
+            ttk.Entry(frm, textvariable=v_name, width=18).grid(row=r_idx, column=1, padx=4, pady=3)
+            ttk.Entry(frm, textvariable=v_q, width=14).grid(row=r_idx, column=2, padx=4, pady=3)
+            ttk.Entry(frm, textvariable=v_cap, width=14).grid(row=r_idx, column=3, padx=4, pady=3)
+            ttk.Entry(frm, textvariable=v_desc, width=28).grid(row=r_idx, column=4, padx=4, pady=3)
+            editors.append((r["code"], v_name, v_q, v_cap, v_desc))
+
+        def save_classes() -> None:
+            if self.get_read_only():
+                messagebox.showwarning("Read-only", "Im Abteilungs-Share (Read-only) nicht speicherbar.", parent=dlg)
+                return
+            conn_w = connect_sqlite(db_path, read_only=False)
+            try:
+                with conn_w:
+                    for code, v_name, v_q, v_cap, v_desc in editors:
+                        q_val = float(str(v_q.get()).replace(",", "."))
+                        cap_raw = str(v_cap.get()).strip().replace(",", ".")
+                        cap_val = float(cap_raw) if cap_raw else None
+                        conn_w.execute(
+                            """
+                            UPDATE preis_klassen
+                            SET bezeichnung=?, weitergabe_quote=?, max_steigerung_pct=?, beschreibung=?
+                            WHERE code=?
+                            """,
+                            (v_name.get().strip(), q_val, cap_val, v_desc.get().strip(), code),
+                        )
+            finally:
+                conn_w.close()
+            dlg.destroy()
+            messagebox.showinfo("Gespeichert", "Preis-Klassen aktualisiert.", parent=self)
+
+        btns = ttk.Frame(dlg, padding=8)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
+        if not self.get_read_only():
+            ttk.Button(btns, text="Speichern", command=save_classes).pack(side=tk.RIGHT)
+
+    def _open_hike_dialog(self) -> None:
+        db_path = self._ensure_write_allowed()
+        if not db_path:
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Jahreserhöhung berechnen & buchen")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("430x220")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        v_jahr = tk.StringVar(value="2027")
+        v_kost = tk.StringVar(value="5.0")
+        v_basis = tk.StringVar(value="neuer_preis")
+
+        ttk.Label(frm, text="Zieljahr:").grid(row=0, column=0, sticky=tk.W, pady=6)
+        ttk.Entry(frm, textvariable=v_jahr).grid(row=0, column=1, sticky=tk.EW, pady=6)
+
+        ttk.Label(frm, text="Kostensteigerung (%):").grid(row=1, column=0, sticky=tk.W, pady=6)
+        ttk.Entry(frm, textvariable=v_kost).grid(row=1, column=1, sticky=tk.EW, pady=6)
+
+        ttk.Label(frm, text="Rechenbasis:").grid(row=2, column=0, sticky=tk.W, pady=6)
+        ttk.Combobox(
+            frm, textvariable=v_basis, state="readonly", values=["neuer_preis", "alter_preis"]
+        ).grid(row=2, column=1, sticky=tk.EW, pady=6)
+
+        def run_hike() -> None:
+            try:
+                jahr = int(v_jahr.get().strip())
+                kost = float(v_kost.get().strip().replace(",", "."))
+            except ValueError:
+                messagebox.showwarning("Eingabe prüfen", "Jahr und Kostensteigerung müssen gültige Zahlen sein.", parent=dlg)
+                return
+
+            basis_col = "neuer_preis" if v_basis.get() == "neuer_preis" else "alter_preis"
+            conn = connect_sqlite(db_path, read_only=False)
+            try:
+                klassen = {
+                    int(r["code"]): dict(r)
+                    for r in conn.execute("SELECT code, weitergabe_quote, max_steigerung_pct FROM preis_klassen").fetchall()
+                }
+                kunden = [dict(r) for r in conn.execute("SELECT * FROM kunden").fetchall()]
+                count = 0
+                with conn:
+                    for k in kunden:
+                        basis = float(k.get(basis_col) or k.get("alter_preis") or 0.0)
+                        if basis <= 0:
+                            continue
+                        kl = klassen.get(int(k.get("klasse_code") or 1), {"weitergabe_quote": 1.0, "max_steigerung_pct": None})
+                        quote = float(kl.get("weitergabe_quote") if kl.get("weitergabe_quote") is not None else 1.0)
+                        pct = kost * quote
+                        cap = kl.get("max_steigerung_pct")
+                        if cap is not None:
+                            pct = min(pct, float(cap))
+                        neu = round(basis * (1.0 + pct / 100.0), 2)
+                        alt_ref = float(k.get("alter_preis") or basis)
+                        diff = round(neu - alt_ref, 2)
+
+                        conn.execute(
+                            """
+                            UPDATE kunden
+                            SET alter_preis=?, kostensteigerung_pct=?, steigerung_prozent=?, neuer_preis=?, differenz=?
+                            WHERE id=?
+                            """,
+                            (alt_ref, kost, round(pct, 2), neu, diff, k["id"]),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO preis_historie(kunde_id, jahr, klasse_code, basis_preis, neuer_preis, prozent_angewendet, quelle)
+                            VALUES(?,?,?,?,?,?,?)
+                            """,
+                            (k["id"], jahr, int(k.get("klasse_code") or 1), basis, neu, round(pct, 2), "gui_jahreserhoehung"),
+                        )
+                        count += 1
+            finally:
+                conn.close()
+
+            dlg.destroy()
+            self.reload_data()
+            messagebox.showinfo("Jahreserhöhung gebucht", f"{count} Kunden für {jahr} aktualisiert.", parent=self)
+
+        btns = ttk.Frame(dlg, padding=8)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(btns, text="Berechnen & buchen", command=run_hike).pack(side=tk.RIGHT)
