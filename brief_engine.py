@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import csv
 import datetime
 import html
@@ -20,6 +21,8 @@ APP_NAME = "DokuDings"
 DEFAULT_LOG_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "pc.log"
 ICO_ICON_FILENAME = "piepmatz_button.ico"
 MAIL_TEMPLATE_FILENAME = "mailvorlage.oft"
+SIGNATURE_MARKER = "[bm_Unterschrift]"
+SIGNATURE_BOOKMARK = "bm_Unterschrift"
 
 
 def resource_path(relative_name: str) -> Path:
@@ -232,13 +235,14 @@ def send_outlook_template_mail(
     subject: str,
     placeholders: dict[str, str],
     attachments: list[Path],
+    signature_path: Path | None = None,
 ) -> None:
     if not HAS_WIN32:
         raise RuntimeError("pywin32 ist nicht installiert.")
     if not template_oft.exists():
         raise FileNotFoundError(
             f"Outlook-Vorlage nicht gefunden: {template_oft}\n"
-            f"Bitte '{MAIL_TEMPLATE_FILENAME}' im Ordner von me.db ablegen."
+            f"Bitte '{MAIL_TEMPLATE_FILENAME}' zentral oder im Ordner von me.db ablegen."
         )
     if not mail_to or not mail_to.strip():
         raise ValueError("Keine Empfänger-E-Mail-Adresse angegeben.")
@@ -308,7 +312,19 @@ def send_outlook_template_mail(
             if needle in text_body:
                 text_body = text_body.replace(needle, norm_txt)
 
+        if signature_path and signature_path.exists():
+            ext = signature_path.suffix.lower().lstrip(".") or "png"
+            mime = "jpeg" if ext in ("jpg", "jpeg") else ext
+            b64 = base64.b64encode(signature_path.read_bytes()).decode("ascii")
+            sig_html = (
+                f'<img src="data:image/{mime};base64,{b64}" alt="Unterschrift" '
+                f'style="max-height:60px;width:auto;">'
+            )
+        else:
+            sig_html = ""
+
         if html_body:
+            html_body, _ = _replace_html_marker(html_body, SIGNATURE_MARKER, sig_html)
             if not replaced_text_in_html and base_placeholders.get("bm_Text").strip():
                 norm_txt = base_placeholders["bm_Text"].replace("\r\n", "\n").replace("\r", "\n")
                 intro_html = "<p>" + "<br>".join(html.escape(line) for line in norm_txt.split("\n")) + "</p>"
@@ -325,6 +341,7 @@ def send_outlook_template_mail(
             mail.HTMLBody = html_body
         else:
             norm_txt = base_placeholders.get("bm_Text", "").replace("\r\n", "\n").replace("\r", "\n")
+            text_body = text_body.replace(SIGNATURE_MARKER, "")
             if norm_txt and "[bm_Text]" not in (mail.Body or ""):
                 mail.Body = f"{norm_txt}\n\n{text_body}".strip()
             else:
@@ -383,6 +400,89 @@ class WordEngine:
             else:
                 break
         return replaced
+
+    def _insert_picture_at_range(self, target_range, picture_path: Path, max_height_pt: float = 54.0) -> None:
+        target_range.Text = ""
+        shp = target_range.InlineShapes.AddPicture(
+            FileName=str(picture_path),
+            LinkToFile=False,
+            SaveWithDocument=True,
+            Range=target_range,
+        )
+        try:
+            shp.LockAspectRatio = -1
+            if shp.Height > max_height_pt:
+                shp.Height = max_height_pt
+        except Exception:
+            pass
+
+    def _insert_signature(self, doc, signature_path: Path | None) -> None:
+        has_img = bool(signature_path and signature_path.exists())
+        inserted = False
+
+        # 1. StoryRanges (Haupttext, Fußnoten, Textfelder etc.)
+        rng = doc.StoryRanges(1)
+        visited = set()
+        while rng is not None:
+            story_type = rng.StoryType
+            if story_type not in visited:
+                visited.add(story_type)
+                search_start = rng.Start
+                search_end = rng.End
+                while search_start < search_end:
+                    r_find = rng.Duplicate
+                    r_find.SetRange(search_start, search_end)
+                    f = r_find.Find
+                    f.ClearFormatting()
+                    f.Text = SIGNATURE_MARKER
+                    f.Forward = True
+                    f.Wrap = 0
+                    f.MatchCase = False
+                    f.MatchWildcards = False
+                    if f.Execute():
+                        if has_img and signature_path is not None:
+                            self._insert_picture_at_range(r_find, signature_path)
+                            inserted = True
+                        else:
+                            r_find.Text = ""
+                        search_start = r_find.End
+                        search_end = rng.End
+                    else:
+                        break
+            rng = rng.NextStoryRange
+
+        # 2. Kopf- und Fußzeilen
+        for sec_idx in range(1, doc.Sections.Count + 1):
+            sec = doc.Sections(sec_idx)
+            for hf_idx in (1, 2, 3):
+                for container in (sec.Headers(hf_idx), sec.Footers(hf_idx)):
+                    try:
+                        r_hf = container.Range
+                        f = r_hf.Find
+                        f.ClearFormatting()
+                        f.Text = SIGNATURE_MARKER
+                        f.Forward = True
+                        f.Wrap = 0
+                        f.MatchCase = False
+                        f.MatchWildcards = False
+                        while f.Execute():
+                            if has_img and signature_path is not None:
+                                self._insert_picture_at_range(r_hf, signature_path)
+                                inserted = True
+                            else:
+                                r_hf.Text = ""
+                            r_hf.Collapse(0)
+                    except Exception:
+                        pass
+
+        # 3. Fallback: Word-Textmarke bm_Unterschrift (falls vorhanden)
+        if not inserted and doc.Bookmarks.Exists(SIGNATURE_BOOKMARK):
+            r_bm = doc.Bookmarks(SIGNATURE_BOOKMARK).Range
+            if has_img and signature_path is not None:
+                self._insert_picture_at_range(r_bm, signature_path)
+                doc.Bookmarks.Add(Name=SIGNATURE_BOOKMARK, Range=r_bm)
+            else:
+                r_bm.Text = ""
 
     def _set_placeholder(self, doc, bm_name: str, text_value: str) -> None:
         clean_txt = text_value.replace("\r\n", "\r").replace("\n", "\r")
@@ -540,12 +640,15 @@ class WordEngine:
         center_attachments: bool = False,
         pdf_output: Path | None = None,
         print_job: bool = False,
+        signature_path: Path | None = None,
     ) -> None:
         doc = self.word.Documents.Add(Template=str(self.template_path))
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
             for key in ordered_keys:
                 self._set_placeholder(doc, key, data[key])
+
+            self._insert_signature(doc, signature_path)
 
             if attachments:
                 self._attach_files(
