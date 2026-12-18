@@ -62,6 +62,7 @@ PLACEHOLDERS = [
     "[bm_AlterPreis]",
     "[bm_neuerPreis]",
     "[bm_Steigerung_Prozent]",
+    "[bm_Unterschrift]",
 ]
 
 
@@ -294,7 +295,9 @@ class DokuDingsApp(tk.Tk):
 
         body_hdr = ttk.Frame(body_box)
         body_hdr.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        ttk.Label(body_hdr, text="Text (Platzhalter wie [bm_neuerPreis] nutzbar):").pack(side="left")
+        ttk.Label(body_hdr, text="Text (Platzhalter wie [bm_neuerPreis] oder [bm_Unterschrift] nutzbar):").pack(
+            side="left"
+        )
         ttk.Button(body_hdr, text="Text aus .docx / .txt laden…", command=self._import_body_text).pack(side="right")
         ttk.Button(body_hdr, text="Platzhalter einfügen…", command=self._open_placeholder_menu).pack(
             side="right", padx=(0, 6)
@@ -678,7 +681,7 @@ class DokuDingsApp(tk.Tk):
             self._apply_filter()
 
         ttk.Button(btns, text="Alle", command=reset_col).pack(side="left")
-        ttk.Button(btns, text="Übernehmen", command=apply_col).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Übernehmen", command=apply_col).pack(side="right")
 
     def _update_headers(self) -> None:
         cols = list(self.tree["columns"])
@@ -864,6 +867,24 @@ class DokuDingsApp(tk.Tk):
             return self.data_db_path.parent / MAIL_TEMPLATE_FILENAME
         return self.me_db_path.parent / MAIL_TEMPLATE_FILENAME
 
+    def _resolve_signature_path(self) -> Path | None:
+        rel_sign = self.v_sign_rel.get().strip()
+        if not rel_sign:
+            return None
+        p_rel = Path(rel_sign)
+        if p_rel.is_absolute() and p_rel.exists():
+            return p_rel
+        candidates = [
+            self.images_dir / p_rel.name,
+            self.me_db_path.parent / p_rel,
+            self.me_db_path.parent / "images" / p_rel.name,
+            resource_path(rel_sign),
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
+
     def _refresh_mail_tpl_hint(self) -> None:
         if hasattr(self, "v_mail_tpl_info"):
             resolved = self._resolve_mail_template_path()
@@ -1016,7 +1037,11 @@ class DokuDingsApp(tk.Tk):
 
     def _choose_mail_template(self) -> None:
         fallback_dir = self.data_db_path.parent if self.data_db_path else self.me_db_path.parent
-        init_dir = str(Path(self.v_mail_tpl_path.get()).parent) if self.v_mail_tpl_path.get().strip() else str(fallback_dir)
+        init_dir = (
+            str(Path(self.v_mail_tpl_path.get()).parent)
+            if self.v_mail_tpl_path.get().strip()
+            else str(fallback_dir)
+        )
         p = filedialog.askopenfilename(
             parent=self,
             initialdir=init_dir,
@@ -1178,8 +1203,9 @@ class DokuDingsApp(tk.Tk):
 
         rel_sign = cfg.get("unterschrift_relpath", "")
         self.v_sign_rel.set(rel_sign)
-        if rel_sign:
-            self._show_signature_preview(self.images_dir / Path(rel_sign).name)
+        resolved_sign = self._resolve_signature_path()
+        if resolved_sign:
+            self._show_signature_preview(resolved_sign)
         else:
             self.sign_preview_lbl.configure(text="(Keine Vorschau)", image="")
 
@@ -1282,6 +1308,7 @@ class DokuDingsApp(tk.Tk):
             return
 
         self._save_settings_from_ui()
+        signature_path = self._resolve_signature_path()
         body_text = self.txt_body.get("1.0", "end-1c").strip()
         betreff = self.v_betreff.get().strip()
         datum = self.v_datum.get().strip()
@@ -1367,6 +1394,7 @@ class DokuDingsApp(tk.Tk):
                 is_serie and len(jobs) > 1,
                 betreff,
                 datum,
+                signature_path,
                 self._stop_event,
                 self._job_queue,
             ),
@@ -1389,6 +1417,7 @@ class DokuDingsApp(tk.Tk):
         use_prefix: bool,
         betreff: str,
         datum: str,
+        signature_path: Path | None,
         stop_evt: threading.Event,
         out_q: queue.Queue[tuple[str, Any]],
     ) -> None:
@@ -1417,6 +1446,7 @@ class DokuDingsApp(tk.Tk):
                             center_attachments=center_attachments,
                             pdf_output=pdf_path,
                             print_job=out_print,
+                            signature_path=signature_path,
                         )
 
                     if need_mail:
@@ -1426,6 +1456,7 @@ class DokuDingsApp(tk.Tk):
                             subject=betreff,
                             placeholders=d,
                             attachments=attachments,
+                            signature_path=signature_path,
                         )
 
                     done_count += 1
