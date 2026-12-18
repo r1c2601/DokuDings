@@ -31,11 +31,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: requirements.txt
 
       - name: Abhängigkeiten installieren
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller pillow openpyxl pywin32
+          python -m pip install -r requirements.txt
 
       - name: Alte Build-Artefakte aufräumen
         if: inputs.clean_build
@@ -66,6 +67,7 @@ jobs:
             --name "DokuDings" `
             --hidden-import "PIL._tkinter_finder" `
             --hidden-import "win32com.client" `
+            --collect-all "numpy" `
             @iconArgs `
             @addDataArgs `
             main_dokudings.py
