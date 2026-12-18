@@ -59,11 +59,18 @@ class DokuDingsApp(tk.Tk):
                 write_log("WARN", f"ICO-Icon konnte nicht geladen werden ({self.ico_file}): {exc}")
 
         self.data_dir, self.images_dir = resolve_default_dirs()
-        self.me_db_path: Path = resolve_me_db_path()
+
+        # Bootstrap zuerst laden, damit eine manuell gewählte me.db Vorrang hat
+        cfg = load_bootstrap()
+        saved_me_db = cfg.get("me_db_path")
+        if saved_me_db and Path(saved_me_db).parent.exists():
+            self.me_db_path: Path = Path(saved_me_db)
+        else:
+            self.me_db_path = resolve_me_db_path()
+
         init_me_db(self.me_db_path)
         self._ensure_settings_table()
 
-        cfg = load_bootstrap()
         saved_data_db = cfg.get("data_db_path")
         self.data_db_path: Path | None = Path(saved_data_db) if saved_data_db else None
         self.data_db_readonly: bool = bool(cfg.get("data_db_readonly", False))
@@ -496,10 +503,12 @@ class DokuDingsApp(tk.Tk):
             opts, text="Direkt per Outlook senden (aus mailvorlage.oft)", variable=self.v_out_mail
         ).pack(side="left")
 
-        mail_tpl_path = self.me_db_path.parent / MAIL_TEMPLATE_FILENAME
-        ttk.Label(
-            f, text=f"Mailvorlage erwartet unter: {mail_tpl_path}", foreground="#555555"
-        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.v_mail_tpl_info = tk.StringVar(
+            value=f"Mailvorlage erwartet unter: {self.me_db_path.parent / MAIL_TEMPLATE_FILENAME}"
+        )
+        ttk.Label(f, textvariable=self.v_mail_tpl_info, foreground="#555555").grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0)
+        )
 
     def _add_attachment(self) -> None:
         init_dir = self.v_dir_anhang.get() or str(Path.home())
@@ -526,8 +535,8 @@ class DokuDingsApp(tk.Tk):
         f = self.tab_cfg
         f.columnconfigure(1, weight=1)
 
-        # Getrennte data.db-Konfiguration (nur hier in den Einstellungen sichtbar)
-        db_box = ttk.LabelFrame(f, text="Kontakt- & Preisdatenbank (data.db – getrennt von me.db)", padding=8)
+        # Getrennte Datenbank-Konfiguration (data.db & me.db)
+        db_box = ttk.LabelFrame(f, text="Datenbanken (data.db & me.db sauber getrennt)", padding=8)
         db_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         db_box.columnconfigure(1, weight=1)
 
@@ -555,6 +564,16 @@ class DokuDingsApp(tk.Tk):
         )
         self.local_link_chk.grid(row=1, column=2, sticky="w", pady=(6, 0))
         self.local_link_chk.grid_remove()
+
+        # Neue Zeile für den Speicherort der persönlichen me.db
+        self.me_db_path_var = tk.StringVar(value=str(self.me_db_path))
+        ttk.Label(db_box, text="me.db:").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
+        ttk.Entry(db_box, textvariable=self.me_db_path_var, state="readonly").grid(
+            row=2, column=1, sticky="ew", padx=(0, 6), pady=(8, 0)
+        )
+        ttk.Button(db_box, text="me.db wählen…", command=self._choose_me_db).grid(
+            row=2, column=2, pady=(8, 0)
+        )
 
         self.v_me_name = tk.StringVar()
         self.v_me_pos = tk.StringVar()
@@ -608,7 +627,8 @@ class DokuDingsApp(tk.Tk):
         self.sign_preview_lbl = ttk.Label(f, text="(Keine Vorschau)", relief=tk.GROOVE)
         self.sign_preview_lbl.grid(row=14, column=1, sticky="w", pady=6, ipadx=8, ipady=8)
 
-        ttk.Label(f, text=f"Aktive me.db: {self.me_db_path}", foreground="#555555").grid(
+        self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
+        ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
             row=15, column=0, columnspan=3, sticky="w", pady=(6, 0)
         )
         ttk.Label(f, text=f"Lokales Log (PC): {DEFAULT_LOG_PATH}", foreground="#555555").grid(
@@ -672,6 +692,12 @@ class DokuDingsApp(tk.Tk):
 
     # ------------------------------------------------------- DB-Pfad-UI
     def _update_db_path_ui(self) -> None:
+        self.me_db_path_var.set(str(self.me_db_path))
+        self.v_active_me_info.set(f"Aktive me.db: {self.me_db_path}")
+        self.v_mail_tpl_info.set(
+            f"Mailvorlage erwartet unter: {self.me_db_path.parent / MAIL_TEMPLATE_FILENAME}"
+        )
+
         if self.data_db_path:
             self.db_path_var.set(str(self.data_db_path))
             if is_in_app_tree(self.data_db_path):
@@ -704,6 +730,41 @@ class DokuDingsApp(tk.Tk):
         self._update_db_path_ui()
         self.stamm_view.reload_data()
         self.status_var_set(f"Verbunden mit {chosen.name} | {APP_VERSION}")
+
+    def _choose_me_db(self) -> None:
+        if self.dirty:
+            choice = confirm_unsaved_changes(self, action_label="me.db wechseln")
+            if choice == "cancel":
+                return
+            if choice == "save":
+                self._save_settings_from_ui()
+
+        path_str = filedialog.asksaveasfilename(
+            parent=self,
+            title="me.db auswählen oder neu anlegen",
+            initialdir=str(self.me_db_path.parent),
+            initialfile=self.me_db_path.name,
+            defaultextension=".db",
+            confirmoverwrite=False,
+            filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
+        )
+        if not path_str:
+            return
+
+        chosen = Path(path_str)
+        init_me_db(chosen)
+        self.me_db_path = chosen
+        self._ensure_settings_table()
+
+        cfg = load_bootstrap()
+        cfg["me_db_path"] = str(chosen)
+        save_bootstrap(cfg)
+
+        self._load_settings_into_ui()
+        self._update_db_path_ui()
+        self.dirty = False
+        self.status_var_set(f"me.db gewechselt zu {chosen.name} | {APP_VERSION}")
+        write_log("INFO", f"me.db gewechselt zu {chosen}")
 
     def _on_readonly_toggle(self) -> None:
         self.data_db_readonly = bool(self.readonly_var.get())
@@ -747,6 +808,8 @@ class DokuDingsApp(tk.Tk):
         self.v_sign_rel.set(rel_sign)
         if rel_sign:
             self._show_signature_preview(self.images_dir / Path(rel_sign).name)
+        else:
+            self.sign_preview_lbl.configure(text="(Keine Vorschau)", image="")
 
         last_imp = cfg.get("last_import_file", "")
         if last_imp:
