@@ -192,9 +192,8 @@ class DokuDingsApp(tk.Tk):
         self._build_tab_anhang()
         self._build_tab_cfg()
 
-        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._sync_footer_actions())
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
 
-        # Status- & Aktionsleiste unten
         bottom = ttk.Frame(self, padding=(10, 4, 10, 2))
         bottom.pack(fill=tk.X)
 
@@ -221,6 +220,14 @@ class DokuDingsApp(tk.Tk):
 
         add_footer(self)
         self._sync_footer_actions()
+
+    def _on_tab_changed(self) -> None:
+        self._sync_footer_actions()
+        current_tab = self.notebook.select()
+        if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
+            self._load_records_from_db()
+        elif current_tab == str(self.tab_anhang):
+            self._refresh_mail_tpl_hint()
 
     def _sync_footer_actions(self) -> None:
         current_tab = self.notebook.select()
@@ -297,7 +304,6 @@ class DokuDingsApp(tk.Tk):
         active = bool(self.v_einzel_aktiv.get())
         self.btn_einzel_dialog.configure(state=tk.NORMAL if active else tk.DISABLED)
         if active:
-            self.v_use_serie.set(False)
             self._update_einzel_summary()
         else:
             self.lbl_einzel_summary.configure(text="Einzelbrief aus – im Serienbrief-Tab wird die gewählte Quelle genutzt.")
@@ -354,9 +360,7 @@ class DokuDingsApp(tk.Tk):
         menu = tk.Menu(self, tearoff=0)
         for ph in PLACEHOLDERS:
             menu.add_command(label=ph, command=lambda p=ph: self.txt_body.insert(tk.INSERT, p))
-        x = self.winfo_pointerx()
-        y = self.winfo_pointery()
-        menu.tk_popup(x, y)
+        menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
 
     def _import_body_text(self) -> None:
         init_dir = self.v_dir_import.get() or str(Path.home())
@@ -385,7 +389,6 @@ class DokuDingsApp(tk.Tk):
         f.rowconfigure(4, weight=1)
 
         self.v_source_mode = tk.StringVar(value="CSV / Excel-Datei")
-        self.v_use_serie = tk.BooleanVar(value=True)
         self.v_import_file = tk.StringVar()
         self.v_filter_col = tk.StringVar(value="Alle Spalten")
         self.v_filter_text = tk.StringVar()
@@ -398,19 +401,16 @@ class DokuDingsApp(tk.Tk):
             top_bar,
             textvariable=self.v_source_mode,
             state="readonly",
-            width=22,
+            width=24,
             values=["Datenbank (data.db)", "CSV / Excel-Datei"],
         )
-        self.cmb_source.pack(side="left", padx=(0, 12))
+        self.cmb_source.pack(side="left", padx=(0, 10))
         self.cmb_source.bind("<<ComboboxSelected>>", lambda _e: self._on_source_mode_changed())
-
-        self.chk_serie_mode = ttk.Checkbutton(
+        ttk.Label(
             top_bar,
-            text="Serienbrief-Modus aktiv",
-            variable=self.v_use_serie,
-            command=self._on_serie_toggle,
-        )
-        self.chk_serie_mode.pack(side="left")
+            text="Einzel- oder Serienversand richtet sich nach den angekreuzten Zeilen (oder Einzelbrief-Haken).",
+            foreground="#555555",
+        ).pack(side="left")
 
         self.lbl_file = ttk.Label(f, text="CSV/Excel-Datei:")
         self.lbl_file.grid(row=1, column=0, sticky="w", padx=(0, 8))
@@ -510,30 +510,43 @@ class DokuDingsApp(tk.Tk):
             self.ent_file.grid()
             self.btn_import_file.grid()
 
-    def _on_serie_toggle(self) -> None:
-        if self.v_use_serie.get():
-            self.v_einzel_aktiv.set(False)
-            self._on_einzel_toggle()
-
     def _load_records_from_db(self) -> None:
         if not self.data_db_path or not self.data_db_path.exists():
             return
         conn = connect_sqlite(self.data_db_path)
         try:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                """
-                SELECT extern_key, firma AS Firma, person AS Person, abteilung AS Zusatz,
-                       strasse AS Strasse, plz AS PLZ, ort AS Ort, region AS Region,
-                       telefon AS Telefon, mail AS Mail, klasse_code AS Klasse,
-                       kategorie AS Kategorie, sendung_aktiv AS Aktiv,
-                       alter_preis AS AlterPreis, kostensteigerung_pct AS Kostensteigerung_Pct,
-                       steigerung_prozent AS Steigerung_Prozent, neuer_preis AS NeuerPreis,
-                       differenz AS Differenz, hinweis AS Hinweis
+            cols_info = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
+
+            def col_expr(name: str, alias: str) -> str:
+                return f"{name} AS {alias}" if name in cols_info else f"'' AS {alias}"
+
+            order_by = "Firma COLLATE NOCASE, id" if "firma" in cols_info else "id"
+            sql = f"""
+                SELECT
+                    {col_expr("extern_key", "extern_key")},
+                    {col_expr("firma", "Firma")},
+                    {col_expr("person", "Person")},
+                    {col_expr("abteilung", "Zusatz")},
+                    {col_expr("strasse", "Strasse")},
+                    {col_expr("plz", "PLZ")},
+                    {col_expr("ort", "Ort")},
+                    {col_expr("region", "Region")},
+                    {col_expr("telefon", "Telefon")},
+                    {col_expr("mail", "Mail")},
+                    {col_expr("klasse_code", "Klasse")},
+                    {col_expr("kategorie", "Kategorie")},
+                    {col_expr("sendung_aktiv", "Aktiv")},
+                    {col_expr("alter_preis", "AlterPreis")},
+                    {col_expr("kostensteigerung_pct", "Kostensteigerung_Pct")},
+                    {col_expr("steigerung_prozent", "Steigerung_Prozent")},
+                    {col_expr("neuer_preis", "NeuerPreis")},
+                    {col_expr("differenz", "Differenz")},
+                    {col_expr("hinweis", "Hinweis")}
                 FROM kunden
-                ORDER BY Firma COLLATE NOCASE, id
-                """
-            ).fetchall()
+                ORDER BY {order_by}
+            """
+            rows = conn.execute(sql).fetchall()
             self.records = [dict(r) for r in rows]
         finally:
             conn.close()
@@ -547,7 +560,7 @@ class DokuDingsApp(tk.Tk):
         self.v_filter_text.set("")
         self._populate_tree()
         self._update_rec_count_label()
-        self.status_var_set(f"Serienbrief-Quelle: data.db ({len(self.records)} Kunden)")
+        self.status_var_set(f"Quelle: data.db ({len(self.records)} Kunden)")
 
     def _update_rec_count_label(self) -> None:
         if not self.records:
@@ -601,8 +614,7 @@ class DokuDingsApp(tk.Tk):
         self._update_rec_count_label()
 
     def _on_header_right_click(self, event) -> None:
-        region = self.tree.identify_region(event.x, event.y)
-        if region != "heading" or not self.records:
+        if self.tree.identify_region(event.x, event.y) != "heading" or not self.records:
             return
         col_id = self.tree.identify_column(event.x)
         if col_id == "#0":
@@ -612,10 +624,8 @@ class DokuDingsApp(tk.Tk):
         except ValueError:
             return
         cols = list(self.tree["columns"])
-        if col_idx < 0 or col_idx >= len(cols):
-            return
-        col_name = cols[col_idx]
-        self._open_column_filter_popup(col_name, event.x_root, event.y_root)
+        if 0 <= col_idx < len(cols):
+            self._open_column_filter_popup(cols[col_idx], event.x_root, event.y_root)
 
     def _open_column_filter_popup(self, col_name: str, x_root: int, y_root: int) -> None:
         values = sorted({str(r.get(col_name) or "").strip() or "(Leer)" for r in self.records})
@@ -665,13 +675,17 @@ class DokuDingsApp(tk.Tk):
             self._apply_filter()
 
         ttk.Button(btns, text="Alle", command=reset_col).pack(side="left")
-        ttk.Button(btns, text="Übernehmen", command=apply_col).pack(side="right")
+        ttk.Button(btns, text="Übernehmen", command=apply_col).pack(side=tk.RIGHT)
 
     def _update_headers(self) -> None:
         cols = list(self.tree["columns"])
         for c in cols:
             label = f"{c} ▾" if c in self.column_filters else c
-            self.tree.heading(c, text=label, command=lambda col=c: self._open_column_filter_popup(col, self.winfo_pointerx(), self.winfo_pointery()))
+            self.tree.heading(
+                c,
+                text=label,
+                command=lambda col=c: self._open_column_filter_popup(col, self.winfo_pointerx(), self.winfo_pointery()),
+            )
 
     def _on_tree_click(self, event) -> None:
         if self.tree.identify_region(event.x, event.y) == "heading":
@@ -734,7 +748,6 @@ class DokuDingsApp(tk.Tk):
         self.v_filter_text.set("")
         self._populate_tree()
         if activate_serie:
-            self.v_use_serie.set(True)
             self.v_einzel_aktiv.set(False)
             self._on_einzel_toggle()
         self._update_rec_count_label()
@@ -767,7 +780,7 @@ class DokuDingsApp(tk.Tk):
         self.tree.column("#0", width=62, minwidth=62, stretch=False, anchor="center")
         self._update_headers()
         for c in cols:
-            self.tree.column(c, width=130, anchor="w")
+            self.tree.column(c, width=135, anchor="w", stretch=False)
         for idx in self.visible_indices:
             rec = self.records[idx]
             mark = "☑" if idx in self.selected_indices else "☐"
@@ -822,17 +835,37 @@ class DokuDingsApp(tk.Tk):
         ).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(
             opts,
-            text="Direkt per Outlook senden (aus mailvorlage.oft)",
+            text="Direkt per Outlook senden (zentrale .oft)",
             variable=self.v_out_mail,
             command=self._sync_footer_actions,
         ).pack(side="left")
 
-        self.v_mail_tpl_info = tk.StringVar(
-            value=f"Mailvorlage erwartet unter: {self.me_db_path.parent / MAIL_TEMPLATE_FILENAME}"
-        )
+        self.v_mail_tpl_info = tk.StringVar(value="")
         ttk.Label(f, textvariable=self.v_mail_tpl_info, foreground="#555555").grid(
             row=6, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
+        self._refresh_mail_tpl_hint()
+
+    def _resolve_mail_template_path(self) -> Path:
+        custom = self.v_mail_tpl_path.get().strip() if hasattr(self, "v_mail_tpl_path") else ""
+        if custom:
+            return Path(custom)
+        if self.data_db_path:
+            candidate = self.data_db_path.parent / MAIL_TEMPLATE_FILENAME
+            if candidate.exists():
+                return candidate
+        bundled = resource_path(MAIL_TEMPLATE_FILENAME)
+        if bundled.exists():
+            return bundled
+        if self.data_db_path:
+            return self.data_db_path.parent / MAIL_TEMPLATE_FILENAME
+        return self.me_db_path.parent / MAIL_TEMPLATE_FILENAME
+
+    def _refresh_mail_tpl_hint(self) -> None:
+        if hasattr(self, "v_mail_tpl_info"):
+            resolved = self._resolve_mail_template_path()
+            state_txt = "vorhanden" if resolved.exists() else "nicht gefunden"
+            self.v_mail_tpl_info.set(f"Aktive Mailvorlage ({state_txt}): {resolved}")
 
     def _add_attachment(self) -> None:
         init_dir = self.v_dir_anhang.get() or str(Path.home())
@@ -873,7 +906,7 @@ class DokuDingsApp(tk.Tk):
         self.readonly_var = tk.BooleanVar(value=self.data_db_readonly)
         ttk.Checkbutton(
             db_box,
-            text="Nur lesend öffnen (Abteilungs-Share)",
+            text="Nur lesend öffnen (Abteilungs-Share – wirkt sofort beim Speichern)",
             variable=self.readonly_var,
             command=self._on_readonly_toggle,
         ).grid(row=1, column=1, sticky="w", pady=(6, 0))
@@ -904,9 +937,10 @@ class DokuDingsApp(tk.Tk):
         self.v_dir_import = tk.StringVar()
         self.v_dir_anhang = tk.StringVar()
         self.v_tpl_path = tk.StringVar(value=str(self.tpl_path) if self.tpl_path else "")
+        self.v_mail_tpl_path = tk.StringVar()
         self.v_sign_rel = tk.StringVar()
 
-        ttk.Label(f, text="Persönlicher Briefkopf-Block (me.db)", font=("Segoe UI", 9, "bold")).grid(
+        ttk.Label(f, text="Persönlicher Briefkopf-Block (me.db) & zentrale Vorlagen", font=("Segoe UI", 9, "bold")).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
         rows = [
@@ -919,6 +953,7 @@ class DokuDingsApp(tk.Tk):
             ("Standardordner CSV/Excel:", self.v_dir_import),
             ("Standardordner Anlagen:", self.v_dir_anhang),
             ("Word-Vorlage (vorlage.docm):", self.v_tpl_path),
+            ("Zentrale Mailvorlage (.oft):", self.v_mail_tpl_path),
         ]
         for idx, (label, var) in enumerate(rows, start=2):
             ttk.Label(f, text=label).grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 8))
@@ -931,23 +966,27 @@ class DokuDingsApp(tk.Tk):
                 )
             elif "Word-Vorlage" in label:
                 ttk.Button(f, text="…", width=4, command=self._choose_template).grid(row=idx, column=2, padx=(6, 0))
+            elif "Mailvorlage" in label:
+                ttk.Button(f, text="…", width=4, command=self._choose_mail_template).grid(
+                    row=idx, column=2, padx=(6, 0)
+                )
 
-        ttk.Separator(f, orient="horizontal").grid(row=12, column=0, columnspan=3, sticky="ew", pady=10)
-        ttk.Label(f, text="Unterschrift (images/):").grid(row=13, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Separator(f, orient="horizontal").grid(row=13, column=0, columnspan=3, sticky="ew", pady=10)
+        ttk.Label(f, text="Unterschrift (images/):").grid(row=14, column=0, sticky="w", pady=4, padx=(0, 8))
         sign_row = ttk.Frame(f)
-        sign_row.grid(row=13, column=1, columnspan=2, sticky="w", pady=4)
+        sign_row.grid(row=14, column=1, columnspan=2, sticky="w", pady=4)
         ttk.Entry(sign_row, textvariable=self.v_sign_rel, width=36, state="readonly").pack(side="left", padx=(0, 8))
         ttk.Button(sign_row, text="Bild hochladen (PNG/JPG)…", command=self._upload_signature).pack(side="left")
 
         self.sign_preview_lbl = ttk.Label(f, text="(Keine Vorschau)", relief=tk.GROOVE)
-        self.sign_preview_lbl.grid(row=14, column=1, sticky="w", pady=6, ipadx=8, ipady=8)
+        self.sign_preview_lbl.grid(row=15, column=1, sticky="w", pady=6, ipadx=8, ipady=8)
 
         self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
         ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
-            row=15, column=0, columnspan=3, sticky="w", pady=(6, 0)
+            row=16, column=0, columnspan=3, sticky="w", pady=(6, 0)
         )
         ttk.Label(f, text=f"Lokales Log (PC): {DEFAULT_LOG_PATH}", foreground="#555555").grid(
-            row=16, column=0, columnspan=3, sticky="w"
+            row=17, column=0, columnspan=3, sticky="w"
         )
 
     def _browse_dir_into(self, var: tk.StringVar) -> None:
@@ -971,6 +1010,20 @@ class DokuDingsApp(tk.Tk):
         save_bootstrap(cfg)
         self._mark_dirty()
         self.status_var_set(f"Word-Vorlage gesetzt: {self.tpl_path.name}")
+
+    def _choose_mail_template(self) -> None:
+        fallback_dir = self.data_db_path.parent if self.data_db_path else self.me_db_path.parent
+        init_dir = str(Path(self.v_mail_tpl_path.get()).parent) if self.v_mail_tpl_path.get().strip() else str(fallback_dir)
+        p = filedialog.askopenfilename(
+            parent=self,
+            initialdir=init_dir,
+            title="Zentrale Outlook-Mailvorlage (.oft) wählen",
+            filetypes=[("Outlook-Vorlage", "*.oft"), ("Alle Dateien", "*.*")],
+        )
+        if p:
+            self.v_mail_tpl_path.set(p)
+            self._mark_dirty()
+            self._refresh_mail_tpl_hint()
 
     def _upload_signature(self) -> None:
         src = filedialog.askopenfilename(
@@ -1009,9 +1062,7 @@ class DokuDingsApp(tk.Tk):
     def _update_db_path_ui(self) -> None:
         self.me_db_path_var.set(str(self.me_db_path))
         self.v_active_me_info.set(f"Aktive me.db: {self.me_db_path}")
-        self.v_mail_tpl_info.set(
-            f"Mailvorlage erwartet unter: {self.me_db_path.parent / MAIL_TEMPLATE_FILENAME}"
-        )
+        self._refresh_mail_tpl_hint()
 
         if self.data_db_path:
             self.db_path_var.set(str(self.data_db_path))
@@ -1085,11 +1136,7 @@ class DokuDingsApp(tk.Tk):
         write_log("INFO", f"me.db gewechselt zu {chosen}")
 
     def _on_readonly_toggle(self) -> None:
-        self.data_db_readonly = bool(self.readonly_var.get())
-        cfg = load_bootstrap()
-        cfg["data_db_readonly"] = self.data_db_readonly
-        save_bootstrap(cfg)
-        self.stamm_view.reload_data()
+        self._mark_dirty()
 
     def _on_local_link_toggle(self) -> None:
         if not self.local_link_var.get() and self.data_db_path:
@@ -1122,6 +1169,7 @@ class DokuDingsApp(tk.Tk):
         self.v_dir_import.set(cfg.get("dir_import", ""))
         self.v_dir_anhang.set(cfg.get("dir_anhang", ""))
         self.v_pdf_dir.set(cfg.get("dir_pdf", ""))
+        self.v_mail_tpl_path.set(cfg.get("mail_template_path", ""))
         self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
 
@@ -1143,6 +1191,8 @@ class DokuDingsApp(tk.Tk):
                     except Exception as exc:
                         write_log("WARN", f"Letzte Tabelle konnte nicht automatisch geladen werden ({imp_path}): {exc}")
 
+        self._refresh_mail_tpl_hint()
+
     def _save_settings_from_ui(self) -> None:
         self._save_me_settings(
             {
@@ -1155,20 +1205,31 @@ class DokuDingsApp(tk.Tk):
                 "dir_import": self.v_dir_import.get().strip(),
                 "dir_anhang": self.v_dir_anhang.get().strip(),
                 "dir_pdf": self.v_pdf_dir.get().strip(),
+                "mail_template_path": self.v_mail_tpl_path.get().strip(),
                 "num_anhang": "1" if self.v_num_anhang.get() else "0",
                 "center_anhang": "1" if self.v_center_anhang.get() else "0",
                 "last_import_file": self.v_import_file.get().strip(),
                 "unterschrift_relpath": self.v_sign_rel.get().strip(),
             }
         )
+
+        self.data_db_readonly = bool(self.readonly_var.get())
+        boot = load_bootstrap()
+        boot["data_db_readonly"] = self.data_db_readonly
         if self.v_tpl_path.get().strip():
             self.tpl_path = Path(self.v_tpl_path.get().strip())
-            boot = load_bootstrap()
             boot["vorlage_path"] = str(self.tpl_path)
-            save_bootstrap(boot)
+        save_bootstrap(boot)
+
+        if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
+            init_data_db(self.data_db_path)
+
+        self._update_db_path_ui()
+        self.stamm_view.reload_data()
         self.dirty = False
-        self.status_var_set("Einstellungen in me.db gespeichert.")
-        write_log("INFO", "Persönliche Einstellungen in me.db gespeichert.")
+        ro_txt = "READ-ONLY" if self.data_db_readonly else "Schreibzugriff aktiv"
+        self.status_var_set(f"Einstellungen gespeichert ({ro_txt}).")
+        write_log("INFO", f"Persönliche Einstellungen in me.db gespeichert | data.db read_only={self.data_db_readonly}")
 
     # ------------------------------------ Hintergrund-Worker (Word/Mail)
     def _set_running(self, running: bool) -> None:
@@ -1208,11 +1269,11 @@ class DokuDingsApp(tk.Tk):
             messagebox.showwarning("Kein Zielordner", "Bitte einen PDF-Exportordner auswählen.", parent=self)
             return
 
-        mail_tpl_path = self.me_db_path.parent / MAIL_TEMPLATE_FILENAME
+        mail_tpl_path = self._resolve_mail_template_path()
         if need_mail and not mail_tpl_path.exists():
             messagebox.showwarning(
                 "Mailvorlage fehlt",
-                f"'{MAIL_TEMPLATE_FILENAME}' wurde im Ordner von me.db nicht gefunden:\n{mail_tpl_path}",
+                f"Die Mailvorlage wurde nicht gefunden:\n{mail_tpl_path}",
                 parent=self,
             )
             return
@@ -1242,12 +1303,12 @@ class DokuDingsApp(tk.Tk):
         }
 
         jobs: list[tuple[str, dict[str, str], str]] = []
-        is_serie = not self.v_einzel_aktiv.get() and self.v_use_serie.get()
+        is_serie = not self.v_einzel_aktiv.get()
 
         if is_serie:
             if not self.records:
                 messagebox.showwarning(
-                    "Keine Daten", "Im Serienbrief-Modus bitte zuerst Daten laden (data.db oder CSV/Excel).", parent=self
+                    "Keine Daten", "Bitte zuerst Daten laden (data.db oder CSV/Excel).", parent=self
                 )
                 return
             chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
@@ -1300,7 +1361,7 @@ class DokuDingsApp(tk.Tk):
                 list(self.attachments),
                 self.v_num_anhang.get(),
                 self.v_center_anhang.get(),
-                is_serie,
+                is_serie and len(jobs) > 1,
                 betreff,
                 datum,
                 self._stop_event,
@@ -1322,7 +1383,7 @@ class DokuDingsApp(tk.Tk):
         attachments: list[Path],
         number_attachments: bool,
         center_attachments: bool,
-        is_serie: bool,
+        use_prefix: bool,
         betreff: str,
         datum: str,
         stop_evt: threading.Event,
@@ -1341,7 +1402,7 @@ class DokuDingsApp(tk.Tk):
                         return
 
                     out_q.put(("status", f"Verarbeite {idx}/{len(jobs)}: {label} …"))
-                    prefix = f"{idx:03d}_" if is_serie else ""
+                    prefix = f"{idx:03d}_" if use_prefix else ""
                     fname = sanitize_filename(f"{prefix}{betreff}_{label}_{datum}") + ".pdf"
                     pdf_path = (pdf_dir / fname) if (pdf_dir and out_pdf) else None
 
