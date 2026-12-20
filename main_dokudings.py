@@ -128,7 +128,7 @@ class DokuDingsApp(tk.Tk):
         saved_tpl = cfg.get("vorlage_path")
         self.tpl_path: Path | None = Path(saved_tpl) if saved_tpl else None
 
-        # Dynamische Platzhalter (Punkt 1)
+        # Dynamische Platzhalter
         self.placeholders: list[str] = self._load_placeholders()
 
         # Serienbrief- & Gruppen-Zustand
@@ -140,7 +140,7 @@ class DokuDingsApp(tk.Tk):
         self.group_vars: dict[int, tk.BooleanVar] = {}
         self._filter_after_id: str | None = None
 
-        # Profil-Zustand (Punkt 13)
+        # Profil-Zustand
         self.profiles: list[dict[str, Any]] = []
         self.temp_profile_override: dict[str, str] | None = None
 
@@ -167,7 +167,7 @@ class DokuDingsApp(tk.Tk):
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
 
-    # ------------------------------------------------- Platzhalter (Punkt 1)
+    # ------------------------------------------------- Platzhalter
     def _load_placeholders(self) -> list[str]:
         if self.data_db_path and self.data_db_path.exists():
             json_sidecar = self.data_db_path.parent / "placeholders.json"
@@ -230,7 +230,7 @@ class DokuDingsApp(tk.Tk):
         self.tab_anhang = ttk.Frame(self.notebook, padding=10)
         self.tab_cfg = ttk.Frame(self.notebook, padding=10)
 
-        self.notebook.add(self.tab_einzel, text="Einzelbrief")
+        self.notebook.add(self.tab_einzel, text="Brieftext")
         self.notebook.add(self.tab_serie, text="Serienbrief")
         self.notebook.add(self.tab_stamm, text="Stammdaten & Preise")
         self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
@@ -312,7 +312,7 @@ class DokuDingsApp(tk.Tk):
         if hasattr(self, "status_var"):
             self.status_var.set(msg)
 
-    # ------------------------------------------------------ Tab 1: Einzelbrief
+    # ------------------------------------------------------ Tab 1: Brieftext
     def _build_tab_einzel(self) -> None:
         f = self.tab_einzel
         f.columnconfigure(0, weight=1)
@@ -358,11 +358,13 @@ class DokuDingsApp(tk.Tk):
             side="left"
         )
         ttk.Button(body_hdr, text="Text aus .docx / .txt laden…", command=self._import_body_text).pack(side="right")
+        ttk.Button(body_hdr, text="Platzhalter verwalten…", command=self._open_placeholder_manager).pack(
+            side="right", padx=(0, 6)
+        )
         ttk.Button(body_hdr, text="Platzhalter einfügen…", command=self._open_placeholder_menu).pack(
             side="right", padx=(0, 6)
         )
 
-        # Punkt 4 & Punkt 11: Copy/Paste mit Leer-Check + Textbausteine
         tool_bar = ttk.Frame(body_box)
         tool_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         ttk.Button(tool_bar, text="gesamten Inhalt kopieren", command=self._copy_all_body).pack(side="left", padx=(0, 4))
@@ -480,6 +482,16 @@ class DokuDingsApp(tk.Tk):
         )
         if not paths:
             return
+
+        items: list[dict[str, Any]] = []
+        for p in paths:
+            fp = Path(p)
+            try:
+                txt = read_text_from_file(fp)
+                items.append({"path": fp, "name": fp.stem, "text": txt, "error": ""})
+            except Exception as exc:
+                items.append({"path": fp, "name": fp.stem, "text": "", "error": str(exc)})
+
         target_team = (
             not self.data_db_readonly
             and self.data_db_path is not None
@@ -490,23 +502,107 @@ class DokuDingsApp(tk.Tk):
                 parent=self,
             )
         )
-        imported = 0
-        conn = connect_sqlite(self.data_db_path if target_team else self.me_db_path, read_only=False)
+        target_db = self.data_db_path if target_team else self.me_db_path
+        assert target_db is not None
+
+        existing_names: set[str] = set()
+        conn_r = connect_sqlite(target_db, read_only=True)
         try:
-            with conn:
-                for p in paths:
-                    fp = Path(p)
-                    txt = read_text_from_file(fp)
-                    conn.execute(
-                        "INSERT INTO textbausteine(name, inhalt) VALUES(?, ?) "
-                        "ON CONFLICT(name) DO UPDATE SET inhalt=excluded.inhalt, aktualisiert_am=datetime('now','localtime')",
-                        (fp.stem, txt),
-                    )
-                    imported += 1
+            existing_names = {str(r["name"]) for r in conn_r.execute("SELECT name FROM textbausteine").fetchall()}
         finally:
-            conn.close()
-        self._reload_textbausteine()
-        messagebox.showinfo("Import fertig", f"{imported} Textbaustein(e) importiert.", parent=self)
+            conn_r.close()
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Textbaustein-Import – Vorschau & Duplikate")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("760x480")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(1, weight=1)
+
+        dup_var = tk.StringVar(value="skip")
+        dup_bar = ttk.Frame(frm)
+        dup_bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(dup_bar, text="Bei vorhandenen Namen:").pack(side="left", padx=(0, 8))
+        for val, lbl in (("skip", "Überspringen"), ("rename", "Umbenennen"), ("overwrite", "Überschreiben")):
+            ttk.Radiobutton(dup_bar, text=lbl, variable=dup_var, value=val).pack(side="left", padx=(0, 10))
+
+        tree = ttk.Treeview(frm, columns=("name", "status", "preview"), show="tree headings", height=10)
+        tree.heading("#0", text="Import")
+        tree.column("#0", width=65, anchor="center", stretch=False)
+        tree.heading("name", text="Name")
+        tree.column("name", width=210)
+        tree.heading("status", text="Status")
+        tree.column("status", width=120)
+        tree.heading("preview", text="Vorschau")
+        tree.column("preview", width=330)
+        tree.grid(row=1, column=0, sticky="nsew")
+
+        checked: dict[str, bool] = {}
+        for idx, it in enumerate(items):
+            iid = str(idx)
+            is_dup = it["name"] in existing_names
+            has_err = bool(it["error"])
+            checked[iid] = not has_err
+            status = "Fehler" if has_err else ("Duplikat" if is_dup else "Neu")
+            prev = it["error"] if has_err else " ".join(it["text"].split())[:90]
+            tree.insert("", tk.END, iid=iid, text="☑" if checked[iid] else "☐", values=(it["name"], status, prev))
+
+        def toggle_row(event) -> None:
+            iid = tree.identify_row(event.y)
+            if not iid or items[int(iid)]["error"]:
+                return
+            checked[iid] = not checked[iid]
+            tree.item(iid, text="☑" if checked[iid] else "☐")
+
+        tree.bind("<ButtonRelease-1>", toggle_row)
+
+        def do_import() -> None:
+            mode = dup_var.get()
+            imported = 0
+            skipped = 0
+            conn_w = connect_sqlite(target_db, read_only=False)
+            try:
+                with conn_w:
+                    for idx, it in enumerate(items):
+                        if not checked.get(str(idx)) or it["error"]:
+                            continue
+                        name = it["name"]
+                        if name in existing_names:
+                            if mode == "skip":
+                                skipped += 1
+                                continue
+                            if mode == "rename":
+                                n = 2
+                                cand = f"{name}_{n}"
+                                while cand in existing_names:
+                                    n += 1
+                                    cand = f"{name}_{n}"
+                                name = cand
+                        conn_w.execute(
+                            "INSERT INTO textbausteine(name, inhalt) VALUES(?, ?) "
+                            "ON CONFLICT(name) DO UPDATE SET inhalt=excluded.inhalt, aktualisiert_am=datetime('now','localtime')",
+                            (name, it["text"]),
+                        )
+                        existing_names.add(name)
+                        imported += 1
+            finally:
+                conn_w.close()
+            dlg.destroy()
+            self._reload_textbausteine()
+            messagebox.showinfo(
+                "Import fertig",
+                f"{imported} importiert, {skipped} übersprungen.",
+                parent=self,
+            )
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Auswahl importieren", command=do_import).pack(side="right")
 
     def _on_einzel_toggle(self) -> None:
         active = bool(self.v_einzel_aktiv.get())
@@ -570,6 +666,125 @@ class DokuDingsApp(tk.Tk):
             menu.add_command(label=ph, command=lambda p=ph: self.txt_body.insert(tk.INSERT, p))
         menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
 
+    def _open_placeholder_manager(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return
+        if self.data_db_readonly:
+            messagebox.showwarning(
+                "Nur lesend",
+                "data.db ist schreibgeschützt (Read-only). Platzhalter können nicht geändert werden.",
+                parent=self,
+            )
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Platzhalter verwalten (data.db)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("560x430")
+
+        conn = connect_sqlite(self.data_db_path, read_only=False)
+        try:
+            rows = conn.execute("SELECT code, label, sort_order FROM placeholders ORDER BY sort_order, code").fetchall()
+            if not rows:
+                with conn:
+                    for i, ph in enumerate(DEFAULT_PLACEHOLDERS, start=1):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO placeholders(code, label, sort_order) VALUES(?, ?, ?)",
+                            (ph, "", i * 10),
+                        )
+        finally:
+            conn.close()
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        lb = tk.Listbox(frm, height=12)
+        lb.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        def reload_list() -> None:
+            lb.delete(0, tk.END)
+            c = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                for r in c.execute("SELECT code, label, sort_order FROM placeholders ORDER BY sort_order, code").fetchall():
+                    lb.insert(tk.END, f"{int(r['sort_order']):03d} | {r['code']} | {r['label'] or ''}")
+            finally:
+                c.close()
+
+        reload_list()
+
+        edit_row = ttk.Frame(frm)
+        edit_row.pack(fill=tk.X, pady=(0, 6))
+        v_code = tk.StringVar()
+        v_label = tk.StringVar()
+        v_sort = tk.StringVar(value="100")
+
+        ttk.Label(edit_row, text="Code:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_row, textvariable=v_code, width=22).grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        ttk.Label(edit_row, text="Beschreibung:").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_row, textvariable=v_label, width=18).grid(row=0, column=3, sticky="ew", padx=(0, 8))
+        ttk.Label(edit_row, text="Sort.:").grid(row=0, column=4, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_row, textvariable=v_sort, width=6).grid(row=0, column=5, sticky="w")
+
+        def on_select(_e=None) -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            parts = [p.strip() for p in lb.get(sel[0]).split("|", 2)]
+            if len(parts) == 3:
+                v_sort.set(parts[0])
+                v_code.set(parts[1])
+                v_label.set(parts[2])
+
+        lb.bind("<<ListboxSelect>>", on_select)
+
+        def save_item() -> None:
+            code = v_code.get().strip()
+            if not code:
+                return
+            if not code.startswith("["):
+                code = f"[{code}"
+            if not code.endswith("]"):
+                code = f"{code}]"
+            try:
+                sort_n = int(v_sort.get().strip() or "100")
+            except ValueError:
+                sort_n = 100
+            c = connect_sqlite(self.data_db_path, read_only=False)
+            try:
+                with c:
+                    c.execute(
+                        "INSERT INTO placeholders(code, label, sort_order) VALUES(?, ?, ?) "
+                        "ON CONFLICT(code) DO UPDATE SET label=excluded.label, sort_order=excluded.sort_order",
+                        (code, v_label.get().strip(), sort_n),
+                    )
+            finally:
+                c.close()
+            self.placeholders = self._load_placeholders()
+            reload_list()
+
+        def delete_item() -> None:
+            code = v_code.get().strip()
+            if not code:
+                return
+            c = connect_sqlite(self.data_db_path, read_only=False)
+            try:
+                with c:
+                    c.execute("DELETE FROM placeholders WHERE code=?", (code,))
+            finally:
+                c.close()
+            v_code.set("")
+            v_label.set("")
+            self.placeholders = self._load_placeholders()
+            reload_list()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Speichern / Neu", command=save_item).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Löschen", command=delete_item).pack(side="left")
+        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side="right")
+
     def _import_body_text(self) -> None:
         init_dir = self.v_dir_import.get() or str(Path.home())
         p = filedialog.askopenfilename(
@@ -620,7 +835,6 @@ class DokuDingsApp(tk.Tk):
             foreground="#555555",
         ).pack(side="left")
 
-        # Punkt 6: Dynamische Empfänger-Gruppen
         self.grp_bar = ttk.LabelFrame(f, text="Empfänger-Gruppen (Mehrfachauswahl, deduplicated)", padding=(6, 3))
         self.grp_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 6))
         self.grp_inner = ttk.Frame(self.grp_bar)
@@ -699,9 +913,9 @@ class DokuDingsApp(tk.Tk):
             gid = int(r["id"])
             var = tk.BooleanVar(value=False)
             self.group_vars[gid] = var
-            ttk.Checkbutton(self.grp_inner, text=str(r["name"]), variable=var, command=self._apply_group_selection).pack(
-                side="left", padx=(0, 10)
-            )
+            ttk.Checkbutton(
+                self.grp_inner, text=str(r["name"]), variable=var, command=self._apply_group_selection
+            ).pack(side="left", padx=(0, 10))
 
     def _apply_group_selection(self) -> None:
         active_gids = [gid for gid, v in self.group_vars.items() if v.get()]
@@ -1060,7 +1274,6 @@ class DokuDingsApp(tk.Tk):
         f.columnconfigure(1, weight=1)
         f.rowconfigure(2, weight=1)
 
-        # Punkt 13: 3-stufige Profilauswahl im Erstellen-Dialog
         prof_box = ttk.LabelFrame(f, text="Absender / Fußzeile (Profil aus data.db, Standard aus me.db)", padding=8)
         prof_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         prof_box.columnconfigure(1, weight=1)
@@ -1240,6 +1453,139 @@ class DokuDingsApp(tk.Tk):
         ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(btns, text="Nur für diesen Lauf übernehmen", command=apply).pack(side=tk.RIGHT)
 
+    def _open_profile_manager(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return
+        if self.data_db_readonly:
+            messagebox.showwarning(
+                "Nur lesend",
+                "data.db ist schreibgeschützt (Read-only). Profile können nicht geändert werden.",
+                parent=self,
+            )
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Absender- & Fußzeilen-Profile verwalten (data.db)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("680x500")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        lb = tk.Listbox(frm, height=6)
+        lb.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+
+        v_name = tk.StringVar()
+        v_abs = tk.StringVar()
+        v_logo = tk.StringVar()
+
+        ttk.Label(frm, text="Profilname:").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=v_name).grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Label(frm, text="Absenderzeile:").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=v_abs).grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Label(frm, text="Logo-Dateiname:").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=v_logo).grid(row=3, column=1, sticky="ew", pady=2)
+
+        def make_t(r: int, lbl: str) -> scrolledtext.ScrolledText:
+            ttk.Label(frm, text=lbl).grid(row=r, column=0, sticky="nw", pady=2)
+            t = scrolledtext.ScrolledText(frm, height=3, wrap="word")
+            t.grid(row=r, column=1, sticky="ew", pady=2)
+            return t
+
+        t_l = make_t(4, "Fuß links:")
+        t_m = make_t(5, "Fuß mitte:")
+        t_r = make_t(6, "Fuß rechts:")
+
+        cache: list[dict[str, Any]] = []
+
+        def reload_profs() -> None:
+            cache.clear()
+            lb.delete(0, tk.END)
+            c = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                for row in c.execute("SELECT * FROM absender_profile ORDER BY profilname").fetchall():
+                    d = dict(row)
+                    cache.append(d)
+                    lb.insert(tk.END, d["profilname"])
+            finally:
+                c.close()
+
+        def on_sel(_e=None) -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            d = cache[sel[0]]
+            v_name.set(str(d.get("profilname") or ""))
+            v_abs.set(str(d.get("absenderzeile") or ""))
+            v_logo.set(str(d.get("logo_dateiname") or ""))
+            for widget, key in ((t_l, "fuss_links"), (t_m, "fuss_mitte"), (t_r, "fuss_rechts")):
+                widget.delete("1.0", "end")
+                widget.insert("1.0", str(d.get(key) or ""))
+
+        lb.bind("<<ListboxSelect>>", on_sel)
+        reload_profs()
+
+        def save_prof() -> None:
+            name = v_name.get().strip()
+            if not name:
+                messagebox.showwarning("Hinweis", "Bitte einen Profilnamen eingeben.", parent=dlg)
+                return
+            c = connect_sqlite(self.data_db_path, read_only=False)
+            try:
+                with c:
+                    c.execute(
+                        """
+                        INSERT INTO absender_profile(profilname, absenderzeile, fuss_links, fuss_mitte, fuss_rechts, logo_dateiname)
+                        VALUES(?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(profilname) DO UPDATE SET
+                            absenderzeile=excluded.absenderzeile,
+                            fuss_links=excluded.fuss_links,
+                            fuss_mitte=excluded.fuss_mitte,
+                            fuss_rechts=excluded.fuss_rechts,
+                            logo_dateiname=excluded.logo_dateiname,
+                            aktualisiert_am=datetime('now','localtime')
+                        """,
+                        (
+                            name,
+                            v_abs.get().strip(),
+                            t_l.get("1.0", "end-1c").strip(),
+                            t_m.get("1.0", "end-1c").strip(),
+                            t_r.get("1.0", "end-1c").strip(),
+                            v_logo.get().strip(),
+                        ),
+                    )
+            finally:
+                c.close()
+            reload_profs()
+            self._reload_profiles()
+
+        def delete_prof() -> None:
+            name = v_name.get().strip()
+            if not name:
+                return
+            c = connect_sqlite(self.data_db_path, read_only=False)
+            try:
+                with c:
+                    c.execute("DELETE FROM absender_profile WHERE profilname=?", (name,))
+            finally:
+                c.close()
+            v_name.set("")
+            v_abs.set("")
+            v_logo.set("")
+            for widget in (t_l, t_m, t_r):
+                widget.delete("1.0", "end")
+            reload_profs()
+            self._reload_profiles()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(btns, text="Speichern / Neu", command=save_prof).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Löschen", command=delete_prof).pack(side="left")
+        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side="right")
+
     def _resolve_mail_template_path(self) -> Path:
         custom = self.v_mail_tpl_path.get().strip() if hasattr(self, "v_mail_tpl_path") else ""
         if custom:
@@ -1345,9 +1691,9 @@ class DokuDingsApp(tk.Tk):
         )
         ttk.Button(db_box, text="me.db wählen…", command=self._choose_me_db).grid(row=2, column=2, pady=(8, 0))
 
-        # Punkt 7, 9, 10: Backup, Restore & Umgebungs-Check
         ops_box = ttk.Frame(db_box)
         ops_box.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Button(ops_box, text="Profile verwalten…", command=self._open_profile_manager).pack(side="left", padx=(0, 6))
         ttk.Button(ops_box, text="DB-Backup erstellen", command=self._create_db_backup).pack(side="left", padx=(0, 6))
         ttk.Button(ops_box, text="Backup wiederherstellen…", command=self._restore_db_backup).pack(
             side="left", padx=(0, 6)
@@ -1396,7 +1742,6 @@ class DokuDingsApp(tk.Tk):
                     row=idx, column=2, padx=(6, 0)
                 )
 
-        # Punkt 3: Unterschrift & Firmenlogo (company_images/)
         media_box = ttk.LabelFrame(f, text="Unterschrift & Firmenlogo (company_images/)", padding=8)
         media_box.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(8, 4))
         media_box.columnconfigure(1, weight=1)
@@ -1513,7 +1858,11 @@ class DokuDingsApp(tk.Tk):
         if not p:
             return
         src = Path(p)
-        target = self.data_db_path if ("data_db_backup" in src.name and self.data_db_path and not self.data_db_readonly) else self.me_db_path
+        target = (
+            self.data_db_path
+            if ("data_db_backup" in src.name and self.data_db_path and not self.data_db_readonly)
+            else self.me_db_path
+        )
         if not messagebox.askyesno("Wiederherstellen", f"„{target.name}“ aus „{src.name}“ überschreiben?", parent=self):
             return
         clear_image_cache()
