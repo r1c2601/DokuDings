@@ -4,12 +4,14 @@ import base64
 import csv
 import datetime
 import html
-import os
 import re
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+from email.mime.image import MIMEImage
 from pathlib import Path
+
+from db_core import get_log_path, resolve_company_images_dir
 
 try:
     import win32com.client
@@ -18,11 +20,66 @@ except ImportError:
     HAS_WIN32 = False
 
 APP_NAME = "DokuDings"
-DEFAULT_LOG_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "pc.log"
+DEFAULT_LOG_PATH = get_log_path()
 ICO_ICON_FILENAME = "piepmatz_button.ico"
 MAIL_TEMPLATE_FILENAME = "mailvorlage.oft"
 SIGNATURE_MARKER = "[bm_Unterschrift]"
 SIGNATURE_BOOKMARK = "bm_Unterschrift"
+LOGO_MARKER = "[bm_Logo]"
+LOGO_BOOKMARK = "bm_Logo"
+
+HEADER_FOOTER_BLOCK_KEYS = (
+    "bm_Absenderzeile",
+    "bm_Fuss_Links",
+    "bm_Fuss_Mitte",
+    "bm_Fuss_Rechts",
+)
+
+# Einfacher RAM-Cache für Logos/Signaturen (Schlüssel: (resolved_path, mtime_ns))
+_IMAGE_BYTES_CACHE: dict[tuple[str, int], bytes] = {}
+
+
+def clear_image_cache() -> None:
+    _IMAGE_BYTES_CACHE.clear()
+
+
+def _read_image_cached(path: Path) -> bytes:
+    resolved = path.resolve()
+    stat = resolved.stat()
+    key = (str(resolved), stat.st_mtime_ns)
+    cached = _IMAGE_BYTES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    data = resolved.read_bytes()
+    _IMAGE_BYTES_CACHE[key] = data
+    return data
+
+
+def resolve_logo_path(
+    logo_filename: str | None,
+    data_db_path: Path | None = None,
+    me_db_path: Path | None = None,
+) -> Path | None:
+    if not logo_filename or not str(logo_filename).strip():
+        return None
+    raw = Path(str(logo_filename).strip())
+    if raw.is_absolute() and raw.exists():
+        return raw
+
+    candidates: list[Path] = [
+        resolve_company_images_dir(data_db_path) / raw.name,
+    ]
+    if data_db_path:
+        candidates.append(data_db_path.parent / "company_images" / raw.name)
+    if me_db_path:
+        candidates.append(me_db_path.parent / "company_images" / raw.name)
+        candidates.append(me_db_path.parent / "images" / raw.name)
+    candidates.append(resource_path(raw.name))
+
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return c
+    return None
 
 
 def resource_path(relative_name: str) -> Path:
@@ -30,11 +87,12 @@ def resource_path(relative_name: str) -> Path:
     return base_dir / relative_name
 
 
-def write_log(level: str, message: str, log_path: Path = DEFAULT_LOG_PATH) -> None:
+def write_log(level: str, message: str, log_path: Path | None = None) -> None:
+    target = log_path or get_log_path()
     try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with log_path.open("a", encoding="utf-8") as f:
+        with target.open("a", encoding="utf-8") as f:
             f.write(f"[{ts}] [{level}] {message}\n")
     except OSError:
         pass
@@ -105,6 +163,24 @@ def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r"\s+", "_", cleaned)
     cleaned = re.sub(r"_+", "_", cleaned).strip("_")
     return cleaned[:120] or "Brief"
+
+
+def resolve_subject_fallback(placeholders: dict[str, str], subject: str | None) -> str:
+    for candidate in (
+        subject,
+        placeholders.get("bm_Betreff"),
+        placeholders.get("Betreff"),
+        placeholders.get("subject"),
+    ):
+        if candidate and str(candidate).strip():
+            return str(candidate).strip()
+
+    firma = (placeholders.get("bm_Anschrift") or "").splitlines()[0].strip() if placeholders.get("bm_Anschrift") else ""
+    datum = (placeholders.get("bm_Datum") or "").strip()
+    parts = [p for p in (firma, datum) if p]
+    fallback = f"Mitteilung – {' – '.join(parts)}" if parts else "Mitteilung"
+    write_log("WARN", f"Leerer Betreff abgefangen; Fallback verwendet: '{fallback}'")
+    return fallback
 
 
 def _detect_header_index(rows: list[list[str]]) -> int:
@@ -236,6 +312,7 @@ def send_outlook_template_mail(
     placeholders: dict[str, str],
     attachments: list[Path],
     signature_path: Path | None = None,
+    logo_path: Path | None = None,
 ) -> None:
     if not HAS_WIN32:
         raise RuntimeError("pywin32 ist nicht installiert.")
@@ -247,6 +324,8 @@ def send_outlook_template_mail(
     if not mail_to or not mail_to.strip():
         raise ValueError("Keine Empfänger-E-Mail-Adresse angegeben.")
 
+    resolved_subject = resolve_subject_fallback(placeholders, subject)
+
     base_placeholders = {
         "bm_Anrede": "",
         "bm_Text": "",
@@ -254,12 +333,16 @@ def send_outlook_template_mail(
         "bm_Anlagen": "",
         "bm_GrussName": "",
         "bm_Bearbeiter": "",
-        "bm_Betreff": subject or "",
+        "bm_Betreff": resolved_subject,
         "bm_Datum": "",
         "bm_Mail": mail_to.strip(),
         "bm_neuerPreis": "",
         "bm_AlterPreis": "",
         "bm_Steigerung_Prozent": "",
+        "bm_Absenderzeile": "",
+        "bm_Fuss_Links": "",
+        "bm_Fuss_Mitte": "",
+        "bm_Fuss_Rechts": "",
     }
     for k, v in (placeholders or {}).items():
         base_placeholders[k] = "" if v is None else str(v)
@@ -268,8 +351,8 @@ def send_outlook_template_mail(
         base_placeholders["bm_Anlagen"] = base_placeholders["bm_Anlage"]
     if not base_placeholders.get("bm_GrussName") and base_placeholders.get("bm_Bearbeiter"):
         base_placeholders["bm_GrussName"] = base_placeholders["bm_Bearbeiter"]
-    if not base_placeholders.get("bm_Betreff") and subject:
-        base_placeholders["bm_Betreff"] = subject
+    if not base_placeholders.get("bm_Betreff"):
+        base_placeholders["bm_Betreff"] = resolved_subject
 
     tag_gap = "(?:<[^>]+>)*"
 
@@ -289,8 +372,8 @@ def send_outlook_template_mail(
         cur_subj = mail.Subject or ""
         if "[bm_Betreff]" in cur_subj:
             mail.Subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip()
-        elif subject:
-            mail.Subject = subject
+        else:
+            mail.Subject = resolved_subject
 
         html_body = mail.HTMLBody or ""
         text_body = mail.Body or ""
@@ -299,7 +382,7 @@ def send_outlook_template_mail(
 
         replaced_text_in_html = False
         for key in ordered_keys:
-            val = base_placeholders.get(key, "")
+            val = (base_placeholders.get(key) or "").strip() if key in HEADER_FOOTER_BLOCK_KEYS else base_placeholders.get(key, "")
             needle = f"[{key}]"
             norm_txt = val.replace("\r\n", "\n").replace("\r", "\n")
             html_val = "<br>".join(html.escape(line) for line in norm_txt.split("\n")) if norm_txt else ""
@@ -312,10 +395,45 @@ def send_outlook_template_mail(
             if needle in text_body:
                 text_body = text_body.replace(needle, norm_txt)
 
+        # Logo: strikt inline per cid (niemals als normale Anlage mit Büroklammer!)
+        cid_logo = "dokudings_logo_inline"
+        if logo_path and logo_path.exists():
+            try:
+                logo_bytes = _read_image_cached(logo_path)
+                logo_b64 = base64.b64encode(logo_bytes).decode("ascii")
+                ext = logo_path.suffix.lower().lstrip(".") or "png"
+                mime = "jpeg" if ext in ("jpg", "jpeg") else ext
+                logo_html = (
+                    f'<img src="cid:{cid_logo}" alt="Logo" '
+                    f'style="max-height:48px;width:auto;">'
+                )
+                # MAPI PR_ATTACH_CONTENT_ID setzen, damit Outlook cid: auflöst
+                att_logo = mail.Attachments.Add(str(logo_path))
+                try:
+                    att_logo.PropertyAccessor.SetProperty(
+                        "http://schemas.microsoft.com/mapi/proptag/0x3712001F", cid_logo
+                    )
+                except Exception:
+                    # Fallback für HTML-Clients ohne MAPI-Property
+                    logo_html = (
+                        f'<img src="data:image/{mime};base64,{logo_b64}" alt="Logo" '
+                        f'style="max-height:48px;width:auto;">'
+                    )
+            except Exception as exc:
+                write_log("WARN", f"Inline-Logo konnte nicht eingebettet werden ({logo_path.name}): {exc}")
+                logo_html = ""
+        else:
+            logo_html = ""
+
+        if html_body:
+            html_body, _ = _replace_html_marker(html_body, LOGO_MARKER, logo_html)
+
+        # Unterschrift
         if signature_path and signature_path.exists():
+            sig_bytes = _read_image_cached(signature_path)
             ext = signature_path.suffix.lower().lstrip(".") or "png"
             mime = "jpeg" if ext in ("jpg", "jpeg") else ext
-            b64 = base64.b64encode(signature_path.read_bytes()).decode("ascii")
+            b64 = base64.b64encode(sig_bytes).decode("ascii")
             sig_html = (
                 f'<img src="data:image/{mime};base64,{b64}" alt="Unterschrift" '
                 f'style="max-height:60px;width:auto;">'
@@ -341,7 +459,7 @@ def send_outlook_template_mail(
             mail.HTMLBody = html_body
         else:
             norm_txt = base_placeholders.get("bm_Text", "").replace("\r\n", "\n").replace("\r", "\n")
-            text_body = text_body.replace(SIGNATURE_MARKER, "")
+            text_body = text_body.replace(SIGNATURE_MARKER, "").replace(LOGO_MARKER, "")
             if norm_txt and "[bm_Text]" not in (mail.Body or ""):
                 mail.Body = f"{norm_txt}\n\n{text_body}".strip()
             else:
@@ -367,11 +485,16 @@ class WordEngine:
             raise RuntimeError("pywin32 ist nicht installiert.")
         self.word = win32com.client.DispatchEx("Word.Application")
         self.word.Visible = False
+        self.word.ScreenUpdating = False
         self.word.DisplayAlerts = 0
         return self
 
     def __exit__(self, exc_type, exc, tb):
         if self.word is not None:
+            try:
+                self.word.ScreenUpdating = True
+            except Exception:
+                pass
             try:
                 self.word.Quit(False)
             except Exception:
@@ -402,6 +525,7 @@ class WordEngine:
         return replaced
 
     def _insert_picture_at_range(self, target_range, picture_path: Path, max_height_pt: float = 54.0) -> None:
+        _read_image_cached(picture_path)
         target_range.Text = ""
         shp = target_range.InlineShapes.AddPicture(
             FileName=str(picture_path),
@@ -416,11 +540,17 @@ class WordEngine:
         except Exception:
             pass
 
-    def _insert_signature(self, doc, signature_path: Path | None) -> None:
-        has_img = bool(signature_path and signature_path.exists())
+    def _replace_image_marker(
+        self,
+        doc,
+        marker: str,
+        bookmark_name: str,
+        picture_path: Path | None,
+        max_height_pt: float,
+    ) -> None:
+        has_img = bool(picture_path and picture_path.exists())
         inserted = False
 
-        # 1. StoryRanges (Haupttext, Fußnoten, Textfelder etc.)
         rng = doc.StoryRanges(1)
         visited = set()
         while rng is not None:
@@ -434,14 +564,14 @@ class WordEngine:
                     r_find.SetRange(search_start, search_end)
                     f = r_find.Find
                     f.ClearFormatting()
-                    f.Text = SIGNATURE_MARKER
+                    f.Text = marker
                     f.Forward = True
                     f.Wrap = 0
                     f.MatchCase = False
                     f.MatchWildcards = False
                     if f.Execute():
-                        if has_img and signature_path is not None:
-                            self._insert_picture_at_range(r_find, signature_path)
+                        if has_img and picture_path is not None:
+                            self._insert_picture_at_range(r_find, picture_path, max_height_pt=max_height_pt)
                             inserted = True
                         else:
                             r_find.Text = ""
@@ -451,7 +581,6 @@ class WordEngine:
                         break
             rng = rng.NextStoryRange
 
-        # 2. Kopf- und Fußzeilen
         for sec_idx in range(1, doc.Sections.Count + 1):
             sec = doc.Sections(sec_idx)
             for hf_idx in (1, 2, 3):
@@ -460,14 +589,14 @@ class WordEngine:
                         r_hf = container.Range
                         f = r_hf.Find
                         f.ClearFormatting()
-                        f.Text = SIGNATURE_MARKER
+                        f.Text = marker
                         f.Forward = True
                         f.Wrap = 0
                         f.MatchCase = False
                         f.MatchWildcards = False
                         while f.Execute():
-                            if has_img and signature_path is not None:
-                                self._insert_picture_at_range(r_hf, signature_path)
+                            if has_img and picture_path is not None:
+                                self._insert_picture_at_range(r_hf, picture_path, max_height_pt=max_height_pt)
                                 inserted = True
                             else:
                                 r_hf.Text = ""
@@ -475,17 +604,19 @@ class WordEngine:
                     except Exception:
                         pass
 
-        # 3. Fallback: Word-Textmarke bm_Unterschrift (falls vorhanden)
-        if not inserted and doc.Bookmarks.Exists(SIGNATURE_BOOKMARK):
-            r_bm = doc.Bookmarks(SIGNATURE_BOOKMARK).Range
-            if has_img and signature_path is not None:
-                self._insert_picture_at_range(r_bm, signature_path)
-                doc.Bookmarks.Add(Name=SIGNATURE_BOOKMARK, Range=r_bm)
+        if not inserted and doc.Bookmarks.Exists(bookmark_name):
+            r_bm = doc.Bookmarks(bookmark_name).Range
+            if has_img and picture_path is not None:
+                self._insert_picture_at_range(r_bm, picture_path, max_height_pt=max_height_pt)
+                doc.Bookmarks.Add(Name=bookmark_name, Range=r_bm)
             else:
                 r_bm.Text = ""
 
     def _set_placeholder(self, doc, bm_name: str, text_value: str) -> None:
-        clean_txt = text_value.replace("\r\n", "\r").replace("\n", "\r")
+        raw_val = "" if text_value is None else str(text_value)
+        if bm_name in HEADER_FOOTER_BLOCK_KEYS:
+            raw_val = raw_val.strip()
+        clean_txt = raw_val.replace("\r\n", "\r").replace("\n", "\r")
         if bm_name == "bm_Anrede":
             clean_txt = clean_txt.replace(",,", ",")
 
@@ -641,6 +772,7 @@ class WordEngine:
         pdf_output: Path | None = None,
         print_job: bool = False,
         signature_path: Path | None = None,
+        logo_path: Path | None = None,
     ) -> None:
         doc = self.word.Documents.Add(Template=str(self.template_path))
         try:
@@ -648,7 +780,8 @@ class WordEngine:
             for key in ordered_keys:
                 self._set_placeholder(doc, key, data[key])
 
-            self._insert_signature(doc, signature_path)
+            self._replace_image_marker(doc, LOGO_MARKER, LOGO_BOOKMARK, logo_path, max_height_pt=46.0)
+            self._replace_image_marker(doc, SIGNATURE_MARKER, SIGNATURE_BOOKMARK, signature_path, max_height_pt=54.0)
 
             if attachments:
                 self._attach_files(
