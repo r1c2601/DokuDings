@@ -156,7 +156,6 @@ class StammdatenView(ttk.Frame):
 
         btn_grp = ttk.Button(top, text="Gruppen…", command=self._open_groups_dialog)
         btn_grp.pack(side=tk.LEFT, padx=2)
-        self.write_widgets.append(btn_grp)
 
         btn_hike = ttk.Button(top, text="Jahreserhöhung…", command=self._open_hike_dialog)
         btn_hike.pack(side=tk.LEFT, padx=2)
@@ -583,8 +582,9 @@ class StammdatenView(ttk.Frame):
         ttk.Button(btns, text="Speichern", command=save).pack(side=tk.RIGHT)
 
     def _open_groups_dialog(self) -> None:
-        db_path = self._ensure_write_allowed()
-        if not db_path:
+        db_path = self.get_db_path()
+        if db_path is None or not db_path.exists():
+            messagebox.showwarning("Keine Datenbank", "Bitte zuerst eine data.db verbinden.", parent=self)
             return
 
         dlg = tk.Toplevel(self)
@@ -630,7 +630,7 @@ class StammdatenView(ttk.Frame):
         left_sb.grid(row=1, column=1, sticky="ns")
 
         # ---- Rechts: Aufklappbarer Gruppenbaum (▸/▾, grünes +, rotes -) ----
-        right_box = ttk.LabelFrame(root, text="Gruppen & Mitglieder (sofort in data.db gespeichert)", padding=8)
+        right_box = ttk.LabelFrame(root, text="Gruppen & Mitglieder (unabhängig vom Stammdaten-Lock)", padding=8)
         right_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         right_box.columnconfigure(0, weight=1)
         right_box.rowconfigure(1, weight=1)
@@ -707,6 +707,47 @@ class StammdatenView(ttk.Frame):
 
         check_menu.add_command(label="alles Markieren", command=_check_all)
         check_menu.add_command(label="Markierungen aufheben", command=_uncheck_all)
+
+        def _show_duplicate_composition_dialog(existing_group_name: str, candidate_name: str) -> None:
+            warn_dlg = tk.Toplevel(dlg)
+            warn_dlg.title("Gruppe existiert bereits")
+            warn_dlg.transient(dlg)
+            warn_dlg.grab_set()
+            warn_dlg.resizable(False, False)
+
+            frm_w = ttk.Frame(warn_dlg, padding=16)
+            frm_w.pack(fill=tk.BOTH, expand=True)
+
+            msg = (
+                f"Die Zusammenstellung für „{candidate_name}“ entspricht exakt der "
+                f"bereits vorhandenen Gruppe „{existing_group_name}“.\n\n"
+                "Es wurde keine doppelte Gruppe angelegt."
+            )
+            ttk.Label(frm_w, text=msg, wraplength=380, justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 14))
+            ttk.Button(warn_dlg, text="verstanden", command=warn_dlg.destroy).pack(anchor=tk.E)
+
+            warn_dlg.wait_window()
+
+        def _find_matching_group(member_ids: set[int]) -> Optional[str]:
+            if not member_ids:
+                return None
+            target = frozenset(member_ids)
+            c = _open_db(db_path, read_only=True)
+            try:
+                groups = c.execute("SELECT id, name FROM groups ORDER BY name COLLATE NOCASE").fetchall()
+                rows = c.execute("SELECT group_id, contact_id FROM contact_groups").fetchall()
+            finally:
+                c.close()
+
+            by_group: dict[int, set[int]] = {}
+            for r in rows:
+                by_group.setdefault(int(r["group_id"]), set()).add(int(r["contact_id"]))
+
+            for g in groups:
+                gid = int(g["id"])
+                if frozenset(by_group.get(gid, set())) == target:
+                    return str(g["name"])
+            return None
 
         def render_contacts() -> None:
             for w in left_inner.winfo_children():
@@ -967,12 +1008,23 @@ class StammdatenView(ttk.Frame):
                 messagebox.showwarning("Hinweis", "Bitte einen Gruppennamen eingeben.", parent=dlg)
                 ent_new_grp.focus_set()
                 return
+
+            duplicate_of = _find_matching_group(selected_contact_ids)
+            if duplicate_of is not None:
+                _show_duplicate_composition_dialog(duplicate_of, name)
+                return
+
             try:
                 c = _open_db(db_path, read_only=False)
                 try:
                     with c:
                         cur = c.execute("INSERT INTO groups(name) VALUES(?)", (name,))
                         new_id = int(cur.lastrowid)
+                        for cid in selected_contact_ids:
+                            c.execute(
+                                "INSERT OR IGNORE INTO contact_groups(group_id, contact_id) VALUES(?, ?)",
+                                (new_id, cid),
+                            )
                 finally:
                     c.close()
                 v_new_grp.set("")
