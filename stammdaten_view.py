@@ -608,9 +608,15 @@ class StammdatenView(ttk.Frame):
 
         search_row = ttk.Frame(left_box)
         search_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        mb_check = ttk.Menubutton(search_row, text="un/check")
+        check_menu = tk.Menu(mb_check, tearoff=0)
+        mb_check.configure(menu=check_menu)
+        mb_check.pack(side=tk.LEFT, padx=(0, 12))
+
         ttk.Label(search_row, text="Filter:").pack(side=tk.LEFT, padx=(0, 4))
         v_search = tk.StringVar()
-        ent_search = ttk.Entry(search_row, textvariable=v_search)
+        ent_search = ttk.Entry(search_row, textvariable=v_search, width=22)
         ent_search.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         left_canvas = tk.Canvas(left_box, bg="#ffffff", highlightthickness=1, highlightbackground="#d0d7de")
@@ -674,6 +680,33 @@ class StammdatenView(ttk.Frame):
                 conn.close()
             sorted_contacts = sorted(rows, key=_contact_sort_key)
             contacts_by_id = {int(c["id"]): c for c in sorted_contacts}
+
+        def _visible_contact_ids() -> list[int]:
+            needle = v_search.get().strip().lower()
+            out: list[int] = []
+            for c in sorted_contacts:
+                person = str(c.get("person") or "").strip()
+                firma = str(c.get("firma") or "").strip()
+                ort = str(c.get("ort") or "").strip()
+                if needle and needle not in f"{person} {firma} {ort}".lower():
+                    continue
+                out.append(int(c["id"]))
+            return out
+
+        def _check_all() -> None:
+            for cid in _visible_contact_ids():
+                selected_contact_ids.add(cid)
+            render_contacts()
+            status_var.set(f"{len(selected_contact_ids)} Kontakt(e) markiert.")
+
+        def _uncheck_all() -> None:
+            for cid in _visible_contact_ids():
+                selected_contact_ids.discard(cid)
+            render_contacts()
+            status_var.set("Markierungen aufgehoben.")
+
+        check_menu.add_command(label="alles Markieren", command=_check_all)
+        check_menu.add_command(label="Markierungen aufheben", command=_uncheck_all)
 
         def render_contacts() -> None:
             for w in left_inner.winfo_children():
