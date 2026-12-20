@@ -4,7 +4,7 @@ import csv
 import sqlite3
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable, Optional
 
 from brief_engine import read_records, write_log
@@ -72,6 +72,17 @@ def _ensure_kunden_schema(db_path: Path, read_only: bool) -> set[str]:
         return existing
     finally:
         conn.close()
+
+
+def _contact_sort_key(contact: dict) -> tuple[str, str, str]:
+    person = str(contact.get("person") or "").strip()
+    firma = str(contact.get("firma") or "").strip()
+    if person:
+        parts = person.split()
+        nachname = parts[-1].lower()
+        vorname = " ".join(parts[:-1]).lower()
+        return (nachname, vorname, firma.lower())
+    return (firma.lower(), "", "")
 
 
 class StammdatenView(ttk.Frame):
@@ -575,69 +586,382 @@ class StammdatenView(ttk.Frame):
         db_path = self._ensure_write_allowed()
         if not db_path:
             return
+
         dlg = tk.Toplevel(self)
         dlg.title("Empfänger-Gruppen verwalten")
         dlg.transient(self)
         dlg.grab_set()
-        dlg.geometry("420x340")
+        dlg.geometry("920x620")
+        dlg.minsize(760, 480)
 
-        frm = ttk.Frame(dlg, padding=10)
-        frm.pack(fill=tk.BOTH, expand=True)
+        root = ttk.Frame(dlg, padding=10)
+        root.pack(fill=tk.BOTH, expand=True)
+        root.columnconfigure(0, weight=1)
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(0, weight=1)
 
-        lb = tk.Listbox(frm, height=10)
-        lb.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        # ---- Links: Kontakt-Pool (Nachname + kleine kursive Firma darunter) ----
+        left_box = ttk.LabelFrame(root, text="Ansprechpartner (nach Nachnamen sortiert)", padding=8)
+        left_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left_box.columnconfigure(0, weight=1)
+        left_box.rowconfigure(1, weight=1)
 
-        def reload_g() -> None:
-            lb.delete(0, tk.END)
+        search_row = ttk.Frame(left_box)
+        search_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(search_row, text="Filter:").pack(side=tk.LEFT, padx=(0, 4))
+        v_search = tk.StringVar()
+        ent_search = ttk.Entry(search_row, textvariable=v_search)
+        ent_search.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        left_canvas = tk.Canvas(left_box, bg="#ffffff", highlightthickness=1, highlightbackground="#d0d7de")
+        left_sb = ttk.Scrollbar(left_box, orient=tk.VERTICAL, command=left_canvas.yview)
+        left_inner = ttk.Frame(left_canvas)
+        left_inner.bind("<Configure>", lambda _e: left_canvas.configure(scrollregion=left_canvas.bbox("all")))
+        left_win = left_canvas.create_window((0, 0), window=left_inner, anchor="nw")
+        left_canvas.configure(yscrollcommand=left_sb.set)
+        left_canvas.bind("<Configure>", lambda e: left_canvas.itemconfigure(left_win, width=e.width))
+        left_canvas.grid(row=1, column=0, sticky="nsew")
+        left_sb.grid(row=1, column=1, sticky="ns")
+
+        # ---- Rechts: Aufklappbarer Gruppenbaum (▸/▾, grünes +, rotes -) ----
+        right_box = ttk.LabelFrame(root, text="Gruppen & Mitglieder (sofort in data.db gespeichert)", padding=8)
+        right_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right_box.columnconfigure(0, weight=1)
+        right_box.rowconfigure(1, weight=1)
+
+        new_grp_row = ttk.Frame(right_box)
+        new_grp_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        v_new_grp = tk.StringVar()
+        ent_new_grp = ttk.Entry(new_grp_row, textvariable=v_new_grp)
+        ent_new_grp.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        right_canvas = tk.Canvas(right_box, bg="#ffffff", highlightthickness=1, highlightbackground="#d0d7de")
+        right_sb = ttk.Scrollbar(right_box, orient=tk.VERTICAL, command=right_canvas.yview)
+        right_inner = ttk.Frame(right_canvas)
+        right_inner.bind("<Configure>", lambda _e: right_canvas.configure(scrollregion=right_canvas.bbox("all")))
+        right_win = right_canvas.create_window((0, 0), window=right_inner, anchor="nw")
+        right_canvas.configure(yscrollcommand=right_sb.set)
+        right_canvas.bind("<Configure>", lambda e: right_canvas.itemconfigure(right_win, width=e.width))
+        right_canvas.grid(row=1, column=0, sticky="nsew")
+        right_sb.grid(row=1, column=1, sticky="ns")
+
+        status_var = tk.StringVar(value="Links Kontakte anhaken, dann rechts beim grünen + in die Gruppe übernehmen.")
+        ttk.Label(root, textvariable=status_var, foreground="#444444").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
+
+        # ---- State ----
+        selected_contact_ids: set[int] = set()
+        expanded_group_ids: set[int] = set()
+        contacts_by_id: dict[int, dict] = {}
+        sorted_contacts: list[dict] = []
+
+        def notify_change(msg: str) -> None:
+            status_var.set(msg)
+            self.on_status(msg)
+            if self.on_groups_changed:
+                self.on_groups_changed()
+
+        def load_contacts() -> None:
+            nonlocal sorted_contacts, contacts_by_id
             conn = _open_db(db_path, read_only=True)
             try:
-                for r in conn.execute("SELECT name FROM groups ORDER BY name").fetchall():
-                    lb.insert(tk.END, str(r["name"]))
+                rows = [
+                    dict(r)
+                    for r in conn.execute("SELECT id, firma, person, ort FROM kunden").fetchall()
+                ]
+            finally:
+                conn.close()
+            sorted_contacts = sorted(rows, key=_contact_sort_key)
+            contacts_by_id = {int(c["id"]): c for c in sorted_contacts}
+
+        def render_contacts() -> None:
+            for w in left_inner.winfo_children():
+                w.destroy()
+            needle = v_search.get().strip().lower()
+            shown = 0
+            for c in sorted_contacts:
+                cid = int(c["id"])
+                person = str(c.get("person") or "").strip()
+                firma = str(c.get("firma") or "").strip()
+                ort = str(c.get("ort") or "").strip()
+                if needle and needle not in f"{person} {firma} {ort}".lower():
+                    continue
+
+                card = tk.Frame(left_inner, bg="#ffffff", pady=3, padx=6)
+                card.pack(fill=tk.X, expand=True)
+
+                var = tk.BooleanVar(value=cid in selected_contact_ids)
+
+                def _toggle(c_id: int = cid, v: tk.BooleanVar = var) -> None:
+                    if v.get():
+                        selected_contact_ids.add(c_id)
+                    else:
+                        selected_contact_ids.discard(c_id)
+
+                chk = tk.Checkbutton(card, variable=var, command=_toggle, bg="#ffffff", activebackground="#ffffff")
+                chk.grid(row=0, column=0, rowspan=2, sticky="n", padx=(0, 4))
+
+                title_txt = person if person else (firma or f"Kontakt #{cid}")
+                lbl_main = tk.Label(
+                    card,
+                    text=title_txt,
+                    bg="#ffffff",
+                    fg="#111827",
+                    font=("Segoe UI", 9, "bold" if not person else "normal"),
+                    anchor="w",
+                )
+                lbl_main.grid(row=0, column=1, sticky="w")
+
+                if person and firma:
+                    lbl_sub = tk.Label(
+                        card,
+                        text=f"({firma})",
+                        bg="#ffffff",
+                        fg="#555555",
+                        font=("Segoe UI", 8, "italic"),
+                        anchor="w",
+                    )
+                    lbl_sub.grid(row=1, column=1, sticky="w")
+
+                tk.Frame(left_inner, bg="#eef2f6", height=1).pack(fill=tk.X)
+                shown += 1
+
+            if shown == 0:
+                tk.Label(left_inner, text="(Keine Kontakte gefunden)", bg="#ffffff", fg="#666666", pady=12).pack()
+
+        def render_groups() -> None:
+            for w in right_inner.winfo_children():
+                w.destroy()
+            conn = _open_db(db_path, read_only=True)
+            try:
+                groups = [dict(g) for g in conn.execute("SELECT id, name FROM groups ORDER BY name COLLATE NOCASE").fetchall()]
+                members_map: dict[int, list[int]] = {}
+                for r in conn.execute("SELECT group_id, contact_id FROM contact_groups").fetchall():
+                    members_map.setdefault(int(r["group_id"]), []).append(int(r["contact_id"]))
             finally:
                 conn.close()
 
-        reload_g()
+            if not groups:
+                tk.Label(right_inner, text="(Noch keine Gruppen angelegt)", bg="#ffffff", fg="#666666", pady=12).pack()
+                return
 
-        row = ttk.Frame(frm)
-        row.pack(fill=tk.X, pady=(0, 6))
-        v_gname = tk.StringVar()
-        ttk.Entry(row, textvariable=v_gname).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+            for g in groups:
+                gid = int(g["gid"]) if "gid" in g else int(g["id"])
+                gname = str(g["name"])
+                member_ids = members_map.get(gid, [])
+                is_open = gid in expanded_group_ids
 
-        def add_g() -> None:
-            name = v_gname.get().strip()
+                hdr = tk.Frame(right_inner, bg="#f3f4f6", padx=6, pady=4)
+                hdr.pack(fill=tk.X, pady=(2, 0))
+
+                arrow = "▾" if is_open else "▸"
+
+                def _toggle_open(group_id: int = gid) -> None:
+                    if group_id in expanded_group_ids:
+                        expanded_group_ids.remove(group_id)
+                    else:
+                        expanded_group_ids.add(group_id)
+                    render_groups()
+
+                btn_arrow = tk.Button(
+                    hdr,
+                    text=f"{arrow}  {gname}  ({len(member_ids)})",
+                    command=_toggle_open,
+                    bg="#f3f4f6",
+                    activebackground="#e5e7eb",
+                    relief=tk.FLAT,
+                    anchor="w",
+                    font=("Segoe UI", 9, "bold"),
+                )
+                btn_arrow.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+                def _add_selected(group_id: int = gid, group_name: str = gname) -> None:
+                    if not selected_contact_ids:
+                        messagebox.showinfo(
+                            "Keine Auswahl",
+                            "Bitte links zuerst mindestens einen Ansprechpartner anhaken.",
+                            parent=dlg,
+                        )
+                        return
+                    try:
+                        c = _open_db(db_path, read_only=False)
+                        try:
+                            with c:
+                                for cid in selected_contact_ids:
+                                    c.execute(
+                                        "INSERT OR IGNORE INTO contact_groups(group_id, contact_id) VALUES(?, ?)",
+                                        (group_id, cid),
+                                    )
+                        finally:
+                            c.close()
+                        expanded_group_ids.add(group_id)
+                        render_groups()
+                        notify_change(f"{len(selected_contact_ids)} Kontakt(e) in Gruppe „{group_name}“ übernommen.")
+                    except Exception as exc:
+                        messagebox.showerror("DB-Fehler", f"Konnte nicht hinzufügen:\n{exc}", parent=dlg)
+
+                def _rename_group(group_id: int = gid, old_name: str = gname) -> None:
+                    new_name = simpledialog.askstring(
+                        "Gruppe umbenennen",
+                        f"Neuer Name für „{old_name}“:",
+                        initialvalue=old_name,
+                        parent=dlg,
+                    )
+                    if not new_name or not new_name.strip() or new_name.strip() == old_name:
+                        return
+                    try:
+                        c = _open_db(db_path, read_only=False)
+                        try:
+                            with c:
+                                c.execute("UPDATE groups SET name=? WHERE id=?", (new_name.strip(), group_id))
+                        finally:
+                            c.close()
+                        render_groups()
+                        notify_change(f"Gruppe umbenannt in „{new_name.strip()}“.")
+                    except Exception as exc:
+                        messagebox.showerror("Fehler", f"Umbenennen fehlgeschlagen:\n{exc}", parent=dlg)
+
+                def _delete_group(group_id: int = gid, group_name: str = gname) -> None:
+                    if not messagebox.askyesno(
+                        "Gruppe löschen",
+                        f"Gruppe „{group_name}“ wirklich löschen?\n(Die Kunden selbst bleiben erhalten.)",
+                        parent=dlg,
+                    ):
+                        return
+                    try:
+                        c = _open_db(db_path, read_only=False)
+                        try:
+                            with c:
+                                c.execute("DELETE FROM groups WHERE id=?", (group_id,))
+                        finally:
+                            c.close()
+                        expanded_group_ids.discard(group_id)
+                        render_groups()
+                        notify_change(f"Gruppe „{group_name}“ gelöscht.")
+                    except Exception as exc:
+                        messagebox.showerror("Fehler", f"Löschen fehlgeschlagen:\n{exc}", parent=dlg)
+
+                tk.Button(
+                    hdr,
+                    text="+",
+                    command=_add_selected,
+                    bg="#16a34a",
+                    fg="#ffffff",
+                    activebackground="#15803d",
+                    activeforeground="#ffffff",
+                    relief=tk.FLAT,
+                    width=3,
+                    font=("Segoe UI", 9, "bold"),
+                ).pack(side=tk.LEFT, padx=(4, 2))
+                tk.Button(
+                    hdr,
+                    text="✎",
+                    command=_rename_group,
+                    bg="#e5e7eb",
+                    relief=tk.FLAT,
+                    width=3,
+                ).pack(side=tk.LEFT, padx=2)
+                tk.Button(
+                    hdr,
+                    text="🗑",
+                    command=_delete_group,
+                    bg="#fee2e2",
+                    fg="#991b1b",
+                    relief=tk.FLAT,
+                    width=3,
+                ).pack(side=tk.LEFT, padx=(2, 0))
+
+                if is_open:
+                    if not member_ids:
+                        tk.Label(
+                            right_inner,
+                            text="    (keine Mitglieder)",
+                            bg="#ffffff",
+                            fg="#777777",
+                            font=("Segoe UI", 8, "italic"),
+                            anchor="w",
+                            pady=2,
+                        ).pack(fill=tk.X)
+                    else:
+                        sorted_members = sorted(
+                            [contacts_by_id[mid] for mid in member_ids if mid in contacts_by_id],
+                            key=_contact_sort_key,
+                        )
+                        for m in sorted_members:
+                            mid = int(m["id"])
+                            mperson = str(m.get("person") or "").strip()
+                            mfirma = str(m.get("firma") or "").strip()
+                            mrow = tk.Frame(right_inner, bg="#ffffff", padx=18, pady=2)
+                            mrow.pack(fill=tk.X)
+
+                            m_lbl = f"{mperson} ({mfirma})" if (mperson and mfirma) else (mperson or mfirma or f"#{mid}")
+                            tk.Label(mrow, text=m_lbl, bg="#ffffff", fg="#374151", anchor="w").pack(
+                                side=tk.LEFT, fill=tk.X, expand=True
+                            )
+
+                            def _remove_member(group_id: int = gid, contact_id: int = mid, group_name: str = gname) -> None:
+                                try:
+                                    c = _open_db(db_path, read_only=False)
+                                    try:
+                                        with c:
+                                            c.execute(
+                                                "DELETE FROM contact_groups WHERE group_id=? AND contact_id=?",
+                                                (group_id, contact_id),
+                                            )
+                                    finally:
+                                        c.close()
+                                    render_groups()
+                                    notify_change(f"Mitglied aus „{group_name}“ entfernt.")
+                                except Exception as exc:
+                                    messagebox.showerror("Fehler", f"Entfernen fehlgeschlagen:\n{exc}", parent=dlg)
+
+                            tk.Button(
+                                mrow,
+                                text="-",
+                                command=_remove_member,
+                                bg="#fee2e2",
+                                fg="#b91c1c",
+                                activebackground="#fecaca",
+                                relief=tk.FLAT,
+                                width=3,
+                                font=("Segoe UI", 9, "bold"),
+                            ).pack(side=tk.RIGHT)
+
+        def add_group() -> None:
+            name = v_new_grp.get().strip()
             if not name:
+                messagebox.showwarning("Hinweis", "Bitte einen Gruppennamen eingeben.", parent=dlg)
+                ent_new_grp.focus_set()
                 return
-            conn = _open_db(db_path, read_only=False)
             try:
-                with conn:
-                    conn.execute("INSERT OR IGNORE INTO groups(name) VALUES(?)", (name,))
-            finally:
-                conn.close()
-            v_gname.set("")
-            reload_g()
-            if self.on_groups_changed:
-                self.on_groups_changed()
+                c = _open_db(db_path, read_only=False)
+                try:
+                    with c:
+                        cur = c.execute("INSERT INTO groups(name) VALUES(?)", (name,))
+                        new_id = int(cur.lastrowid)
+                finally:
+                    c.close()
+                v_new_grp.set("")
+                expanded_group_ids.add(new_id)
+                render_groups()
+                notify_change(f"Gruppe „{name}“ angelegt.")
+            except sqlite3.IntegrityError:
+                messagebox.showinfo("Bereits vorhanden", f"Die Gruppe „{name}“ existiert bereits.", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Fehler", f"Gruppe konnte nicht angelegt werden:\n{exc}", parent=dlg)
 
-        def del_g() -> None:
-            sel = lb.curselection()
-            if not sel:
-                return
-            name = lb.get(sel[0])
-            conn = _open_db(db_path, read_only=False)
-            try:
-                with conn:
-                    conn.execute("DELETE FROM groups WHERE name=?", (name,))
-            finally:
-                conn.close()
-            reload_g()
-            if self.on_groups_changed:
-                self.on_groups_changed()
+        ttk.Button(new_grp_row, text="Gruppe anlegen", command=add_group).pack(side=tk.LEFT)
+        ent_new_grp.bind("<Return>", lambda _e: add_group())
+        ent_search.bind("<KeyRelease>", lambda _e: render_contacts())
 
-        ttk.Button(row, text="Anlegen", command=add_g).pack(side=tk.LEFT)
-        btns = ttk.Frame(frm)
+        btns = ttk.Frame(dlg, padding=(10, 0, 10, 10))
         btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Ausgewählte löschen", command=del_g).pack(side=tk.LEFT)
         ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT)
+
+        load_contacts()
+        render_contacts()
+        render_groups()
 
     def _import_file(self) -> None:
         db_path = self._ensure_write_allowed()
