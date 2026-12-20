@@ -122,8 +122,9 @@ class DokuDingsApp(tk.Tk):
 
         saved_data_db = cfg.get("data_db_path")
         self.data_db_path: Path | None = Path(saved_data_db) if saved_data_db else None
-        self.data_db_readonly: bool = bool(cfg.get("data_db_readonly", True))
-        if "data_db_readonly" not in cfg:
+        # Beim Start immer nativ gesperrt; Entsperrung gilt maximal für die laufende Sitzung.
+        self.data_db_readonly: bool = True
+        if cfg.get("data_db_readonly") is not True:
             cfg["data_db_readonly"] = True
             save_bootstrap(cfg)
         if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
@@ -954,13 +955,6 @@ class DokuDingsApp(tk.Tk):
         if not self.data_db_path or not self.data_db_path.exists():
             messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
             return
-        if self.data_db_readonly:
-            messagebox.showinfo(
-                "Nur lesend geöffnet",
-                "data.db ist im Read-only-Modus. Gruppen anlegen/ändern geht im Tab „Stammdaten & Preise“ bei deaktiviertem Read-only.",
-                parent=self,
-            )
-            return
         self.stamm_view._open_groups_dialog()
 
     def _reload_groups_ui(self) -> None:
@@ -1784,7 +1778,7 @@ class DokuDingsApp(tk.Tk):
         self.readonly_var = tk.BooleanVar(value=self.data_db_readonly)
         ttk.Checkbutton(
             db_box,
-            text="Nur lesend öffnen (Abteilungs-Share – wirkt sofort beim Speichern)",
+            text="Nur lesend öffnen (Abteilungs-Share – Entsperrung gilt nur für diese Sitzung)",
             variable=self.readonly_var,
             command=self._on_readonly_toggle,
         ).grid(row=1, column=1, sticky="w", pady=(6, 0))
@@ -2199,6 +2193,16 @@ class DokuDingsApp(tk.Tk):
         write_log("INFO", f"me.db gewechselt zu {chosen}")
 
     def _on_readonly_toggle(self) -> None:
+        locked = bool(self.readonly_var.get())
+        self.data_db_readonly = locked
+        self.stamm_view.reload_data()
+        if locked:
+            boot = load_bootstrap()
+            boot["data_db_readonly"] = True
+            save_bootstrap(boot)
+            self.status_var_set("data.db wieder auf READ-ONLY gesperrt.")
+        else:
+            self.status_var_set("data.db nur für diese Sitzung entsperrt (nicht dauerhaft gespeichert).")
         self._mark_dirty()
 
     def _on_local_link_toggle(self) -> None:
@@ -2239,6 +2243,7 @@ class DokuDingsApp(tk.Tk):
         self.v_logo_file.set(cfg.get("default_logo_file", ""))
         self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
+        self.readonly_var.set(self.data_db_readonly)
 
         rel_sign = cfg.get("unterschrift_relpath", "")
         self.v_sign_rel.set(rel_sign)
@@ -2287,9 +2292,11 @@ class DokuDingsApp(tk.Tk):
             }
         )
 
+        # Sitzungs-Entsperrung nicht dauerhaft in bootstrap.json schreiben; nur Lock sichern.
         self.data_db_readonly = bool(self.readonly_var.get())
         boot = load_bootstrap()
-        boot["data_db_readonly"] = self.data_db_readonly
+        if self.data_db_readonly:
+            boot["data_db_readonly"] = True
         if self.v_tpl_path.get().strip():
             self.tpl_path = Path(self.v_tpl_path.get().strip())
             boot["vorlage_path"] = str(self.tpl_path)
@@ -2301,7 +2308,7 @@ class DokuDingsApp(tk.Tk):
         self._update_db_path_ui()
         self.stamm_view.reload_data()
         self.dirty = False
-        ro_txt = "READ-ONLY" if self.data_db_readonly else "Schreibzugriff aktiv"
+        ro_txt = "READ-ONLY" if self.data_db_readonly else "Schreibzugriff (nur Sitzung)"
         self.status_var_set(f"Einstellungen gespeichert ({ro_txt}).")
         write_log("INFO", f"Persönliche Einstellungen in me.db gespeichert | data.db read_only={self.data_db_readonly}")
 
