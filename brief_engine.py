@@ -80,12 +80,35 @@ def _read_image_cached(path: Path) -> bytes:
 
 def list_physical_printers() -> list[str]:
     """
-    Ermittelt installierte physische Drucker unter Windows (inkl. Offline-/Netzwerkdrucker),
-    ohne virtuelle PDF/XPS/OneNote/Fax-Drucker.
-    Fällt bei Bedarf auf leere Liste zurück, sodass die UI auf Systemstandard zurückgreift.
+    Ermittelt installierte Drucker unter Windows primär über win32print
+    (inkl. Offline-/Netzwerkdrucker, ohne PowerShell-Hänger) und fällt bei Bedarf
+    auf Get-Printer zurück.
     """
     if sys.platform != "win32":
         return []
+
+    names: list[str] = []
+    try:
+        import win32print  # type: ignore
+
+        flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+        for info in win32print.EnumPrinters(flags, None, 2):
+            name = str(info.get("pPrinterName") or "").strip()
+            driver = str(info.get("pDriverName") or "").lower()
+            port = str(info.get("pPortName") or "").lower()
+            if not name:
+                continue
+            if port.startswith(("portprompt", "nul:", "shrfax", "xpsport")):
+                continue
+            combined = f"{name.lower()} {driver} {port}"
+            if any(kw in combined for kw in VIRTUAL_PRINTER_KEYWORDS):
+                continue
+            if name not in names:
+                names.append(name)
+        if names:
+            return sorted(names, key=str.lower)
+    except Exception as exc:
+        write_log("WARN", f"win32print EnumPrinters fehlgeschlagen, nutze PowerShell-Fallback: {exc}")
 
     cmd = [
         "powershell",
@@ -111,7 +134,6 @@ def list_physical_printers() -> list[str]:
             return []
         parsed = json.loads(raw)
         entries = parsed if isinstance(parsed, list) else [parsed]
-        names: list[str] = []
         for e in entries:
             if not isinstance(e, dict):
                 continue
