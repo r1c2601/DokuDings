@@ -2,15 +2,50 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Optional
 
 from brief_engine import pick_value, read_records
-from db_core import connect_sqlite
-from stammdaten_view import _compute_prices, _parse_float, ensure_pricing_schema
+from db_core import connect_sqlite, init_data_db
+
+
+def _parse_float(value: object) -> Optional[float]:
+    if value is None:
+        return None
+    s = str(value).strip().replace("€", "").replace("%", "").replace(" ", "").replace("\u00a0", "")
+    if not s:
+        return None
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _compute_prices(
+    alt: Optional[float],
+    pct_in: Optional[float],
+    neu_in: Optional[float],
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    pct = pct_in
+    neu = neu_in
+    if alt is not None and alt > 0:
+        if neu is None and pct is not None:
+            neu = round(alt * (1.0 + pct / 100.0), 2)
+        elif pct is None and neu is not None:
+            pct = round(((neu - alt) / alt) * 100.0, 2)
+    diff = round(neu - alt, 2) if (alt is not None and neu is not None) else None
+    return pct, neu, diff
 
 
 def migrate_excel_files(excel_paths: list[Path], target_db: Path) -> int:
-    ensure_pricing_schema(target_db)
-    conn = connect_sqlite(target_db)
+    init_data_db(target_db)
+    conn = connect_sqlite(target_db, read_only=False)
     count = 0
     try:
         with conn:
