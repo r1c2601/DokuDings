@@ -81,11 +81,13 @@ class StammdatenView(ttk.Frame):
         get_db_path: Callable[[], Optional[Path]],
         on_status: Callable[[str], None],
         get_read_only: Optional[Callable[[], bool]] = None,
+        on_groups_changed: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.get_db_path = get_db_path
         self.on_status = on_status
         self.get_read_only = get_read_only or (lambda: False)
+        self.on_groups_changed = on_groups_changed
 
         self.all_rows: list[dict] = []
         self.filtered_rows: list[dict] = []
@@ -450,7 +452,6 @@ class StammdatenView(ttk.Frame):
             row=len(fields), column=1, sticky=tk.W, pady=4
         )
 
-        # Gruppen-Checkboxen direkt im Kontakt-Dialog
         grp_box = ttk.LabelFrame(frm, text="Empfänger-Gruppen", padding=6)
         grp_box.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
@@ -562,6 +563,8 @@ class StammdatenView(ttk.Frame):
 
             dlg.destroy()
             self.reload_data()
+            if self.on_groups_changed:
+                self.on_groups_changed()
 
         btns = ttk.Frame(dlg, padding=8)
         btns.pack(fill=tk.X)
@@ -612,6 +615,8 @@ class StammdatenView(ttk.Frame):
                 conn.close()
             v_gname.set("")
             reload_g()
+            if self.on_groups_changed:
+                self.on_groups_changed()
 
         def del_g() -> None:
             sel = lb.curselection()
@@ -625,6 +630,8 @@ class StammdatenView(ttk.Frame):
             finally:
                 conn.close()
             reload_g()
+            if self.on_groups_changed:
+                self.on_groups_changed()
 
         ttk.Button(row, text="Anlegen", command=add_g).pack(side=tk.LEFT)
         btns = ttk.Frame(frm)
