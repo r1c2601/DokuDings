@@ -70,7 +70,9 @@ jobs:
             --name "DokuDings" `
             --hidden-import "PIL._tkinter_finder" `
             --hidden-import "win32com.client" `
-            --collect-all "numpy" `
+            --exclude-module "matplotlib" `
+            --exclude-module "scipy" `
+            --exclude-module "pandas" `
             @iconArgs `
             @addDataArgs `
             main_dokudings.py
@@ -81,7 +83,7 @@ jobs:
         shell: pwsh
         run: |
           $zipName = "DokuDings-${{ inputs.app_version }}-win64-onedir.zip"
-          Compress-Archive -Path "dist/DokuDings/*" -DestinationPath "dist/$zipName" -Force
+          Compress-Archive -Path "dist/DokuDings" -DestinationPath "dist/$zipName" -Force
 
       - name: ZIP als Artefakt hochladen
         uses: actions/upload-artifact@v4
