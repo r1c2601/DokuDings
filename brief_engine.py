@@ -3,11 +3,15 @@ from __future__ import annotations
 import base64
 import csv
 import datetime
+import gc
 import html
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -15,9 +19,12 @@ from pathlib import Path
 from db_core import get_log_path, resolve_company_images_dir
 
 try:
+    import pythoncom
     import win32com.client
     HAS_WIN32 = True
 except ImportError:
+    pythoncom = None
+    win32com = None
     HAS_WIN32 = False
 
 APP_NAME = "DokuDings"
@@ -384,7 +391,7 @@ def send_outlook_template_mail(
     signature_path: Path | None = None,
     logo_path: Path | None = None,
 ) -> None:
-    if not HAS_WIN32:
+    if not HAS_WIN32 or win32com is None:
         raise RuntimeError("pywin32 ist nicht installiert.")
     if not template_oft.exists():
         raise FileNotFoundError(
@@ -545,33 +552,75 @@ def send_outlook_template_mail(
     finally:
         mail = None
         outlook = None
+        gc.collect()
 
 
 class WordEngine:
     def __init__(self, template_path: Path):
-        self.template_path = template_path
+        self.template_path = Path(template_path)
         self.word = None
+        self._com_initialized = False
+        self._temp_dir: Path | None = None
+        self._working_template: Path | None = None
 
     def __enter__(self):
-        if not HAS_WIN32:
+        if not HAS_WIN32 or win32com is None or pythoncom is None:
             raise RuntimeError("pywin32 ist nicht installiert.")
-        self.word = win32com.client.DispatchEx("Word.Application")
-        self.word.Visible = False
-        self.word.ScreenUpdating = False
-        self.word.DisplayAlerts = 0
-        return self
+        if not self.template_path.exists():
+            raise FileNotFoundError(f"Word-Vorlage nicht gefunden: {self.template_path}")
+
+        pythoncom.CoInitialize()
+        self._com_initialized = True
+
+        self._temp_dir = Path(tempfile.mkdtemp(prefix="dokudings_word_"))
+        self._working_template = self._temp_dir / f"{uuid.uuid4().hex}_{self.template_path.name}"
+        shutil.copy2(self.template_path, self._working_template)
+
+        try:
+            self.word = win32com.client.DispatchEx("Word.Application")
+            self.word.Visible = False
+            self.word.ScreenUpdating = False
+            self.word.DisplayAlerts = 0
+            return self
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, exc_type, exc, tb):
-        if self.word is not None:
+        word = self.word
+        self.word = None
+        if word is not None:
             try:
-                self.word.ScreenUpdating = True
+                word.ScreenUpdating = True
             except Exception:
                 pass
             try:
-                self.word.Quit(False)
+                for i in range(word.Documents.Count, 0, -1):
+                    try:
+                        word.Documents(i).Close(SaveChanges=0)
+                    except Exception:
+                        pass
             except Exception:
                 pass
-            self.word = None
+            try:
+                word.Quit(SaveChanges=0)
+            except Exception:
+                pass
+            del word
+
+        gc.collect()
+
+        if self._com_initialized and pythoncom is not None:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+            self._com_initialized = False
+
+        if self._temp_dir is not None:
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None
+            self._working_template = None
 
     def _replace_in_range(self, target_range, needle: str, replacement: str) -> bool:
         replaced = False
@@ -871,7 +920,11 @@ class WordEngine:
         signature_path: Path | None = None,
         logo_path: Path | None = None,
     ) -> None:
-        doc = self.word.Documents.Add(Template=str(self.template_path))
+        if self.word is None:
+            raise RuntimeError("WordEngine ist nicht initialisiert.")
+
+        source_tpl = self._working_template if (self._working_template and self._working_template.exists()) else self.template_path
+        doc = self.word.Documents.Add(Template=str(source_tpl))
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
             for key in ordered_keys:
@@ -900,4 +953,9 @@ class WordEngine:
             if print_job:
                 self._print_with_fallback(doc, printer_name)
         finally:
-            doc.Close(SaveChanges=0)
+            try:
+                doc.Close(SaveChanges=0)
+            except Exception:
+                pass
+            del doc
+            gc.collect()
