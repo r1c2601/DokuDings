@@ -79,15 +79,9 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "dist/DokuDings/company_images" | Out-Null
 
-      - name: Als ZIP-Artefakt packen
-        shell: pwsh
-        run: |
-          $zipName = "DokuDings-${{ inputs.app_version }}-win64-onedir.zip"
-          Compress-Archive -Path "dist/DokuDings" -DestinationPath "dist/$zipName" -Force
-
-      - name: ZIP als Artefakt hochladen
+      - name: Ordner als Artefakt hochladen
         uses: actions/upload-artifact@v4
         with:
           name: DokuDings-${{ inputs.app_version }}-win64-onedir
-          path: dist/DokuDings-${{ inputs.app_version }}-win64-onedir.zip
+          path: dist/DokuDings
           if-no-files-found: error
