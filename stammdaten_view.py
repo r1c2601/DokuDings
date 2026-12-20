@@ -34,7 +34,7 @@ KUNDEN_EXTRA_COLUMNS: dict[str, str] = {
 
 
 def _open_db(db_path: Path, read_only: bool = False) -> sqlite3.Connection:
-    conn = connect_sqlite(db_path)
+    conn = connect_sqlite(db_path, read_only=read_only)
     if read_only:
         try:
             conn.execute("PRAGMA query_only = ON")
@@ -140,6 +140,10 @@ class StammdatenView(ttk.Frame):
 
         ttk.Button(top, text="Export CSV…", command=self._export_csv).pack(side=tk.LEFT, padx=2)
         ttk.Button(top, text="Preis-Klassen", command=self._open_klassen_dialog).pack(side=tk.LEFT, padx=(10, 2))
+
+        btn_grp = ttk.Button(top, text="Gruppen…", command=self._open_groups_dialog)
+        btn_grp.pack(side=tk.LEFT, padx=2)
+        self.write_widgets.append(btn_grp)
 
         btn_hike = ttk.Button(top, text="Jahreserhöhung…", command=self._open_hike_dialog)
         btn_hike.pack(side=tk.LEFT, padx=2)
@@ -409,7 +413,7 @@ class StammdatenView(ttk.Frame):
         dlg.title("Kunde anlegen" if row is None else f"Kunde #{row['id']} bearbeiten")
         dlg.transient(self)
         dlg.grab_set()
-        dlg.geometry("520x520")
+        dlg.geometry("540x620")
 
         fields = [
             ("extern_key", "Externer Key"),
@@ -443,8 +447,38 @@ class StammdatenView(ttk.Frame):
 
         aktiv_var = tk.BooleanVar(value=bool((row or {}).get("sendung_aktiv", 1)))
         ttk.Checkbutton(frm, text="Sendung aktiv", variable=aktiv_var).grid(
-            row=len(fields), column=1, sticky=tk.W, pady=6
+            row=len(fields), column=1, sticky=tk.W, pady=4
         )
+
+        # Gruppen-Checkboxen direkt im Kontakt-Dialog
+        grp_box = ttk.LabelFrame(frm, text="Empfänger-Gruppen", padding=6)
+        grp_box.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+
+        group_vars: dict[int, tk.BooleanVar] = {}
+        assigned_ids: set[int] = set()
+        conn_r = _open_db(db_path, read_only=True)
+        try:
+            all_groups = [dict(g) for g in conn_r.execute("SELECT id, name FROM groups ORDER BY name").fetchall()]
+            if row is not None:
+                assigned_ids = {
+                    int(r["group_id"])
+                    for r in conn_r.execute(
+                        "SELECT group_id FROM contact_groups WHERE contact_id = ?", (row["id"],)
+                    ).fetchall()
+                }
+        finally:
+            conn_r.close()
+
+        if not all_groups:
+            ttk.Label(grp_box, text="(Noch keine Gruppen angelegt – über „Gruppen…“ anlegen)", foreground="#666666").pack(
+                anchor=tk.W
+            )
+        else:
+            for g in all_groups:
+                gid = int(g["id"])
+                gv = tk.BooleanVar(value=gid in assigned_ids)
+                group_vars[gid] = gv
+                ttk.Checkbutton(grp_box, text=str(g["name"]), variable=gv).pack(anchor=tk.W)
 
         def save() -> None:
             def to_float(s: str) -> float:
@@ -502,10 +536,11 @@ class StammdatenView(ttk.Frame):
                 with conn:
                     if row is None:
                         placeholders = ",".join("?" for _ in col_names)
-                        conn.execute(
+                        cur = conn.execute(
                             f"INSERT INTO kunden({', '.join(col_names)}) VALUES({placeholders})",
                             payload,
                         )
+                        contact_id = int(cur.lastrowid)
                     else:
                         set_clause = ", ".join(f"{c}=?" for c in col_names if c in cols)
                         filtered_vals = [val for c, val in zip(col_names, payload) if c in cols]
@@ -513,6 +548,15 @@ class StammdatenView(ttk.Frame):
                             f"UPDATE kunden SET {set_clause} WHERE id=?",
                             [*filtered_vals, row["id"]],
                         )
+                        contact_id = int(row["id"])
+
+                    conn.execute("DELETE FROM contact_groups WHERE contact_id = ?", (contact_id,))
+                    for gid, gv in group_vars.items():
+                        if gv.get():
+                            conn.execute(
+                                "INSERT OR IGNORE INTO contact_groups(group_id, contact_id) VALUES(?, ?)",
+                                (gid, contact_id),
+                            )
             finally:
                 conn.close()
 
@@ -523,6 +567,70 @@ class StammdatenView(ttk.Frame):
         btns.pack(fill=tk.X)
         ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
         ttk.Button(btns, text="Speichern", command=save).pack(side=tk.RIGHT)
+
+    def _open_groups_dialog(self) -> None:
+        db_path = self._ensure_write_allowed()
+        if not db_path:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Empfänger-Gruppen verwalten")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("420x340")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        lb = tk.Listbox(frm, height=10)
+        lb.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        def reload_g() -> None:
+            lb.delete(0, tk.END)
+            conn = _open_db(db_path, read_only=True)
+            try:
+                for r in conn.execute("SELECT name FROM groups ORDER BY name").fetchall():
+                    lb.insert(tk.END, str(r["name"]))
+            finally:
+                conn.close()
+
+        reload_g()
+
+        row = ttk.Frame(frm)
+        row.pack(fill=tk.X, pady=(0, 6))
+        v_gname = tk.StringVar()
+        ttk.Entry(row, textvariable=v_gname).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def add_g() -> None:
+            name = v_gname.get().strip()
+            if not name:
+                return
+            conn = _open_db(db_path, read_only=False)
+            try:
+                with conn:
+                    conn.execute("INSERT OR IGNORE INTO groups(name) VALUES(?)", (name,))
+            finally:
+                conn.close()
+            v_gname.set("")
+            reload_g()
+
+        def del_g() -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            name = lb.get(sel[0])
+            conn = _open_db(db_path, read_only=False)
+            try:
+                with conn:
+                    conn.execute("DELETE FROM groups WHERE name=?", (name,))
+            finally:
+                conn.close()
+            reload_g()
+
+        ttk.Button(row, text="Anlegen", command=add_g).pack(side=tk.LEFT)
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Ausgewählte löschen", command=del_g).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT)
 
     def _import_file(self) -> None:
         db_path = self._ensure_write_allowed()
