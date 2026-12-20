@@ -58,6 +58,7 @@ from ui_dialogs import (
 )
 
 SYSTEM_DEFAULT_PRINTER_LABEL = "(Systemstandarddrucker)"
+PERSONAL_PROFILE_LABEL = "[Privat] Eigene Absenderzeile"
 
 DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
     ("[bm_Anschrift]", "Anschrift"),
@@ -169,6 +170,10 @@ class DokuDingsApp(tk.Tk):
             "INFO",
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
+
+    @staticmethod
+    def _normalize_text_for_dup_check(text: str) -> str:
+        return " ".join((text or "").lower().split())
 
     @staticmethod
     def _normalize_placeholder_items(raw: Any) -> list[tuple[str, str]]:
@@ -1332,7 +1337,7 @@ class DokuDingsApp(tk.Tk):
         f.columnconfigure(1, weight=1)
         f.rowconfigure(2, weight=1)
 
-        prof_box = ttk.LabelFrame(f, text="Absender / Fußzeile (Profil aus data.db, Standard aus me.db)", padding=8)
+        prof_box = ttk.LabelFrame(f, text="Absender / Fußzeile (Team aus data.db, Privat aus me.db)", padding=8)
         prof_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         prof_box.columnconfigure(1, weight=1)
 
@@ -1345,7 +1350,7 @@ class DokuDingsApp(tk.Tk):
         ttk.Button(prof_box, text="Als Standard speichern", command=self._save_default_profile).grid(
             row=0, column=2, padx=(0, 4)
         )
-        ttk.Button(prof_box, text="Anpassen…", command=self._open_temp_profile_override).grid(row=0, column=3)
+        ttk.Button(prof_box, text="Anpassen (nur Lauf)…", command=self._open_temp_profile_override).grid(row=0, column=3)
 
         self.lbl_profile_preview = ttk.Label(prof_box, text="(Kein Profil geladen)", foreground="#555555")
         self.lbl_profile_preview.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
@@ -1447,6 +1452,17 @@ class DokuDingsApp(tk.Tk):
             return None
         return choice
 
+    def _get_personal_profile_data(self) -> dict[str, str]:
+        cfg = self._get_me_settings()
+        return {
+            "profilname": PERSONAL_PROFILE_LABEL,
+            "absenderzeile": (cfg.get("personal_absenderzeile") or "").strip(),
+            "fuss_links": (cfg.get("personal_fuss_links") or "").strip(),
+            "fuss_mitte": (cfg.get("personal_fuss_mitte") or "").strip(),
+            "fuss_rechts": (cfg.get("personal_fuss_rechts") or "").strip(),
+            "logo_dateiname": self.v_logo_file.get().strip() if hasattr(self, "v_logo_file") else "",
+        }
+
     def _reload_profiles(self) -> None:
         self.profiles = []
         if self.data_db_path and self.data_db_path.exists():
@@ -1461,6 +1477,10 @@ class DokuDingsApp(tk.Tk):
                 self.profiles = []
 
         names = [p["profilname"] for p in self.profiles]
+        personal = self._get_personal_profile_data()
+        if personal.get("absenderzeile") or personal.get("fuss_links") or personal.get("fuss_mitte") or personal.get("fuss_rechts"):
+            names.append(PERSONAL_PROFILE_LABEL)
+
         self.cmb_profile["values"] = names
         cfg = self._get_me_settings()
         default_name = cfg.get("default_profile_name", "")
@@ -1480,28 +1500,32 @@ class DokuDingsApp(tk.Tk):
     def _save_default_profile(self) -> None:
         name = self.v_profile_choice.get().strip()
         self._save_me_settings({"default_profile_name": name})
-        self.status_var_set(f"Persönlicher Standard-Profil gespeichert: {name or '(keins)'}")
+        self.status_var_set(f"Persönliches Standard-Profil gespeichert: {name or '(keins)'}")
 
     def _get_active_profile_data(self) -> dict[str, str]:
-        base = {
-            "profilname": self.v_profile_choice.get().strip(),
-            "absenderzeile": "",
-            "fuss_links": "",
-            "fuss_mitte": "",
-            "fuss_rechts": "",
-            "logo_dateiname": self.v_logo_file.get().strip() if hasattr(self, "v_logo_file") else "",
-        }
-        for p in self.profiles:
-            if p.get("profilname") == base["profilname"]:
-                base = {
-                    "profilname": str(p.get("profilname") or ""),
-                    "absenderzeile": str(p.get("absenderzeile") or ""),
-                    "fuss_links": str(p.get("fuss_links") or ""),
-                    "fuss_mitte": str(p.get("fuss_mitte") or ""),
-                    "fuss_rechts": str(p.get("fuss_rechts") or ""),
-                    "logo_dateiname": str(p.get("logo_dateiname") or base["logo_dateiname"]),
-                }
-                break
+        choice = self.v_profile_choice.get().strip()
+        if choice == PERSONAL_PROFILE_LABEL:
+            base = self._get_personal_profile_data()
+        else:
+            base = {
+                "profilname": choice,
+                "absenderzeile": "",
+                "fuss_links": "",
+                "fuss_mitte": "",
+                "fuss_rechts": "",
+                "logo_dateiname": self.v_logo_file.get().strip() if hasattr(self, "v_logo_file") else "",
+            }
+            for p in self.profiles:
+                if p.get("profilname") == choice:
+                    base = {
+                        "profilname": str(p.get("profilname") or ""),
+                        "absenderzeile": str(p.get("absenderzeile") or ""),
+                        "fuss_links": str(p.get("fuss_links") or ""),
+                        "fuss_mitte": str(p.get("fuss_mitte") or ""),
+                        "fuss_rechts": str(p.get("fuss_rechts") or ""),
+                        "logo_dateiname": str(p.get("logo_dateiname") or base["logo_dateiname"]),
+                    }
+                    break
         if self.temp_profile_override:
             base.update(self.temp_profile_override)
         return base
@@ -1554,6 +1578,59 @@ class DokuDingsApp(tk.Tk):
         ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(btns, text="Nur für diesen Lauf übernehmen", command=apply).pack(side=tk.RIGHT)
 
+    def _open_personal_address_dialog(self) -> None:
+        prof = self._get_personal_profile_data()
+        dlg = tk.Toplevel(self)
+        dlg.title("Persönliche Absenderzeile & Fußzeilen (me.db)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("560x380")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            frm,
+            text="Wird lokal in me.db gespeichert und im Dropdown als [Privat] angezeigt.",
+            foreground="#555555",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        v_abs = tk.StringVar(value=prof.get("absenderzeile", ""))
+        ttk.Label(frm, text="Absenderzeile:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_abs).grid(row=1, column=1, sticky="ew", pady=4)
+
+        def make_txt(row_idx: int, label: str, initial: str) -> scrolledtext.ScrolledText:
+            ttk.Label(frm, text=label).grid(row=row_idx, column=0, sticky="nw", pady=4)
+            t = scrolledtext.ScrolledText(frm, height=4, wrap="word")
+            t.insert("1.0", initial)
+            t.grid(row=row_idx, column=1, sticky="ew", pady=4)
+            return t
+
+        t_l = make_txt(2, "Fuß links:", prof.get("fuss_links", ""))
+        t_m = make_txt(3, "Fuß mitte:", prof.get("fuss_mitte", ""))
+        t_r = make_txt(4, "Fuß rechts:", prof.get("fuss_rechts", ""))
+
+        def save_personal(set_default: bool = False) -> None:
+            payload = {
+                "personal_absenderzeile": v_abs.get().strip(),
+                "personal_fuss_links": t_l.get("1.0", "end-1c").strip(),
+                "personal_fuss_mitte": t_m.get("1.0", "end-1c").strip(),
+                "personal_fuss_rechts": t_r.get("1.0", "end-1c").strip(),
+            }
+            if set_default:
+                payload["default_profile_name"] = PERSONAL_PROFILE_LABEL
+            self._save_me_settings(payload)
+            self._reload_profiles()
+            self.status_var_set("Persönliche Absenderzeile in me.db gespeichert.")
+            dlg.destroy()
+
+        btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="Speichern", command=lambda: save_personal(False)).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="Speichern & als Standard", command=lambda: save_personal(True)).pack(side=tk.RIGHT)
+
     def _open_profile_manager(self) -> None:
         if not self.data_db_path or not self.data_db_path.exists():
             messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
@@ -1561,34 +1638,43 @@ class DokuDingsApp(tk.Tk):
         if self.data_db_readonly:
             messagebox.showwarning(
                 "Nur lesend",
-                "data.db ist schreibgeschützt (Read-only). Profile können nicht geändert werden.",
+                "data.db ist schreibgeschützt (Read-only). Entsperre sie für diese Sitzung im Tab „Profil, Pfade & Logos“.",
                 parent=self,
             )
             return
 
+        init_data_db(self.data_db_path)
+
         dlg = tk.Toplevel(self)
-        dlg.title("Absender- & Fußzeilen-Profile verwalten (data.db)")
+        dlg.title("Team-Absenderprofile verwalten (data.db)")
         dlg.transient(self)
         dlg.grab_set()
-        dlg.geometry("680x500")
+        dlg.geometry("690x540")
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
         frm.columnconfigure(1, weight=1)
 
+        ttk.Label(
+            frm,
+            text="Hinweis: Bitte vor dem Neuanlegen prüfen, ob die Absenderzeile schon existiert (Dubletten werden geprüft).",
+            foreground="#555555",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
         lb = tk.Listbox(frm, height=6)
-        lb.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        lb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
 
         v_name = tk.StringVar()
         v_abs = tk.StringVar()
         v_logo = tk.StringVar()
 
-        ttk.Label(frm, text="Profilname:").grid(row=1, column=0, sticky="w", pady=2)
-        ttk.Entry(frm, textvariable=v_name).grid(row=1, column=1, sticky="ew", pady=2)
-        ttk.Label(frm, text="Absenderzeile:").grid(row=2, column=0, sticky="w", pady=2)
-        ttk.Entry(frm, textvariable=v_abs).grid(row=2, column=1, sticky="ew", pady=2)
-        ttk.Label(frm, text="Logo-Dateiname:").grid(row=3, column=0, sticky="w", pady=2)
-        ttk.Entry(frm, textvariable=v_logo).grid(row=3, column=1, sticky="ew", pady=2)
+        ttk.Label(frm, text="Profilname:").grid(row=2, column=0, sticky="w", pady=2)
+        ent_name = ttk.Entry(frm, textvariable=v_name)
+        ent_name.grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Label(frm, text="Absenderzeile:").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=v_abs).grid(row=3, column=1, sticky="ew", pady=2)
+        ttk.Label(frm, text="Logo-Dateiname:").grid(row=4, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=v_logo).grid(row=4, column=1, sticky="ew", pady=2)
 
         def make_t(r: int, lbl: str) -> scrolledtext.ScrolledText:
             ttk.Label(frm, text=lbl).grid(row=r, column=0, sticky="nw", pady=2)
@@ -1596,11 +1682,20 @@ class DokuDingsApp(tk.Tk):
             t.grid(row=r, column=1, sticky="ew", pady=2)
             return t
 
-        t_l = make_t(4, "Fuß links:")
-        t_m = make_t(5, "Fuß mitte:")
-        t_r = make_t(6, "Fuß rechts:")
+        t_l = make_t(5, "Fuß links:")
+        t_m = make_t(6, "Fuß mitte:")
+        t_r = make_t(7, "Fuß rechts:")
 
         cache: list[dict[str, Any]] = []
+
+        def clear_fields() -> None:
+            lb.selection_clear(0, tk.END)
+            v_name.set("")
+            v_abs.set("")
+            v_logo.set("")
+            for widget in (t_l, t_m, t_r):
+                widget.delete("1.0", "end")
+            ent_name.focus_set()
 
         def reload_profs() -> None:
             cache.clear()
@@ -1631,59 +1726,85 @@ class DokuDingsApp(tk.Tk):
 
         def save_prof() -> None:
             name = v_name.get().strip()
+            abs_line = v_abs.get().strip()
             if not name:
                 messagebox.showwarning("Hinweis", "Bitte einen Profilnamen eingeben.", parent=dlg)
                 return
-            c = connect_sqlite(self.data_db_path, read_only=False)
+
+            # Dublettenprüfung für identische Absenderzeile unter anderem Namen
+            norm_abs = self._normalize_text_for_dup_check(abs_line)
+            if norm_abs:
+                for existing in cache:
+                    ex_name = str(existing.get("profilname") or "")
+                    if ex_name.lower() == name.lower():
+                        continue
+                    ex_abs = self._normalize_text_for_dup_check(str(existing.get("absenderzeile") or ""))
+                    if ex_abs and ex_abs == norm_abs:
+                        if not messagebox.askyesno(
+                            "Mögliches Duplikat",
+                            f"Diese Absenderzeile existiert bereits im Profil „{ex_name}“.\n"
+                            "Wirklich noch einmal unter neuem Namen speichern?",
+                            parent=dlg,
+                        ):
+                            return
+                        break
+
             try:
-                with c:
-                    c.execute(
-                        """
-                        INSERT INTO absender_profile(profilname, absenderzeile, fuss_links, fuss_mitte, fuss_rechts, logo_dateiname)
-                        VALUES(?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(profilname) DO UPDATE SET
-                            absenderzeile=excluded.absenderzeile,
-                            fuss_links=excluded.fuss_links,
-                            fuss_mitte=excluded.fuss_mitte,
-                            fuss_rechts=excluded.fuss_rechts,
-                            logo_dateiname=excluded.logo_dateiname,
-                            aktualisiert_am=datetime('now','localtime')
-                        """,
-                        (
-                            name,
-                            v_abs.get().strip(),
-                            t_l.get("1.0", "end-1c").strip(),
-                            t_m.get("1.0", "end-1c").strip(),
-                            t_r.get("1.0", "end-1c").strip(),
-                            v_logo.get().strip(),
-                        ),
-                    )
-            finally:
-                c.close()
-            reload_profs()
-            self._reload_profiles()
+                c = connect_sqlite(self.data_db_path, read_only=False)
+                try:
+                    with c:
+                        c.execute(
+                            """
+                            INSERT INTO absender_profile(profilname, absenderzeile, fuss_links, fuss_mitte, fuss_rechts, logo_dateiname)
+                            VALUES(?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(profilname) DO UPDATE SET
+                                absenderzeile=excluded.absenderzeile,
+                                fuss_links=excluded.fuss_links,
+                                fuss_mitte=excluded.fuss_mitte,
+                                fuss_rechts=excluded.fuss_rechts,
+                                logo_dateiname=excluded.logo_dateiname,
+                                aktualisiert_am=datetime('now','localtime')
+                            """,
+                            (
+                                name,
+                                abs_line,
+                                t_l.get("1.0", "end-1c").strip(),
+                                t_m.get("1.0", "end-1c").strip(),
+                                t_r.get("1.0", "end-1c").strip(),
+                                v_logo.get().strip(),
+                            ),
+                        )
+                finally:
+                    c.close()
+                reload_profs()
+                self._reload_profiles()
+                self.status_var_set(f"Team-Profil gespeichert: {name}")
+            except Exception as exc:
+                write_log("ERROR", f"Team-Profil konnte nicht gespeichert werden ({name}): {exc}")
+                messagebox.showerror("Speicherfehler", f"data.db konnte nicht beschrieben werden:\n{exc}", parent=dlg)
 
         def delete_prof() -> None:
             name = v_name.get().strip()
             if not name:
                 return
-            c = connect_sqlite(self.data_db_path, read_only=False)
             try:
-                with c:
-                    c.execute("DELETE FROM absender_profile WHERE profilname=?", (name,))
-            finally:
-                c.close()
-            v_name.set("")
-            v_abs.set("")
-            v_logo.set("")
-            for widget in (t_l, t_m, t_r):
-                widget.delete("1.0", "end")
-            reload_profs()
-            self._reload_profiles()
+                c = connect_sqlite(self.data_db_path, read_only=False)
+                try:
+                    with c:
+                        c.execute("DELETE FROM absender_profile WHERE profilname=?", (name,))
+                finally:
+                    c.close()
+                clear_fields()
+                reload_profs()
+                self._reload_profiles()
+            except Exception as exc:
+                write_log("ERROR", f"Team-Profil konnte nicht gelöscht werden ({name}): {exc}")
+                messagebox.showerror("Fehler", str(exc), parent=dlg)
 
         btns = ttk.Frame(frm)
-        btns.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Button(btns, text="Speichern / Neu", command=save_prof).pack(side="left", padx=(0, 6))
+        btns.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(btns, text="Neu", command=clear_fields).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Speichern", command=save_prof).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Löschen", command=delete_prof).pack(side="left")
         ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side="right")
 
@@ -1801,7 +1922,10 @@ class DokuDingsApp(tk.Tk):
 
         ops_box = ttk.Frame(db_box)
         ops_box.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Button(ops_box, text="Profile / Absenderzeile…", command=self._open_profile_manager).pack(
+        ttk.Button(ops_box, text="Team-Profile (data.db)…", command=self._open_profile_manager).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(ops_box, text="Eigene Absenderzeile (me.db)…", command=self._open_personal_address_dialog).pack(
             side="left", padx=(0, 6)
         )
         ttk.Button(ops_box, text="DB-Backup erstellen", command=self._create_db_backup).pack(side="left", padx=(0, 6))
@@ -1896,9 +2020,6 @@ class DokuDingsApp(tk.Tk):
         )
         self.spin_logo_height.pack(side="left")
         self.spin_logo_height.bind("<KeyRelease>", lambda _e: self._on_logo_height_changed())
-        ttk.Button(logo_scale_box, text="Absenderzeile…", command=self._open_temp_profile_override).pack(
-            side="left", padx=(10, 0)
-        )
 
         self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
         ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
@@ -2039,8 +2160,8 @@ class DokuDingsApp(tk.Tk):
     def _show_info_dialog(self) -> None:
         info = (
             "Trennung der Daten:\n"
-            "• me.db: Persönliche Einstellungen, Standard-Profil, Standard-Drucker, eigene Textbausteine.\n"
-            "• data.db: Gemeinsame Kunden, Gruppen, Absender-/Fußzeilen-Profile.\n"
+            "• me.db: Persönliche Einstellungen, Standard-Profil, eigene Absenderzeile ([Privat]), Standard-Drucker, eigene Textbausteine.\n"
+            "• data.db: Gemeinsame Kunden, Gruppen, Team-Absenderprofile (mit Dublettenprüfung).\n"
             "• company_images/: Zentrale Firmenlogos (Word + Outlook inline per cid).\n"
             "• [bm_Absenderzeile] & [bm_Fuss_Links/Mitte/Rechts]: Leere Blöcke werden sauber entfernt."
         )
@@ -2233,8 +2354,20 @@ class DokuDingsApp(tk.Tk):
     def _on_readonly_toggle(self) -> None:
         locked = bool(self.readonly_var.get())
         self.data_db_readonly = locked
+        if not locked and self.data_db_path and self.data_db_path.exists():
+            try:
+                init_data_db(self.data_db_path)
+            except Exception as exc:
+                write_log("ERROR", f"init_data_db beim Entsperren fehlgeschlagen: {exc}")
+                messagebox.showerror(
+                    "Schreibzugriff fehlgeschlagen",
+                    f"data.db konnte nicht zum Schreiben geöffnet werden:\n{exc}",
+                    parent=self,
+                )
+                self.data_db_readonly = True
+                self.readonly_var.set(True)
         self.stamm_view.reload_data()
-        if locked:
+        if self.data_db_readonly:
             boot = load_bootstrap()
             boot["data_db_readonly"] = True
             save_bootstrap(boot)
