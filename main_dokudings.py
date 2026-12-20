@@ -14,6 +14,7 @@ from typing import Any
 from PIL import Image, ImageTk
 
 from brief_engine import (
+    DEFAULT_LOGO_HEIGHT_PT,
     ICO_ICON_FILENAME,
     MAIL_TEMPLATE_FILENAME,
     WordEngine,
@@ -1733,6 +1734,13 @@ class DokuDingsApp(tk.Tk):
         logo_name = prof.get("logo_dateiname") or self.v_logo_file.get().strip()
         return resolve_logo_path(logo_name, data_db_path=self.data_db_path, me_db_path=self.me_db_path)
 
+    def _get_logo_height_pt(self) -> float:
+        try:
+            val = float(self.v_logo_height_pt.get())
+        except Exception:
+            val = DEFAULT_LOGO_HEIGHT_PT
+        return max(16.0, min(140.0, val))
+
     def _refresh_mail_tpl_hint(self) -> None:
         if hasattr(self, "v_mail_tpl_info"):
             resolved = self._resolve_mail_template_path()
@@ -1822,6 +1830,7 @@ class DokuDingsApp(tk.Tk):
         self.v_mail_tpl_path = tk.StringVar()
         self.v_sign_rel = tk.StringVar()
         self.v_logo_file = tk.StringVar()
+        self.v_logo_height_pt = tk.IntVar(value=int(DEFAULT_LOGO_HEIGHT_PT))
 
         rows = [
             ("Name (Ansprechpartner):", self.v_me_name),
@@ -1873,8 +1882,25 @@ class DokuDingsApp(tk.Tk):
         prev_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.sign_preview_lbl = ttk.Label(prev_row, text="(Keine Unterschrift)", relief=tk.GROOVE)
         self.sign_preview_lbl.pack(side="left", padx=(0, 12), ipadx=8, ipady=6)
-        self.logo_preview_lbl = ttk.Label(prev_row, text="(Kein Logo)", relief=tk.GROOVE)
+
+        self.logo_preview_lbl = ttk.Label(prev_row, text="(Kein Logo)", relief=tk.GROOVE, anchor="center")
         self.logo_preview_lbl.pack(side="left", ipadx=8, ipady=6)
+
+        # Rechts neben dem Logo-Feld: Höhen-Skalierung mit Pfeilen nach oben/unten
+        logo_scale_box = ttk.Frame(prev_row)
+        logo_scale_box.pack(side="left", padx=(10, 0), anchor="center")
+        ttk.Label(logo_scale_box, text="Logo-Höhe (pt):").pack(side="left", padx=(0, 4))
+        self.spin_logo_height = ttk.Spinbox(
+            logo_scale_box,
+            from_=16,
+            to=140,
+            increment=2,
+            width=5,
+            textvariable=self.v_logo_height_pt,
+            command=self._on_logo_height_changed,
+        )
+        self.spin_logo_height.pack(side="left")
+        self.spin_logo_height.bind("<KeyRelease>", lambda _e: self._on_logo_height_changed())
 
         self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
         ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
@@ -1883,6 +1909,10 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(f, text=f"Lokales Log (PC): {get_log_path()}", foreground="#555555").grid(
             row=14, column=0, columnspan=3, sticky="w"
         )
+
+    def _on_logo_height_changed(self) -> None:
+        self._refresh_logo_preview()
+        self._mark_dirty()
 
     def _refresh_logo_choices(self) -> None:
         logo_dir = resolve_company_images_dir(self.data_db_path)
@@ -1937,8 +1967,19 @@ class DokuDingsApp(tk.Tk):
         if not logo_path or not logo_path.exists():
             self.logo_preview_lbl.configure(text="(Kein Logo)", image="")
             return
+        target_h_px = max(24, min(140, int(round(self._get_logo_height_pt() * 1.33))))
+        max_w_px = 260
         img = Image.open(logo_path).convert("RGBA")
-        img.thumbnail((200, 64))
+        orig_w, orig_h = img.size
+        if orig_h > 0:
+            scale = target_h_px / float(orig_h)
+            new_w = max(1, int(round(orig_w * scale)))
+            new_h = max(1, target_h_px)
+            if new_w > max_w_px:
+                w_scale = max_w_px / float(new_w)
+                new_w = max_w_px
+                new_h = max(1, int(round(new_h * w_scale)))
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         self.logo_preview_img = ImageTk.PhotoImage(img)
         self.logo_preview_lbl.configure(image=self.logo_preview_img, text="")
 
@@ -2028,7 +2069,7 @@ class DokuDingsApp(tk.Tk):
             f"Betreff: {betreff}\n"
             f"Drucker: {printer_lbl}\n"
             f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
-            f"Logo: {logo.name if logo else '(keins)'}\n"
+            f"Logo: {logo.name if logo else '(keins)'} ({self._get_logo_height_pt():.0f} pt)\n"
             f"Unterschrift: {sig.name if sig else '(keine)'}\n"
             f"Anlagen: {len(self.attachments)}"
         )
@@ -2241,6 +2282,10 @@ class DokuDingsApp(tk.Tk):
         self.v_pdf_dir.set(cfg.get("dir_pdf", ""))
         self.v_mail_tpl_path.set(cfg.get("mail_template_path", ""))
         self.v_logo_file.set(cfg.get("default_logo_file", ""))
+        try:
+            self.v_logo_height_pt.set(int(float(cfg.get("logo_height_pt", DEFAULT_LOGO_HEIGHT_PT))))
+        except Exception:
+            self.v_logo_height_pt.set(int(DEFAULT_LOGO_HEIGHT_PT))
         self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
         self.readonly_var.set(self.data_db_readonly)
@@ -2277,13 +2322,14 @@ class DokuDingsApp(tk.Tk):
                 "me_pos": self.v_me_pos.get().strip(),
                 "me_abt": self.v_me_abt.get().strip(),
                 "me_tel": self.v_me_tel.get().strip(),
-                "me_fax": self.v_me_fax.get().strip(),
+                "me_fax": self.v_me_fax.get().strip() or "--",
                 "me_mail": self.v_me_mail.get().strip(),
                 "dir_import": self.v_dir_import.get().strip(),
                 "dir_anhang": self.v_dir_anhang.get().strip(),
                 "dir_pdf": self.v_pdf_dir.get().strip(),
                 "mail_template_path": self.v_mail_tpl_path.get().strip(),
                 "default_logo_file": self.v_logo_file.get().strip(),
+                "logo_height_pt": str(int(round(self._get_logo_height_pt()))),
                 "default_printer_name": printer_val,
                 "num_anhang": "1" if self.v_num_anhang.get() else "0",
                 "center_anhang": "1" if self.v_center_anhang.get() else "0",
@@ -2405,6 +2451,7 @@ class DokuDingsApp(tk.Tk):
         self._save_settings_from_ui()
         signature_path = self._resolve_signature_path()
         logo_path = self._resolve_active_logo_path()
+        logo_height_pt = self._get_logo_height_pt()
         printer_name = self._get_active_printer_name() if self.v_out_print.get() else None
         prof = self._get_active_profile_data()
 
@@ -2500,6 +2547,7 @@ class DokuDingsApp(tk.Tk):
                 datum,
                 signature_path,
                 logo_path,
+                logo_height_pt,
                 self._stop_event,
                 self._job_queue,
             ),
@@ -2525,6 +2573,7 @@ class DokuDingsApp(tk.Tk):
         datum: str,
         signature_path: Path | None,
         logo_path: Path | None,
+        logo_height_pt: float,
         stop_evt: threading.Event,
         out_q: queue.Queue[tuple[str, Any]],
     ) -> None:
@@ -2556,6 +2605,7 @@ class DokuDingsApp(tk.Tk):
                             printer_name=printer_name,
                             signature_path=signature_path,
                             logo_path=logo_path,
+                            logo_height_pt=logo_height_pt,
                         )
 
                     if need_mail:
@@ -2567,6 +2617,7 @@ class DokuDingsApp(tk.Tk):
                             attachments=attachments,
                             signature_path=signature_path,
                             logo_path=logo_path,
+                            logo_height_pt=logo_height_pt,
                         )
 
                     done_count += 1
