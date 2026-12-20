@@ -36,6 +36,11 @@ SIGNATURE_BOOKMARK = "bm_Unterschrift"
 LOGO_MARKER = "[bm_Logo]"
 LOGO_BOOKMARK = "bm_Logo"
 
+DEFAULT_LOGO_HEIGHT_PT = 46.0
+DEFAULT_LOGO_MAX_WIDTH_PT = 260.0
+DEFAULT_SIGNATURE_HEIGHT_PT = 38.0
+DEFAULT_SIGNATURE_MAX_WIDTH_PT = 160.0
+
 HEADER_FOOTER_BLOCK_KEYS = (
     "bm_Absenderzeile",
     "bm_Fuss_Links",
@@ -415,6 +420,7 @@ def send_outlook_template_mail(
     attachments: list[Path],
     signature_path: Path | None = None,
     logo_path: Path | None = None,
+    logo_height_pt: float = DEFAULT_LOGO_HEIGHT_PT,
 ) -> None:
     if not HAS_WIN32 or win32com is None:
         raise RuntimeError("pywin32 ist nicht installiert.")
@@ -427,6 +433,7 @@ def send_outlook_template_mail(
         raise ValueError("Keine Empfänger-E-Mail-Adresse angegeben.")
 
     resolved_subject = resolve_subject_fallback(placeholders, subject)
+    logo_h_px = max(16, min(160, int(round(float(logo_height_pt)))))
 
     base_placeholders = {
         "bm_Anrede": "",
@@ -511,7 +518,7 @@ def send_outlook_template_mail(
                 mime = "jpeg" if ext in ("jpg", "jpeg") else ext
                 logo_html = (
                     f'<img src="cid:{cid_logo}" alt="Logo" '
-                    f'style="max-height:48px;width:auto;">'
+                    f'style="max-height:{logo_h_px}px;max-width:260px;width:auto;height:auto;">'
                 )
                 att_logo = mail.Attachments.Add(str(logo_path))
                 try:
@@ -521,7 +528,7 @@ def send_outlook_template_mail(
                 except Exception:
                     logo_html = (
                         f'<img src="data:image/{mime};base64,{logo_b64}" alt="Logo" '
-                        f'style="max-height:48px;width:auto;">'
+                        f'style="max-height:{logo_h_px}px;max-width:260px;width:auto;height:auto;">'
                     )
             except Exception as exc:
                 write_log("WARN", f"Inline-Logo konnte nicht eingebettet werden ({logo_path.name}): {exc}")
@@ -676,6 +683,7 @@ class WordEngine:
         picture_path: Path,
         max_height_pt: float = 54.0,
         max_width_pt: float = 220.0,
+        fit_to_height: bool = False,
     ) -> None:
         _read_image_cached(picture_path)
         target_range.Text = ""
@@ -687,10 +695,15 @@ class WordEngine:
         )
         try:
             shp.LockAspectRatio = -1
-            if shp.Height > max_height_pt:
+            if fit_to_height:
                 shp.Height = max_height_pt
-            if shp.Width > max_width_pt:
-                shp.Width = max_width_pt
+                if shp.Width > max_width_pt:
+                    shp.Width = max_width_pt
+            else:
+                if shp.Height > max_height_pt:
+                    shp.Height = max_height_pt
+                if shp.Width > max_width_pt:
+                    shp.Width = max_width_pt
         except Exception:
             pass
 
@@ -702,6 +715,7 @@ class WordEngine:
         picture_path: Path | None,
         max_height_pt: float,
         max_width_pt: float = 220.0,
+        fit_to_height: bool = False,
     ) -> None:
         has_img = bool(picture_path and picture_path.exists())
         inserted = False
@@ -731,6 +745,7 @@ class WordEngine:
                                 picture_path,
                                 max_height_pt=max_height_pt,
                                 max_width_pt=max_width_pt,
+                                fit_to_height=fit_to_height,
                             )
                             inserted = True
                         else:
@@ -761,6 +776,7 @@ class WordEngine:
                                     picture_path,
                                     max_height_pt=max_height_pt,
                                     max_width_pt=max_width_pt,
+                                    fit_to_height=fit_to_height,
                                 )
                                 inserted = True
                             else:
@@ -777,6 +793,7 @@ class WordEngine:
                     picture_path,
                     max_height_pt=max_height_pt,
                     max_width_pt=max_width_pt,
+                    fit_to_height=fit_to_height,
                 )
                 doc.Bookmarks.Add(Name=bookmark_name, Range=r_bm)
             else:
@@ -968,6 +985,8 @@ class WordEngine:
         printer_name: str | None = None,
         signature_path: Path | None = None,
         logo_path: Path | None = None,
+        logo_height_pt: float = DEFAULT_LOGO_HEIGHT_PT,
+        logo_max_width_pt: float = DEFAULT_LOGO_MAX_WIDTH_PT,
     ) -> None:
         if self.word is None:
             raise RuntimeError("WordEngine ist nicht initialisiert.")
@@ -983,11 +1002,25 @@ class WordEngine:
             for key in ordered_keys:
                 self._set_placeholder(doc, key, data[key])
 
+            logo_h = max(12.0, min(160.0, float(logo_height_pt)))
+            logo_w = max(40.0, min(480.0, float(logo_max_width_pt)))
             self._replace_image_marker(
-                doc, LOGO_MARKER, LOGO_BOOKMARK, logo_path, max_height_pt=46.0, max_width_pt=240.0
+                doc,
+                LOGO_MARKER,
+                LOGO_BOOKMARK,
+                logo_path,
+                max_height_pt=logo_h,
+                max_width_pt=logo_w,
+                fit_to_height=True,
             )
             self._replace_image_marker(
-                doc, SIGNATURE_MARKER, SIGNATURE_BOOKMARK, signature_path, max_height_pt=38.0, max_width_pt=160.0
+                doc,
+                SIGNATURE_MARKER,
+                SIGNATURE_BOOKMARK,
+                signature_path,
+                max_height_pt=DEFAULT_SIGNATURE_HEIGHT_PT,
+                max_width_pt=DEFAULT_SIGNATURE_MAX_WIDTH_PT,
+                fit_to_height=False,
             )
 
             if attachments:
