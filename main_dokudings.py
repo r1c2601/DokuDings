@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import datetime
+import json
 import queue
+import shutil
 import sqlite3
 import threading
 import tkinter as tk
@@ -13,17 +15,18 @@ from typing import Any
 from PIL import Image, ImageTk
 
 from brief_engine import (
-    DEFAULT_LOG_PATH,
     ICO_ICON_FILENAME,
     MAIL_TEMPLATE_FILENAME,
     WordEngine,
     build_address_block,
     build_salutation,
+    clear_image_cache,
     format_eur,
     format_percent,
     pick_value,
     read_records,
     read_text_from_file,
+    resolve_logo_path,
     resource_path,
     sanitize_filename,
     send_outlook_template_mail,
@@ -31,20 +34,29 @@ from brief_engine import (
 )
 from db_core import (
     APP_VERSION,
+    backup_sqlite_db,
     connect_sqlite,
+    get_log_path,
     init_data_db,
     init_me_db,
     is_in_app_tree,
     load_bootstrap,
+    needs_first_run,
+    resolve_company_images_dir,
     resolve_default_dirs,
     resolve_me_db_path,
     save_bootstrap,
 )
 from image_utils import remove_white_background
 from stammdaten_view import StammdatenView
-from ui_dialogs import add_footer, confirm_disconnect_db, confirm_unsaved_changes
+from ui_dialogs import (
+    add_footer,
+    confirm_disconnect_db,
+    confirm_unsaved_changes,
+    run_first_start_wizard,
+)
 
-PLACEHOLDERS = [
+DEFAULT_PLACEHOLDERS = [
     "[bm_Anschrift]",
     "[bm_Anrede]",
     "[bm_Datum]",
@@ -63,6 +75,11 @@ PLACEHOLDERS = [
     "[bm_neuerPreis]",
     "[bm_Steigerung_Prozent]",
     "[bm_Unterschrift]",
+    "[bm_Logo]",
+    "[bm_Absenderzeile]",
+    "[bm_Fuss_Links]",
+    "[bm_Fuss_Mitte]",
+    "[bm_Fuss_Rechts]",
 ]
 
 
@@ -70,8 +87,8 @@ class DokuDingsApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"DokuDings {APP_VERSION}")
-        self.geometry("1200x780")
-        self.minsize(960, 660)
+        self.geometry("1240x820")
+        self.minsize(980, 680)
 
         self.ico_file = resource_path(ICO_ICON_FILENAME)
         if self.ico_file.exists():
@@ -80,9 +97,17 @@ class DokuDingsApp(tk.Tk):
             except Exception as exc:
                 write_log("WARN", f"ICO-Icon konnte nicht geladen werden ({self.ico_file}): {exc}")
 
-        self.data_dir, self.images_dir = resolve_default_dirs()
+        if needs_first_run():
+            self.withdraw()
+            ok = run_first_start_wizard(self)
+            if not ok:
+                self.destroy()
+                return
+            self.deiconify()
 
+        self.data_dir, self.images_dir = resolve_default_dirs()
         cfg = load_bootstrap()
+
         saved_me_db = cfg.get("me_db_path")
         if saved_me_db and Path(saved_me_db).parent.exists():
             self.me_db_path: Path = Path(saved_me_db)
@@ -90,7 +115,6 @@ class DokuDingsApp(tk.Tk):
             self.me_db_path = resolve_me_db_path()
 
         init_me_db(self.me_db_path)
-        self._ensure_settings_table()
 
         saved_data_db = cfg.get("data_db_path")
         self.data_db_path: Path | None = Path(saved_data_db) if saved_data_db else None
@@ -104,16 +128,26 @@ class DokuDingsApp(tk.Tk):
         saved_tpl = cfg.get("vorlage_path")
         self.tpl_path: Path | None = Path(saved_tpl) if saved_tpl else None
 
-        # Serienbrief-Zustand
+        # Dynamische Platzhalter (Punkt 1)
+        self.placeholders: list[str] = self._load_placeholders()
+
+        # Serienbrief- & Gruppen-Zustand
         self.records: list[dict[str, Any]] = []
         self.visible_indices: list[int] = []
         self.selected_indices: set[int] = set()
         self.column_filters: dict[str, set[str]] = {}
         self.attachments: list[Path] = []
+        self.group_vars: dict[int, tk.BooleanVar] = {}
+        self._filter_after_id: str | None = None
+
+        # Profil-Zustand (Punkt 13)
+        self.profiles: list[dict[str, Any]] = []
+        self.temp_profile_override: dict[str, str] | None = None
 
         # Status & Worker
         self.dirty = False
         self.sign_preview_img: ImageTk.PhotoImage | None = None
+        self.logo_preview_img: ImageTk.PhotoImage | None = None
         self._is_running = False
         self._stop_event = threading.Event()
         self._job_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -121,6 +155,8 @@ class DokuDingsApp(tk.Tk):
         self._build_ui()
         self._load_settings_into_ui()
         self._update_db_path_ui()
+        self._reload_profiles()
+        self._reload_textbausteine()
         self._init_source_mode()
 
         self.after(100, self._poll_job_queue)
@@ -131,24 +167,40 @@ class DokuDingsApp(tk.Tk):
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
 
-    # ------------------------------------------------- me.db (settings)
-    def _ensure_settings_table(self) -> None:
-        conn = connect_sqlite(self.me_db_path)
-        try:
-            with conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS settings (
-                        key TEXT PRIMARY KEY,
-                        value TEXT
-                    )
-                    """
-                )
-        finally:
-            conn.close()
+    # ------------------------------------------------- Platzhalter (Punkt 1)
+    def _load_placeholders(self) -> list[str]:
+        if self.data_db_path and self.data_db_path.exists():
+            json_sidecar = self.data_db_path.parent / "placeholders.json"
+            if json_sidecar.exists():
+                try:
+                    data = json.loads(json_sidecar.read_text(encoding="utf-8"))
+                    if isinstance(data, list) and data:
+                        return [str(x) for x in data]
+                except Exception:
+                    pass
+            try:
+                conn = connect_sqlite(self.data_db_path, read_only=True)
+                try:
+                    rows = conn.execute("SELECT code FROM placeholders ORDER BY sort_order, code").fetchall()
+                    if rows:
+                        return [str(r["code"]) for r in rows]
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+        bundled_json = resource_path("placeholders.json")
+        if bundled_json.exists():
+            try:
+                data = json.loads(bundled_json.read_text(encoding="utf-8"))
+                if isinstance(data, list) and data:
+                    return [str(x) for x in data]
+            except Exception:
+                pass
+        return list(DEFAULT_PLACEHOLDERS)
 
+    # ------------------------------------------------- me.db (settings)
     def _get_me_settings(self) -> dict[str, str]:
-        conn = connect_sqlite(self.me_db_path)
+        conn = connect_sqlite(self.me_db_path, read_only=False)
         try:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
             return {r["key"]: r["value"] for r in rows}
@@ -156,7 +208,7 @@ class DokuDingsApp(tk.Tk):
             conn.close()
 
     def _save_me_settings(self, values: dict[str, str]) -> None:
-        conn = connect_sqlite(self.me_db_path)
+        conn = connect_sqlite(self.me_db_path, read_only=False)
         try:
             with conn:
                 conn.executemany(
@@ -182,7 +234,7 @@ class DokuDingsApp(tk.Tk):
         self.notebook.add(self.tab_serie, text="Serienbrief")
         self.notebook.add(self.tab_stamm, text="Stammdaten & Preise")
         self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
-        self.notebook.add(self.tab_cfg, text="Profil, Pfade & Unterschrift")
+        self.notebook.add(self.tab_cfg, text="Profil, Pfade & Logos")
 
         self._build_tab_einzel()
         self._build_tab_serie()
@@ -219,6 +271,9 @@ class DokuDingsApp(tk.Tk):
         self.btn_save = ttk.Button(bottom, text="Einstellungen speichern", command=self._save_settings_from_ui)
         self.btn_save.pack(side=tk.RIGHT, padx=(6, 0))
 
+        self.btn_preview = ttk.Button(bottom, text="Vorschau / Dry-Run", command=self._open_dry_run_preview)
+        self.btn_preview.pack(side=tk.RIGHT, padx=(6, 0))
+
         self.btn_run = ttk.Button(bottom, text="PDF / Druck / Mail starten", command=self._run_generation)
         self.btn_run.pack(side=tk.RIGHT)
 
@@ -229,16 +284,18 @@ class DokuDingsApp(tk.Tk):
         self._sync_footer_actions()
         current_tab = self.notebook.select()
         if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
+            self._reload_groups_ui()
             self._load_records_from_db()
         elif current_tab == str(self.tab_anhang):
             self._refresh_mail_tpl_hint()
+            self._reload_profiles()
 
     def _sync_footer_actions(self) -> None:
         current_tab = self.notebook.select()
         is_cfg = current_tab == str(self.tab_cfg)
         if is_cfg:
             if not self.btn_save.winfo_manager():
-                self.btn_save.pack(side=tk.RIGHT, padx=(6, 0), before=self.btn_stop)
+                self.btn_save.pack(side=tk.RIGHT, padx=(6, 0), before=self.btn_preview)
         else:
             if self.btn_save.winfo_manager():
                 self.btn_save.pack_forget()
@@ -246,8 +303,10 @@ class DokuDingsApp(tk.Tk):
         has_output = bool(self.v_out_pdf.get() or self.v_out_print.get() or self.v_out_mail.get())
         if self._is_running:
             self.btn_run.configure(state=tk.DISABLED)
+            self.btn_preview.configure(state=tk.DISABLED)
         else:
             self.btn_run.configure(state=tk.NORMAL if has_output else tk.DISABLED)
+            self.btn_preview.configure(state=tk.NORMAL)
 
     def status_var_set(self, msg: str) -> None:
         if hasattr(self, "status_var"):
@@ -291,11 +350,11 @@ class DokuDingsApp(tk.Tk):
         body_box = ttk.LabelFrame(f, text="Brieftext / Mailtext", padding=8)
         body_box.grid(row=2, column=0, sticky="nsew")
         body_box.columnconfigure(0, weight=1)
-        body_box.rowconfigure(1, weight=1)
+        body_box.rowconfigure(2, weight=1)
 
         body_hdr = ttk.Frame(body_box)
         body_hdr.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        ttk.Label(body_hdr, text="Text (Platzhalter wie [bm_neuerPreis] oder [bm_Unterschrift] nutzbar):").pack(
+        ttk.Label(body_hdr, text="Text (Platzhalter wie [bm_Logo], [bm_Absenderzeile] oder [bm_Unterschrift]):").pack(
             side="left"
         )
         ttk.Button(body_hdr, text="Text aus .docx / .txt laden…", command=self._import_body_text).pack(side="right")
@@ -303,8 +362,151 @@ class DokuDingsApp(tk.Tk):
             side="right", padx=(0, 6)
         )
 
+        # Punkt 4 & Punkt 11: Copy/Paste mit Leer-Check + Textbausteine
+        tool_bar = ttk.Frame(body_box)
+        tool_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(tool_bar, text="gesamten Inhalt kopieren", command=self._copy_all_body).pack(side="left", padx=(0, 4))
+        ttk.Button(tool_bar, text="Inhalt einfügen", command=self._paste_body).pack(side="left", padx=(0, 12))
+
+        ttk.Label(tool_bar, text="Textbaustein:").pack(side="left", padx=(0, 4))
+        self.v_baustein = tk.StringVar()
+        self.cmb_baustein = ttk.Combobox(tool_bar, textvariable=self.v_baustein, width=26)
+        self.cmb_baustein.pack(side="left", padx=(0, 4))
+        self.cmb_baustein.bind("<<ComboboxSelected>>", lambda _e: self._insert_selected_baustein())
+        ttk.Button(tool_bar, text="Als Textbaustein speichern", command=self._save_baustein).pack(side="left", padx=(0, 4))
+        ttk.Button(tool_bar, text="Import…", command=self._open_baustein_import_dialog).pack(side="left")
+
         self.txt_body = scrolledtext.ScrolledText(body_box, height=14, wrap="word")
-        self.txt_body.grid(row=1, column=0, sticky="nsew")
+        self.txt_body.grid(row=2, column=0, sticky="nsew")
+
+    def _copy_all_body(self) -> None:
+        text = self.txt_body.get("1.0", "end-1c")
+        if not text.strip():
+            self.status_var_set("Nichts zum Kopieren vorhanden.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status_var_set("Gesamter Brieftext in die Zwischenablage kopiert.")
+
+    def _paste_body(self) -> None:
+        try:
+            clip = self.clipboard_get()
+        except tk.TclError:
+            self.status_var_set("Zwischenablage leer oder kein Text vorhanden.")
+            return
+        if not isinstance(clip, str) or not clip.strip():
+            self.status_var_set("Zwischenablage leer oder kein Text vorhanden.")
+            return
+        current = self.txt_body.get("1.0", "end-1c")
+        if current.strip():
+            if not messagebox.askyesno("Vorhandenen Inhalt ersetzen?", "Vorhandenen Inhalt ersetzen?", parent=self):
+                return
+        self.txt_body.delete("1.0", "end")
+        self.txt_body.insert("1.0", clip)
+        self.status_var_set("Inhalt aus Zwischenablage eingefügt.")
+
+    def _reload_textbausteine(self) -> None:
+        names: list[str] = []
+        conn = connect_sqlite(self.me_db_path, read_only=False)
+        try:
+            names.extend(r["name"] for r in conn.execute("SELECT name FROM textbausteine ORDER BY name").fetchall())
+        finally:
+            conn.close()
+        if self.data_db_path and self.data_db_path.exists():
+            try:
+                conn_d = connect_sqlite(self.data_db_path, read_only=True)
+                try:
+                    for r in conn_d.execute("SELECT name FROM textbausteine ORDER BY name").fetchall():
+                        lbl = f"[Team] {r['name']}"
+                        if lbl not in names:
+                            names.append(lbl)
+                finally:
+                    conn_d.close()
+            except Exception:
+                pass
+        self.cmb_baustein["values"] = names
+
+    def _insert_selected_baustein(self) -> None:
+        choice = self.v_baustein.get().strip()
+        if not choice:
+            return
+        content = ""
+        if choice.startswith("[Team] ") and self.data_db_path and self.data_db_path.exists():
+            real_name = choice[7:]
+            conn_d = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                row = conn_d.execute("SELECT inhalt FROM textbausteine WHERE name=?", (real_name,)).fetchone()
+                if row:
+                    content = row["inhalt"]
+            finally:
+                conn_d.close()
+        else:
+            conn = connect_sqlite(self.me_db_path, read_only=False)
+            try:
+                row = conn.execute("SELECT inhalt FROM textbausteine WHERE name=?", (choice,)).fetchone()
+                if row:
+                    content = row["inhalt"]
+            finally:
+                conn.close()
+        if content:
+            self.txt_body.insert(tk.INSERT, content)
+
+    def _save_baustein(self) -> None:
+        text = self.txt_body.get("1.0", "end-1c").strip()
+        if not text:
+            messagebox.showinfo("Leer", "Kein Text zum Speichern vorhanden.", parent=self)
+            return
+        name = self.v_baustein.get().strip().removeprefix("[Team] ")
+        if not name:
+            name = f"Baustein_{datetime.datetime.now().strftime('%H%M%S')}"
+        conn = connect_sqlite(self.me_db_path, read_only=False)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO textbausteine(name, inhalt) VALUES(?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET inhalt=excluded.inhalt, aktualisiert_am=datetime('now','localtime')",
+                    (name, text),
+                )
+        finally:
+            conn.close()
+        self._reload_textbausteine()
+        self.status_var_set(f"Textbaustein gespeichert: {name}")
+
+    def _open_baustein_import_dialog(self) -> None:
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            title="Textbausteine importieren (.docx / .txt)",
+            filetypes=[("Word / Text", "*.docx *.txt"), ("Alle Dateien", "*.*")],
+        )
+        if not paths:
+            return
+        target_team = (
+            not self.data_db_readonly
+            and self.data_db_path is not None
+            and self.data_db_path.exists()
+            and messagebox.askyesno(
+                "Ziel wählen",
+                "In gemeinsame Team-Bausteine (data.db) importieren?\n(Nein = lokal in me.db)",
+                parent=self,
+            )
+        )
+        imported = 0
+        conn = connect_sqlite(self.data_db_path if target_team else self.me_db_path, read_only=False)
+        try:
+            with conn:
+                for p in paths:
+                    fp = Path(p)
+                    txt = read_text_from_file(fp)
+                    conn.execute(
+                        "INSERT INTO textbausteine(name, inhalt) VALUES(?, ?) "
+                        "ON CONFLICT(name) DO UPDATE SET inhalt=excluded.inhalt, aktualisiert_am=datetime('now','localtime')",
+                        (fp.stem, txt),
+                    )
+                    imported += 1
+        finally:
+            conn.close()
+        self._reload_textbausteine()
+        messagebox.showinfo("Import fertig", f"{imported} Textbaustein(e) importiert.", parent=self)
 
     def _on_einzel_toggle(self) -> None:
         active = bool(self.v_einzel_aktiv.get())
@@ -364,7 +566,7 @@ class DokuDingsApp(tk.Tk):
 
     def _open_placeholder_menu(self) -> None:
         menu = tk.Menu(self, tearoff=0)
-        for ph in PLACEHOLDERS:
+        for ph in self.placeholders:
             menu.add_command(label=ph, command=lambda p=ph: self.txt_body.insert(tk.INSERT, p))
         menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
 
@@ -392,7 +594,7 @@ class DokuDingsApp(tk.Tk):
     def _build_tab_serie(self) -> None:
         f = self.tab_serie
         f.columnconfigure(1, weight=1)
-        f.rowconfigure(4, weight=1)
+        f.rowconfigure(5, weight=1)
 
         self.v_source_mode = tk.StringVar(value="CSV / Excel-Datei")
         self.v_import_file = tk.StringVar()
@@ -418,29 +620,35 @@ class DokuDingsApp(tk.Tk):
             foreground="#555555",
         ).pack(side="left")
 
+        # Punkt 6: Dynamische Empfänger-Gruppen
+        self.grp_bar = ttk.LabelFrame(f, text="Empfänger-Gruppen (Mehrfachauswahl, deduplicated)", padding=(6, 3))
+        self.grp_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        self.grp_inner = ttk.Frame(self.grp_bar)
+        self.grp_inner.pack(fill=tk.X)
+
         self.lbl_file = ttk.Label(f, text="CSV/Excel-Datei:")
-        self.lbl_file.grid(row=1, column=0, sticky="w", padx=(0, 8))
+        self.lbl_file.grid(row=2, column=0, sticky="w", padx=(0, 8))
         self.ent_file = ttk.Entry(f, textvariable=self.v_import_file)
-        self.ent_file.grid(row=1, column=1, sticky="ew")
+        self.ent_file.grid(row=2, column=1, sticky="ew")
         self.btn_import_file = ttk.Button(f, text="Importieren…", command=self._browse_import_file)
-        self.btn_import_file.grid(row=1, column=2, padx=(6, 0))
+        self.btn_import_file.grid(row=2, column=2, padx=(6, 0))
 
         flt_bar = ttk.Frame(f)
-        flt_bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        flt_bar.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 2))
         ttk.Label(flt_bar, text="Filter:").pack(side="left", padx=(0, 6))
         self.cmb_filter_col = ttk.Combobox(
             flt_bar, textvariable=self.v_filter_col, state="readonly", width=18, values=["Alle Spalten"]
         )
         self.cmb_filter_col.pack(side="left", padx=(0, 6))
-        self.cmb_filter_col.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
+        self.cmb_filter_col.bind("<<ComboboxSelected>>", lambda _e: self._schedule_filter())
 
         ent_flt = ttk.Entry(flt_bar, textvariable=self.v_filter_text, width=28)
         ent_flt.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ent_flt.bind("<KeyRelease>", lambda _e: self._apply_filter())
+        ent_flt.bind("<KeyRelease>", lambda _e: self._schedule_filter())
         ttk.Button(flt_bar, text="Filter löschen", command=self._clear_filter).pack(side="left")
 
         sel_bar = ttk.Frame(f)
-        sel_bar.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(4, 4))
+        sel_bar.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 4))
         ttk.Button(sel_bar, text="Alle an", command=self._select_all_records).pack(side="left", padx=(0, 4))
         ttk.Button(sel_bar, text="Alle aus", command=self._deselect_all_records).pack(side="left", padx=(0, 10))
         ttk.Button(sel_bar, text="Gefilterte an", command=self._select_visible_records).pack(side="left", padx=(0, 4))
@@ -448,7 +656,7 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(sel_bar, text="Klick auf Zeile schaltet ☑ / ☐ · Spaltenkopf öffnet Filter.").pack(side="left")
 
         tree_wrap = ttk.Frame(f)
-        tree_wrap.grid(row=4, column=0, columnspan=3, sticky="nsew")
+        tree_wrap.grid(row=5, column=0, columnspan=3, sticky="nsew")
         tree_wrap.columnconfigure(0, weight=1)
         tree_wrap.rowconfigure(0, weight=1)
 
@@ -467,12 +675,64 @@ class DokuDingsApp(tk.Tk):
         self.tree.bind("<Button-3>", self._on_header_right_click)
 
         self.var_rec_count = tk.StringVar(value="Keine Datensätze geladen.")
-        ttk.Label(f, textvariable=self.var_rec_count).grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(f, textvariable=self.var_rec_count).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+    def _reload_groups_ui(self) -> None:
+        for w in self.grp_inner.winfo_children():
+            w.destroy()
+        self.group_vars.clear()
+        if not self.data_db_path or not self.data_db_path.exists():
+            ttk.Label(self.grp_inner, text="(keine data.db verbunden)", foreground="#666666").pack(side="left")
+            return
+        try:
+            conn = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                rows = conn.execute("SELECT id, name FROM groups ORDER BY name").fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            rows = []
+        if not rows:
+            ttk.Label(self.grp_inner, text="(keine Gruppen angelegt)", foreground="#666666").pack(side="left")
+            return
+        for r in rows:
+            gid = int(r["id"])
+            var = tk.BooleanVar(value=False)
+            self.group_vars[gid] = var
+            ttk.Checkbutton(self.grp_inner, text=str(r["name"]), variable=var, command=self._apply_group_selection).pack(
+                side="left", padx=(0, 10)
+            )
+
+    def _apply_group_selection(self) -> None:
+        active_gids = [gid for gid, v in self.group_vars.items() if v.get()]
+        if not active_gids or not self.data_db_path or not self.data_db_path.exists():
+            return
+        placeholders = ",".join("?" for _ in active_gids)
+        conn = connect_sqlite(self.data_db_path, read_only=True)
+        try:
+            rows = conn.execute(
+                f"SELECT DISTINCT contact_id FROM contact_groups WHERE group_id IN ({placeholders})",
+                active_gids,
+            ).fetchall()
+            member_ids = {int(r["contact_id"]) for r in rows}
+        finally:
+            conn.close()
+        matched = {i for i, rec in enumerate(self.records) if int(rec.get("id") or -1) in member_ids}
+        if matched:
+            self.selected_indices = matched
+            self._populate_tree()
+            self._update_rec_count_label()
+
+    def _schedule_filter(self) -> None:
+        if self._filter_after_id is not None:
+            self.after_cancel(self._filter_after_id)
+        self._filter_after_id = self.after(180, self._apply_filter)
 
     def _init_source_mode(self) -> None:
         if self.data_db_path and self.data_db_path.exists():
             self.v_source_mode.set("Datenbank (data.db)")
             self._apply_source_visibility()
+            self._reload_groups_ui()
             self._load_records_from_db()
         else:
             self.v_source_mode.set("CSV / Excel-Datei")
@@ -492,6 +752,7 @@ class DokuDingsApp(tk.Tk):
 
         self._apply_source_visibility()
         if self.v_source_mode.get() == "Datenbank (data.db)":
+            self._reload_groups_ui()
             self._load_records_from_db()
         else:
             imp_path = Path(self.v_import_file.get().strip()) if self.v_import_file.get().strip() else None
@@ -519,17 +780,17 @@ class DokuDingsApp(tk.Tk):
     def _load_records_from_db(self) -> None:
         if not self.data_db_path or not self.data_db_path.exists():
             return
-        conn = connect_sqlite(self.data_db_path)
+        conn = connect_sqlite(self.data_db_path, read_only=True)
         try:
-            conn.row_factory = sqlite3.Row
             cols_info = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
 
             def col_expr(name: str, alias: str) -> str:
                 return f"{name} AS {alias}" if name in cols_info else f"'' AS {alias}"
 
-            order_by = "Firma COLLATE NOCASE, id" if "firma" in cols_info else "id"
+            order_by = "firma COLLATE NOCASE, id" if "firma" in cols_info else "id"
             sql = f"""
                 SELECT
+                    id AS id,
                     {col_expr("extern_key", "extern_key")},
                     {col_expr("firma", "Firma")},
                     {col_expr("person", "Person")},
@@ -560,7 +821,7 @@ class DokuDingsApp(tk.Tk):
         self.column_filters.clear()
         self.selected_indices = set(range(len(self.records)))
         self.visible_indices = list(range(len(self.records)))
-        cols = list(self.records[0].keys()) if self.records else []
+        cols = [c for c in (self.records[0].keys() if self.records else []) if c != "id"]
         self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
         self.v_filter_col.set("Alle Spalten")
         self.v_filter_text.set("")
@@ -586,6 +847,7 @@ class DokuDingsApp(tk.Tk):
         self._apply_filter()
 
     def _apply_filter(self) -> None:
+        self._filter_after_id = None
         if not self.records:
             self.visible_indices = []
             self._populate_tree()
@@ -598,7 +860,7 @@ class DokuDingsApp(tk.Tk):
         for idx, rec in enumerate(self.records):
             if needle:
                 if col == "Alle Spalten":
-                    if not any(needle in str(v).lower() for v in rec.values()):
+                    if not any(needle in str(v).lower() for k, v in rec.items() if k != "id"):
                         continue
                 else:
                     if needle not in str(rec.get(col, "")).lower():
@@ -780,7 +1042,7 @@ class DokuDingsApp(tk.Tk):
         if not self.records:
             self.tree["columns"] = []
             return
-        cols = list(self.records[0].keys())
+        cols = [c for c in self.records[0].keys() if c != "id"]
         self.tree["columns"] = cols
         self.tree.heading("#0", text="Aktiv")
         self.tree.column("#0", width=62, minwidth=62, stretch=False, anchor="center")
@@ -792,47 +1054,66 @@ class DokuDingsApp(tk.Tk):
             mark = "☑" if idx in self.selected_indices else "☐"
             self.tree.insert("", "end", iid=str(idx), text=mark, values=[rec.get(c, "") for c in cols])
 
-    # ------------------------------------------------------ Tab 4: Anlagen
+    # ------------------------------------------------------ Tab 4: Anlagen & Profile
     def _build_tab_anhang(self) -> None:
         f = self.tab_anhang
         f.columnconfigure(1, weight=1)
-        f.rowconfigure(1, weight=1)
+        f.rowconfigure(2, weight=1)
+
+        # Punkt 13: 3-stufige Profilauswahl im Erstellen-Dialog
+        prof_box = ttk.LabelFrame(f, text="Absender / Fußzeile (Profil aus data.db, Standard aus me.db)", padding=8)
+        prof_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        prof_box.columnconfigure(1, weight=1)
+
+        self.v_profile_choice = tk.StringVar()
+        ttk.Label(prof_box, text="Profil:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.cmb_profile = ttk.Combobox(prof_box, textvariable=self.v_profile_choice, state="readonly")
+        self.cmb_profile.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        self.cmb_profile.bind("<<ComboboxSelected>>", lambda _e: self._on_profile_selected())
+
+        ttk.Button(prof_box, text="Als Standard speichern", command=self._save_default_profile).grid(
+            row=0, column=2, padx=(0, 4)
+        )
+        ttk.Button(prof_box, text="Anpassen…", command=self._open_temp_profile_override).grid(row=0, column=3)
+
+        self.lbl_profile_preview = ttk.Label(prof_box, text="(Kein Profil geladen)", foreground="#555555")
+        self.lbl_profile_preview.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
         ttk.Label(f, text="Anlagen (werden ohne Kopf-/Fußzeile & Seitenzahl angehängt):").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 6)
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 4)
         )
-        self.lst_anhang = tk.Listbox(f, height=8)
-        self.lst_anhang.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        self.lst_anhang = tk.Listbox(f, height=6)
+        self.lst_anhang.grid(row=2, column=0, columnspan=2, sticky="nsew")
         ab = ttk.Frame(f)
-        ab.grid(row=1, column=2, sticky="n", padx=(8, 0))
+        ab.grid(row=2, column=2, sticky="n", padx=(8, 0))
         ttk.Button(ab, text="Hinzufügen…", command=self._add_attachment).pack(fill="x", pady=(0, 4))
         ttk.Button(ab, text="Entfernen", command=self._remove_attachment).pack(fill="x")
 
         self.v_num_anhang = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             f, text="Anlagen mitnummerieren (Kopf-/Fußzeile behalten)", variable=self.v_num_anhang
-        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 2))
 
         self.v_center_anhang = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             f,
             text="Anlagen vertikal mittig ausrichten (PageSetup.VerticalAlignment)",
             variable=self.v_center_anhang,
-        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(0, 12))
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
         self.v_out_pdf = tk.BooleanVar(value=True)
         self.v_out_print = tk.BooleanVar(value=False)
         self.v_out_mail = tk.BooleanVar(value=False)
         self.v_pdf_dir = tk.StringVar()
 
-        ttk.Label(f, text="PDF-Exportordner:").grid(row=4, column=0, sticky="w", padx=(0, 8))
-        ttk.Entry(f, textvariable=self.v_pdf_dir).grid(row=4, column=1, sticky="ew")
+        ttk.Label(f, text="PDF-Exportordner:").grid(row=5, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(f, textvariable=self.v_pdf_dir).grid(row=5, column=1, sticky="ew")
         ttk.Button(f, text="Wählen…", command=lambda: self._browse_dir_into(self.v_pdf_dir)).grid(
-            row=4, column=2, padx=(6, 0)
+            row=5, column=2, padx=(6, 0)
         )
 
         opts = ttk.Frame(f)
-        opts.grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        opts.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Checkbutton(opts, text="Als PDF speichern", variable=self.v_out_pdf, command=self._sync_footer_actions).pack(
             side="left", padx=(0, 16)
         )
@@ -848,9 +1129,116 @@ class DokuDingsApp(tk.Tk):
 
         self.v_mail_tpl_info = tk.StringVar(value="")
         ttk.Label(f, textvariable=self.v_mail_tpl_info, foreground="#555555").grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0)
+            row=7, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
         self._refresh_mail_tpl_hint()
+
+    def _reload_profiles(self) -> None:
+        self.profiles = []
+        if self.data_db_path and self.data_db_path.exists():
+            try:
+                conn = connect_sqlite(self.data_db_path, read_only=True)
+                try:
+                    rows = conn.execute("SELECT * FROM absender_profile ORDER BY profilname").fetchall()
+                    self.profiles = [dict(r) for r in rows]
+                finally:
+                    conn.close()
+            except Exception:
+                self.profiles = []
+
+        names = [p["profilname"] for p in self.profiles]
+        self.cmb_profile["values"] = names
+        cfg = self._get_me_settings()
+        default_name = cfg.get("default_profile_name", "")
+        if default_name in names:
+            self.v_profile_choice.set(default_name)
+        elif names:
+            self.v_profile_choice.set(names[0])
+        else:
+            self.v_profile_choice.set("")
+        self.temp_profile_override = None
+        self._update_profile_preview_label()
+
+    def _on_profile_selected(self) -> None:
+        self.temp_profile_override = None
+        self._update_profile_preview_label()
+
+    def _save_default_profile(self) -> None:
+        name = self.v_profile_choice.get().strip()
+        self._save_me_settings({"default_profile_name": name})
+        self.status_var_set(f"Persönlicher Standard-Profil gespeichert: {name or '(keins)'}")
+
+    def _get_active_profile_data(self) -> dict[str, str]:
+        base = {
+            "profilname": self.v_profile_choice.get().strip(),
+            "absenderzeile": "",
+            "fuss_links": "",
+            "fuss_mitte": "",
+            "fuss_rechts": "",
+            "logo_dateiname": self.v_logo_file.get().strip() if hasattr(self, "v_logo_file") else "",
+        }
+        for p in self.profiles:
+            if p.get("profilname") == base["profilname"]:
+                base = {
+                    "profilname": str(p.get("profilname") or ""),
+                    "absenderzeile": str(p.get("absenderzeile") or ""),
+                    "fuss_links": str(p.get("fuss_links") or ""),
+                    "fuss_mitte": str(p.get("fuss_mitte") or ""),
+                    "fuss_rechts": str(p.get("fuss_rechts") or ""),
+                    "logo_dateiname": str(p.get("logo_dateiname") or base["logo_dateiname"]),
+                }
+                break
+        if self.temp_profile_override:
+            base.update(self.temp_profile_override)
+        return base
+
+    def _update_profile_preview_label(self) -> None:
+        prof = self._get_active_profile_data()
+        tag = " (temporär angepasst)" if self.temp_profile_override else ""
+        summary = prof.get("absenderzeile") or prof.get("profilname") or "(kein Profil – Standard-Logo aktiv)"
+        self.lbl_profile_preview.configure(text=f"Aktiv{tag}: {summary}")
+
+    def _open_temp_profile_override(self) -> None:
+        prof = self._get_active_profile_data()
+        dlg = tk.Toplevel(self)
+        dlg.title("Absender & Fußzeile temporär anpassen (nur dieser Lauf)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("560x360")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        v_abs = tk.StringVar(value=prof.get("absenderzeile", ""))
+        ttk.Label(frm, text="Absenderzeile:").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_abs).grid(row=0, column=1, sticky="ew", pady=4)
+
+        def make_txt(row_idx: int, label: str, initial: str) -> scrolledtext.ScrolledText:
+            ttk.Label(frm, text=label).grid(row=row_idx, column=0, sticky="nw", pady=4)
+            t = scrolledtext.ScrolledText(frm, height=4, wrap="word")
+            t.insert("1.0", initial)
+            t.grid(row=row_idx, column=1, sticky="ew", pady=4)
+            return t
+
+        t_l = make_txt(1, "Fuß links:", prof.get("fuss_links", ""))
+        t_m = make_txt(2, "Fuß mitte:", prof.get("fuss_mitte", ""))
+        t_r = make_txt(3, "Fuß rechts:", prof.get("fuss_rechts", ""))
+
+        def apply() -> None:
+            self.temp_profile_override = {
+                "absenderzeile": v_abs.get().strip(),
+                "fuss_links": t_l.get("1.0", "end-1c").strip(),
+                "fuss_mitte": t_m.get("1.0", "end-1c").strip(),
+                "fuss_rechts": t_r.get("1.0", "end-1c").strip(),
+            }
+            self._update_profile_preview_label()
+            dlg.destroy()
+
+        btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="Nur für diesen Lauf übernehmen", command=apply).pack(side=tk.RIGHT)
 
     def _resolve_mail_template_path(self) -> Path:
         custom = self.v_mail_tpl_path.get().strip() if hasattr(self, "v_mail_tpl_path") else ""
@@ -885,6 +1273,11 @@ class DokuDingsApp(tk.Tk):
                 return c
         return None
 
+    def _resolve_active_logo_path(self) -> Path | None:
+        prof = self._get_active_profile_data()
+        logo_name = prof.get("logo_dateiname") or self.v_logo_file.get().strip()
+        return resolve_logo_path(logo_name, data_db_path=self.data_db_path, me_db_path=self.me_db_path)
+
     def _refresh_mail_tpl_hint(self) -> None:
         if hasattr(self, "v_mail_tpl_info"):
             resolved = self._resolve_mail_template_path()
@@ -911,13 +1304,13 @@ class DokuDingsApp(tk.Tk):
         self.lst_anhang.delete(idx)
         del self.attachments[idx]
 
-    # --------------------------------------- Tab 5: Profil, Pfade & Signatur
+    # --------------------------------------- Tab 5: Profil, Pfade, Logos & Backup
     def _build_tab_cfg(self) -> None:
         f = self.tab_cfg
         f.columnconfigure(1, weight=1)
 
         db_box = ttk.LabelFrame(f, text="Datenbanken (data.db & me.db sauber getrennt)", padding=8)
-        db_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        db_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         db_box.columnconfigure(1, weight=1)
 
         self.db_path_var = tk.StringVar(value=str(self.data_db_path) if self.data_db_path else "")
@@ -952,6 +1345,16 @@ class DokuDingsApp(tk.Tk):
         )
         ttk.Button(db_box, text="me.db wählen…", command=self._choose_me_db).grid(row=2, column=2, pady=(8, 0))
 
+        # Punkt 7, 9, 10: Backup, Restore & Umgebungs-Check
+        ops_box = ttk.Frame(db_box)
+        ops_box.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Button(ops_box, text="DB-Backup erstellen", command=self._create_db_backup).pack(side="left", padx=(0, 6))
+        ttk.Button(ops_box, text="Backup wiederherstellen…", command=self._restore_db_backup).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(ops_box, text="Umgebung prüfen", command=self._run_env_check).pack(side="left", padx=(0, 6))
+        ttk.Button(ops_box, text="ⓘ Info", command=self._show_info_dialog).pack(side="left")
+
         self.v_me_name = tk.StringVar()
         self.v_me_pos = tk.StringVar()
         self.v_me_abt = tk.StringVar()
@@ -963,10 +1366,8 @@ class DokuDingsApp(tk.Tk):
         self.v_tpl_path = tk.StringVar(value=str(self.tpl_path) if self.tpl_path else "")
         self.v_mail_tpl_path = tk.StringVar()
         self.v_sign_rel = tk.StringVar()
+        self.v_logo_file = tk.StringVar()
 
-        ttk.Label(f, text="Persönlicher Briefkopf-Block (me.db) & zentrale Vorlagen", font=("Segoe UI", 9, "bold")).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
-        )
         rows = [
             ("Name (Ansprechpartner):", self.v_me_name),
             ("Position / Funktion:", self.v_me_pos),
@@ -979,10 +1380,10 @@ class DokuDingsApp(tk.Tk):
             ("Word-Vorlage (vorlage.docm):", self.v_tpl_path),
             ("Zentrale Mailvorlage (.oft):", self.v_mail_tpl_path),
         ]
-        for idx, (label, var) in enumerate(rows, start=2):
-            ttk.Label(f, text=label).grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 8))
+        for idx, (label, var) in enumerate(rows, start=1):
+            ttk.Label(f, text=label).grid(row=idx, column=0, sticky="w", pady=2, padx=(0, 8))
             entry = ttk.Entry(f, textvariable=var)
-            entry.grid(row=idx, column=1, sticky="ew", pady=3)
+            entry.grid(row=idx, column=1, sticky="ew", pady=2)
             entry.bind("<KeyRelease>", lambda _e: self._mark_dirty())
             if "Standardordner" in label:
                 ttk.Button(f, text="…", width=4, command=lambda v=var: self._browse_dir_into(v)).grid(
@@ -995,23 +1396,182 @@ class DokuDingsApp(tk.Tk):
                     row=idx, column=2, padx=(6, 0)
                 )
 
-        ttk.Separator(f, orient="horizontal").grid(row=13, column=0, columnspan=3, sticky="ew", pady=10)
-        ttk.Label(f, text="Unterschrift (images/):").grid(row=14, column=0, sticky="w", pady=4, padx=(0, 8))
-        sign_row = ttk.Frame(f)
-        sign_row.grid(row=14, column=1, columnspan=2, sticky="w", pady=4)
-        ttk.Entry(sign_row, textvariable=self.v_sign_rel, width=36, state="readonly").pack(side="left", padx=(0, 8))
-        ttk.Button(sign_row, text="Bild hochladen (PNG/JPG)…", command=self._upload_signature).pack(side="left")
+        # Punkt 3: Unterschrift & Firmenlogo (company_images/)
+        media_box = ttk.LabelFrame(f, text="Unterschrift & Firmenlogo (company_images/)", padding=8)
+        media_box.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(8, 4))
+        media_box.columnconfigure(1, weight=1)
 
-        self.sign_preview_lbl = ttk.Label(f, text="(Keine Vorschau)", relief=tk.GROOVE)
-        self.sign_preview_lbl.grid(row=15, column=1, sticky="w", pady=6, ipadx=8, ipady=8)
+        ttk.Label(media_box, text="Unterschrift:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(media_box, textvariable=self.v_sign_rel, state="readonly").grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        ttk.Button(media_box, text="Bild hochladen…", command=self._upload_signature).grid(row=0, column=2)
+
+        ttk.Label(media_box, text="Logo-Datei:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        self.cmb_logo = ttk.Combobox(media_box, textvariable=self.v_logo_file, state="readonly")
+        self.cmb_logo.grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=(6, 0))
+        self.cmb_logo.bind("<<ComboboxSelected>>", lambda _e: self._on_logo_combo_changed())
+
+        logo_btns = ttk.Frame(media_box)
+        logo_btns.grid(row=1, column=2, pady=(6, 0))
+        ttk.Button(logo_btns, text="Logo hinzufügen…", command=self._upload_logo).pack(side="left", padx=(0, 4))
+        ttk.Button(logo_btns, text="Leeren", command=self._clear_logo).pack(side="left")
+
+        prev_row = ttk.Frame(media_box)
+        prev_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.sign_preview_lbl = ttk.Label(prev_row, text="(Keine Unterschrift)", relief=tk.GROOVE)
+        self.sign_preview_lbl.pack(side="left", padx=(0, 12), ipadx=8, ipady=6)
+        self.logo_preview_lbl = ttk.Label(prev_row, text="(Kein Logo)", relief=tk.GROOVE)
+        self.logo_preview_lbl.pack(side="left", ipadx=8, ipady=6)
 
         self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
         ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
-            row=16, column=0, columnspan=3, sticky="w", pady=(6, 0)
+            row=13, column=0, columnspan=3, sticky="w", pady=(4, 0)
         )
-        ttk.Label(f, text=f"Lokales Log (PC): {DEFAULT_LOG_PATH}", foreground="#555555").grid(
-            row=17, column=0, columnspan=3, sticky="w"
+        ttk.Label(f, text=f"Lokales Log (PC): {get_log_path()}", foreground="#555555").grid(
+            row=14, column=0, columnspan=3, sticky="w"
         )
+
+    def _refresh_logo_choices(self) -> None:
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        files: list[str] = []
+        if logo_dir.exists():
+            for ext in ("*.png", "*.jpg", "*.jpeg", "*.bmp"):
+                files.extend(p.name for p in logo_dir.glob(ext))
+        files = sorted(set(files))
+        self.cmb_logo["values"] = files
+        cur = self.v_logo_file.get().strip()
+        if cur and cur not in files and files:
+            self.v_logo_file.set(files[0])
+        self._refresh_logo_preview()
+
+    def _upload_logo(self) -> None:
+        src = filedialog.askopenfilename(
+            parent=self,
+            title="Firmenlogo wählen",
+            filetypes=[("Bilder", "*.png *.jpg *.jpeg *.bmp"), ("Alle Dateien", "*.*")],
+        )
+        if not src:
+            return
+        src_path = Path(src)
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        try:
+            logo_dir.mkdir(parents=True, exist_ok=True)
+            dest = logo_dir / src_path.name
+            shutil.copy2(src_path, dest)
+            clear_image_cache()
+            self.v_logo_file.set(dest.name)
+            self._refresh_logo_choices()
+            self._mark_dirty()
+            self.status_var_set(f"Logo abgelegt: {dest}")
+        except Exception as exc:
+            messagebox.showerror("Logo-Fehler", f"Logo konnte nicht kopiert werden:\n{exc}", parent=self)
+
+    def _clear_logo(self) -> None:
+        self.v_logo_file.set("")
+        self._refresh_logo_preview()
+        self._mark_dirty()
+
+    def _on_logo_combo_changed(self) -> None:
+        self._refresh_logo_preview()
+        self._mark_dirty()
+
+    def _refresh_logo_preview(self) -> None:
+        logo_path = resolve_logo_path(
+            self.v_logo_file.get().strip(),
+            data_db_path=self.data_db_path,
+            me_db_path=self.me_db_path,
+        )
+        if not logo_path or not logo_path.exists():
+            self.logo_preview_lbl.configure(text="(Kein Logo)", image="")
+            return
+        img = Image.open(logo_path).convert("RGBA")
+        img.thumbnail((200, 64))
+        self.logo_preview_img = ImageTk.PhotoImage(img)
+        self.logo_preview_lbl.configure(image=self.logo_preview_img, text="")
+
+    def _create_db_backup(self) -> None:
+        created: list[str] = []
+        try:
+            b_me = backup_sqlite_db(self.me_db_path)
+            created.append(b_me.name)
+            if self.data_db_path and self.data_db_path.exists():
+                b_data = backup_sqlite_db(self.data_db_path)
+                created.append(b_data.name)
+            msg = "Backup erstellt: " + ", ".join(created)
+            self.status_var_set(msg)
+            messagebox.showinfo("Backup fertig", msg, parent=self)
+        except Exception as exc:
+            messagebox.showerror("Backup-Fehler", str(exc), parent=self)
+
+    def _restore_db_backup(self) -> None:
+        backup_dir = self.me_db_path.parent / "backups"
+        p = filedialog.askopenfilename(
+            parent=self,
+            title="Backup-Datei (.db) wählen",
+            initialdir=str(backup_dir if backup_dir.exists() else self.me_db_path.parent),
+            filetypes=[("SQLite Backup", "*.db"), ("Alle Dateien", "*.*")],
+        )
+        if not p:
+            return
+        src = Path(p)
+        target = self.data_db_path if ("data_db_backup" in src.name and self.data_db_path and not self.data_db_readonly) else self.me_db_path
+        if not messagebox.askyesno("Wiederherstellen", f"„{target.name}“ aus „{src.name}“ überschreiben?", parent=self):
+            return
+        clear_image_cache()
+        shutil.copy2(src, target)
+        self._load_settings_into_ui()
+        self._reload_profiles()
+        self._reload_textbausteine()
+        self.stamm_view.reload_data()
+        messagebox.showinfo("Erledigt", f"{target.name} wurde wiederhergestellt.", parent=self)
+
+    def _run_env_check(self) -> None:
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        tpl_ok = bool(self.tpl_path and self.tpl_path.exists())
+        oft_ok = self._resolve_mail_template_path().exists()
+        data_ok = bool(self.data_db_path and self.data_db_path.exists())
+        lines = [
+            f"me.db: {'OK' if self.me_db_path.exists() else 'FEHLT'} ({self.me_db_path})",
+            f"data.db: {'OK' if data_ok else 'NICHT VERBUNDEN'} ({self.data_db_path or '-'})",
+            f"company_images/: {'OK' if logo_dir.exists() else 'FEHLT'} ({logo_dir})",
+            f"Word-Vorlage: {'OK' if tpl_ok else 'FEHLT'} ({self.tpl_path or '-'})",
+            f"Mailvorlage (.oft): {'OK' if oft_ok else 'FEHLT'} ({self._resolve_mail_template_path()})",
+        ]
+        messagebox.showinfo("Umgebungs-Check", "\n".join(lines), parent=self)
+
+    def _show_info_dialog(self) -> None:
+        info = (
+            "Trennung der Daten:\n"
+            "• me.db: Persönliche Einstellungen, Standard-Profil, eigene Textbausteine.\n"
+            "• data.db: Gemeinsame Kunden, Gruppen, Absender-/Fußzeilen-Profile.\n"
+            "• company_images/: Zentrale Firmenlogos (Word + Outlook inline per cid).\n"
+            "• [bm_Absenderzeile] & [bm_Fuss_Links/Mitte/Rechts]: Leere Blöcke werden sauber entfernt."
+        )
+        messagebox.showinfo("DokuDings – Kurzinfo", info, parent=self)
+
+    def _open_dry_run_preview(self) -> None:
+        is_serie = not self.v_einzel_aktiv.get()
+        if is_serie:
+            chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
+            count = len(chosen)
+            sample = pick_value(chosen[0], "Firma", "Person") if chosen else "-"
+        else:
+            count = 1
+            sample = self.v_firma.get().strip() or self.v_person.get().strip() or "Einzelbrief"
+
+        logo = self._resolve_active_logo_path()
+        sig = self._resolve_signature_path()
+        betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
+        msg = (
+            f"Modus: {'Serienbrief' if is_serie else 'Einzelbrief'}\n"
+            f"Empfänger gesamt: {count}\n"
+            f"Erstes Ziel: {sample}\n"
+            f"Betreff: {betreff}\n"
+            f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
+            f"Logo: {logo.name if logo else '(keins)'}\n"
+            f"Unterschrift: {sig.name if sig else '(keine)'}\n"
+            f"Anlagen: {len(self.attachments)}"
+        )
+        messagebox.showinfo("Dry-Run / Vorschau", msg, parent=self)
 
     def _browse_dir_into(self, var: tk.StringVar) -> None:
         d = filedialog.askdirectory(parent=self, initialdir=var.get() or str(Path.home()))
@@ -1069,6 +1629,7 @@ class DokuDingsApp(tk.Tk):
                 threshold=240,
                 soft_band=20,
             )
+            clear_image_cache()
             rel_path = f"images/{out_png.name}"
             self.v_sign_rel.set(rel_path)
             self._show_signature_preview(out_png)
@@ -1079,10 +1640,10 @@ class DokuDingsApp(tk.Tk):
 
     def _show_signature_preview(self, img_path: Path) -> None:
         if not img_path.exists():
-            self.sign_preview_lbl.configure(text="(Datei nicht gefunden)", image="")
+            self.sign_preview_lbl.configure(text="(Keine Unterschrift)", image="")
             return
         img = Image.open(img_path).convert("RGBA")
-        img.thumbnail((280, 90))
+        img.thumbnail((240, 72))
         self.sign_preview_img = ImageTk.PhotoImage(img)
         self.sign_preview_lbl.configure(image=self.sign_preview_img, text="")
 
@@ -1091,6 +1652,7 @@ class DokuDingsApp(tk.Tk):
         self.me_db_path_var.set(str(self.me_db_path))
         self.v_active_me_info.set(f"Aktive me.db: {self.me_db_path}")
         self._refresh_mail_tpl_hint()
+        self._refresh_logo_choices()
 
         if self.data_db_path:
             self.db_path_var.set(str(self.data_db_path))
@@ -1121,7 +1683,11 @@ class DokuDingsApp(tk.Tk):
         cfg = load_bootstrap()
         cfg["data_db_path"] = str(chosen)
         save_bootstrap(cfg)
+        self.placeholders = self._load_placeholders()
         self._update_db_path_ui()
+        self._reload_profiles()
+        self._reload_groups_ui()
+        self._reload_textbausteine()
         self.stamm_view.reload_data()
         self.v_source_mode.set("Datenbank (data.db)")
         self._apply_source_visibility()
@@ -1151,7 +1717,6 @@ class DokuDingsApp(tk.Tk):
         chosen = Path(path_str)
         init_me_db(chosen)
         self.me_db_path = chosen
-        self._ensure_settings_table()
 
         cfg = load_bootstrap()
         cfg["me_db_path"] = str(chosen)
@@ -1159,6 +1724,8 @@ class DokuDingsApp(tk.Tk):
 
         self._load_settings_into_ui()
         self._update_db_path_ui()
+        self._reload_profiles()
+        self._reload_textbausteine()
         self.dirty = False
         self.status_var_set(f"me.db gewechselt zu {chosen.name} | {APP_VERSION}")
         write_log("INFO", f"me.db gewechselt zu {chosen}")
@@ -1174,6 +1741,8 @@ class DokuDingsApp(tk.Tk):
                 cfg.pop("data_db_path", None)
                 save_bootstrap(cfg)
                 self._update_db_path_ui()
+                self._reload_profiles()
+                self._reload_groups_ui()
                 self.stamm_view.reload_data()
                 if self.v_source_mode.get() == "Datenbank (data.db)":
                     self.v_source_mode.set("CSV / Excel-Datei")
@@ -1198,6 +1767,7 @@ class DokuDingsApp(tk.Tk):
         self.v_dir_anhang.set(cfg.get("dir_anhang", ""))
         self.v_pdf_dir.set(cfg.get("dir_pdf", ""))
         self.v_mail_tpl_path.set(cfg.get("mail_template_path", ""))
+        self.v_logo_file.set(cfg.get("default_logo_file", ""))
         self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
 
@@ -1207,7 +1777,9 @@ class DokuDingsApp(tk.Tk):
         if resolved_sign:
             self._show_signature_preview(resolved_sign)
         else:
-            self.sign_preview_lbl.configure(text="(Keine Vorschau)", image="")
+            self.sign_preview_lbl.configure(text="(Keine Unterschrift)", image="")
+
+        self._refresh_logo_preview()
 
         last_imp = cfg.get("last_import_file", "")
         if last_imp:
@@ -1235,6 +1807,7 @@ class DokuDingsApp(tk.Tk):
                 "dir_anhang": self.v_dir_anhang.get().strip(),
                 "dir_pdf": self.v_pdf_dir.get().strip(),
                 "mail_template_path": self.v_mail_tpl_path.get().strip(),
+                "default_logo_file": self.v_logo_file.get().strip(),
                 "num_anhang": "1" if self.v_num_anhang.get() else "0",
                 "center_anhang": "1" if self.v_center_anhang.get() else "0",
                 "last_import_file": self.v_import_file.get().strip(),
@@ -1261,6 +1834,46 @@ class DokuDingsApp(tk.Tk):
         write_log("INFO", f"Persönliche Einstellungen in me.db gespeichert | data.db read_only={self.data_db_readonly}")
 
     # ------------------------------------ Hintergrund-Worker (Word/Mail)
+    def _prompt_missing_betreff(self) -> bool:
+        if self.v_betreff.get().strip():
+            return True
+        dlg = tk.Toplevel(self)
+        dlg.title("Betreff fehlt")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("460x140")
+        dlg.resizable(False, False)
+
+        result = {"ok": False}
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+
+        ttk.Label(frm, text="Bitte Betreff für den Versand/Export eingeben:").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        v_sub = tk.StringVar()
+        ent = ttk.Entry(frm, textvariable=v_sub)
+        ent.grid(row=1, column=0, sticky="ew")
+        ent.focus_set()
+
+        def accept(_e=None) -> None:
+            val = v_sub.get().strip()
+            if not val:
+                messagebox.showwarning("Hinweis", "Bitte einen Betreff eingeben oder Abbrechen wählen.", parent=dlg)
+                return
+            self.v_betreff.set(val)
+            result["ok"] = True
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Übernehmen & starten", command=accept).pack(side="right")
+
+        dlg.bind("<Return>", accept)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.wait_window()
+        return result["ok"]
+
     def _set_running(self, running: bool) -> None:
         self._is_running = running
         state = tk.DISABLED if running else tk.NORMAL
@@ -1285,10 +1898,13 @@ class DokuDingsApp(tk.Tk):
             messagebox.showwarning("Keine Ausgabe", "Bitte PDF, Druck oder Outlook-Versand auswählen.", parent=self)
             return
 
+        if not self._prompt_missing_betreff():
+            return
+
         if need_word and (not self.tpl_path or not self.tpl_path.exists()):
             messagebox.showwarning(
                 "Vorlage fehlt",
-                "Bitte im Tab „Profil, Pfade & Unterschrift“ eine gültige vorlage.docm wählen.",
+                "Bitte im Tab „Profil, Pfade & Logos“ eine gültige vorlage.docm wählen.",
                 parent=self,
             )
             return
@@ -1309,6 +1925,9 @@ class DokuDingsApp(tk.Tk):
 
         self._save_settings_from_ui()
         signature_path = self._resolve_signature_path()
+        logo_path = self._resolve_active_logo_path()
+        prof = self._get_active_profile_data()
+
         body_text = self.txt_body.get("1.0", "end-1c").strip()
         betreff = self.v_betreff.get().strip()
         datum = self.v_datum.get().strip()
@@ -1327,6 +1946,10 @@ class DokuDingsApp(tk.Tk):
             "bm_Text": body_text,
             "bm_Anlage": f"Anlage: {anlage_names}" if anlage_names else "",
             "bm_Anlagen": f"Anlage: {anlage_names}" if anlage_names else "",
+            "bm_Absenderzeile": prof.get("absenderzeile", ""),
+            "bm_Fuss_Links": prof.get("fuss_links", ""),
+            "bm_Fuss_Mitte": prof.get("fuss_mitte", ""),
+            "bm_Fuss_Rechts": prof.get("fuss_rechts", ""),
             "bm_neuerPreis": "",
             "bm_AlterPreis": "",
             "bm_Steigerung_Prozent": "",
@@ -1395,6 +2018,7 @@ class DokuDingsApp(tk.Tk):
                 betreff,
                 datum,
                 signature_path,
+                logo_path,
                 self._stop_event,
                 self._job_queue,
             ),
@@ -1418,6 +2042,7 @@ class DokuDingsApp(tk.Tk):
         betreff: str,
         datum: str,
         signature_path: Path | None,
+        logo_path: Path | None,
         stop_evt: threading.Event,
         out_q: queue.Queue[tuple[str, Any]],
     ) -> None:
@@ -1447,6 +2072,7 @@ class DokuDingsApp(tk.Tk):
                             pdf_output=pdf_path,
                             print_job=out_print,
                             signature_path=signature_path,
+                            logo_path=logo_path,
                         )
 
                     if need_mail:
@@ -1457,6 +2083,7 @@ class DokuDingsApp(tk.Tk):
                             placeholders=d,
                             attachments=attachments,
                             signature_path=signature_path,
+                            logo_path=logo_path,
                         )
 
                     done_count += 1
@@ -1514,12 +2141,13 @@ if __name__ == "__main__":
         app = DokuDingsApp()
         app.mainloop()
     except Exception as exc:
+        log_file = get_log_path()
         tb = traceback.format_exc()
-        write_log("FATAL", f"{exc}\n{tb}")
+        write_log("FATAL", f"{exc}\n{tb}", log_path=log_file)
         try:
             root = tk.Tk()
             root.withdraw()
-            messagebox.showerror("Startfehler", f"{exc}\n\nDetails in:\n{DEFAULT_LOG_PATH}")
+            messagebox.showerror("Startfehler", f"{exc}\n\nDetails in:\n{log_file}")
             root.destroy()
         except Exception:
             pass
