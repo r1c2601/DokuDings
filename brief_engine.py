@@ -44,12 +44,8 @@ HEADER_FOOTER_BLOCK_KEYS = (
 )
 
 VIRTUAL_PRINTER_KEYWORDS = (
-    "pdf",
-    "xps",
     "onenote",
-    "fax",
-    "send to",
-    "microsoft print",
+    "microsoft print to pdf",
     "adobe pdf",
     "foxit",
     "cutepdf",
@@ -57,6 +53,9 @@ VIRTUAL_PRINTER_KEYWORDS = (
     "do-pdf",
     "dopdf",
     "snagit",
+    "fax",
+    "xps",
+    "send to",
 )
 
 # Einfacher RAM-Cache für Logos/Signaturen (Schlüssel: (resolved_path, mtime_ns))
@@ -81,7 +80,8 @@ def _read_image_cached(path: Path) -> bytes:
 
 def list_physical_printers() -> list[str]:
     """
-    Ermittelt installierte physische Drucker unter Windows (ohne PDF/XPS/OneNote/Fax).
+    Ermittelt installierte physische Drucker unter Windows (inkl. Offline-/Netzwerkdrucker),
+    ohne virtuelle PDF/XPS/OneNote/Fax-Drucker.
     Fällt bei Bedarf auf leere Liste zurück, sodass die UI auf Systemstandard zurückgreift.
     """
     if sys.platform != "win32":
@@ -93,10 +93,8 @@ def list_physical_printers() -> list[str]:
         "-NonInteractive",
         "-Command",
         (
-            "Get-Printer | Where-Object { "
-            "$_.Attributes -band 0x40 -eq 0 -and "
-            "$_.PortName -notmatch '^(PORTPROMPT|nul|SHRFAX|XPSPort):?$' "
-            "} | Select-Object Name,DriverName,PortName | ConvertTo-Json -Compress"
+            "$ErrorActionPreference='SilentlyContinue'; "
+            "Get-Printer | Select-Object Name,DriverName,PortName,Attributes | ConvertTo-Json -Compress"
         ),
     ]
     try:
@@ -104,11 +102,12 @@ def list_physical_printers() -> list[str]:
             cmd,
             capture_output=True,
             text=True,
-            timeout=6,
+            timeout=12,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         raw = (proc.stdout or "").strip()
         if not raw:
+            write_log("WARN", f"Get-Printer leer. stderr={proc.stderr!r}")
             return []
         parsed = json.loads(raw)
         entries = parsed if isinstance(parsed, list) else [parsed]
@@ -119,11 +118,15 @@ def list_physical_printers() -> list[str]:
             name = str(e.get("Name") or "").strip()
             driver = str(e.get("DriverName") or "").lower()
             port = str(e.get("PortName") or "").lower()
+            attrs = int(e.get("Attributes") or 0)
             if not name:
+                continue
+            if port.startswith(("portprompt", "nul:", "shrfax", "xpsport")):
                 continue
             combined = f"{name.lower()} {driver} {port}"
             if any(kw in combined for kw in VIRTUAL_PRINTER_KEYWORDS):
                 continue
+            _ = attrs
             if name not in names:
                 names.append(name)
         return sorted(names, key=str.lower)
@@ -515,7 +518,7 @@ def send_outlook_template_mail(
             b64 = base64.b64encode(sig_bytes).decode("ascii")
             sig_html = (
                 f'<img src="data:image/{mime};base64,{b64}" alt="Unterschrift" '
-                f'style="max-height:60px;width:auto;">'
+                f'style="max-height:42px;max-width:220px;width:auto;height:auto;">'
             )
         else:
             sig_html = ""
@@ -645,7 +648,13 @@ class WordEngine:
                 break
         return replaced
 
-    def _insert_picture_at_range(self, target_range, picture_path: Path, max_height_pt: float = 54.0) -> None:
+    def _insert_picture_at_range(
+        self,
+        target_range,
+        picture_path: Path,
+        max_height_pt: float = 54.0,
+        max_width_pt: float = 220.0,
+    ) -> None:
         _read_image_cached(picture_path)
         target_range.Text = ""
         shp = target_range.InlineShapes.AddPicture(
@@ -658,6 +667,8 @@ class WordEngine:
             shp.LockAspectRatio = -1
             if shp.Height > max_height_pt:
                 shp.Height = max_height_pt
+            if shp.Width > max_width_pt:
+                shp.Width = max_width_pt
         except Exception:
             pass
 
@@ -668,6 +679,7 @@ class WordEngine:
         bookmark_name: str,
         picture_path: Path | None,
         max_height_pt: float,
+        max_width_pt: float = 220.0,
     ) -> None:
         has_img = bool(picture_path and picture_path.exists())
         inserted = False
@@ -692,7 +704,12 @@ class WordEngine:
                     f.MatchWildcards = False
                     if f.Execute():
                         if has_img and picture_path is not None:
-                            self._insert_picture_at_range(r_find, picture_path, max_height_pt=max_height_pt)
+                            self._insert_picture_at_range(
+                                r_find,
+                                picture_path,
+                                max_height_pt=max_height_pt,
+                                max_width_pt=max_width_pt,
+                            )
                             inserted = True
                         else:
                             r_find.Text = ""
@@ -717,7 +734,12 @@ class WordEngine:
                         f.MatchWildcards = False
                         while f.Execute():
                             if has_img and picture_path is not None:
-                                self._insert_picture_at_range(r_hf, picture_path, max_height_pt=max_height_pt)
+                                self._insert_picture_at_range(
+                                    r_hf,
+                                    picture_path,
+                                    max_height_pt=max_height_pt,
+                                    max_width_pt=max_width_pt,
+                                )
                                 inserted = True
                             else:
                                 r_hf.Text = ""
@@ -728,7 +750,12 @@ class WordEngine:
         if not inserted and doc.Bookmarks.Exists(bookmark_name):
             r_bm = doc.Bookmarks(bookmark_name).Range
             if has_img and picture_path is not None:
-                self._insert_picture_at_range(r_bm, picture_path, max_height_pt=max_height_pt)
+                self._insert_picture_at_range(
+                    r_bm,
+                    picture_path,
+                    max_height_pt=max_height_pt,
+                    max_width_pt=max_width_pt,
+                )
                 doc.Bookmarks.Add(Name=bookmark_name, Range=r_bm)
             else:
                 r_bm.Text = ""
@@ -923,15 +950,23 @@ class WordEngine:
         if self.word is None:
             raise RuntimeError("WordEngine ist nicht initialisiert.")
 
-        source_tpl = self._working_template if (self._working_template and self._working_template.exists()) else self.template_path
+        source_tpl = (
+            self._working_template
+            if (self._working_template and self._working_template.exists())
+            else self.template_path
+        )
         doc = self.word.Documents.Add(Template=str(source_tpl))
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
             for key in ordered_keys:
                 self._set_placeholder(doc, key, data[key])
 
-            self._replace_image_marker(doc, LOGO_MARKER, LOGO_BOOKMARK, logo_path, max_height_pt=46.0)
-            self._replace_image_marker(doc, SIGNATURE_MARKER, SIGNATURE_BOOKMARK, signature_path, max_height_pt=54.0)
+            self._replace_image_marker(
+                doc, LOGO_MARKER, LOGO_BOOKMARK, logo_path, max_height_pt=46.0, max_width_pt=240.0
+            )
+            self._replace_image_marker(
+                doc, SIGNATURE_MARKER, SIGNATURE_BOOKMARK, signature_path, max_height_pt=38.0, max_width_pt=160.0
+            )
 
             if attachments:
                 self._attach_files(
