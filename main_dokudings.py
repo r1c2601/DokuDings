@@ -123,7 +123,6 @@ class DokuDingsApp(tk.Tk):
 
         saved_data_db = cfg.get("data_db_path")
         self.data_db_path: Path | None = Path(saved_data_db) if saved_data_db else None
-        # Beim Start immer nativ gesperrt; Entsperrung gilt maximal für die laufende Sitzung.
         self.data_db_readonly: bool = True
         if cfg.get("data_db_readonly") is not True:
             cfg["data_db_readonly"] = True
@@ -134,11 +133,9 @@ class DokuDingsApp(tk.Tk):
         saved_tpl = cfg.get("vorlage_path")
         self.tpl_path: Path | None = Path(saved_tpl) if saved_tpl else None
 
-        # Dynamische Platzhalter (Code + Beschreibung)
         self.placeholder_items: list[tuple[str, str]] = self._load_placeholder_items()
         self.placeholders: list[str] = [code for code, _ in self.placeholder_items]
 
-        # Serienbrief- & Gruppen-Zustand
         self.records: list[dict[str, Any]] = []
         self.visible_indices: list[int] = []
         self.selected_indices: set[int] = set()
@@ -147,11 +144,9 @@ class DokuDingsApp(tk.Tk):
         self.group_vars: dict[int, tk.BooleanVar] = {}
         self._filter_after_id: str | None = None
 
-        # Profil-Zustand
         self.profiles: list[dict[str, Any]] = []
         self.temp_profile_override: dict[str, str] | None = None
 
-        # Status & Worker
         self.dirty = False
         self.sign_preview_img: ImageTk.PhotoImage | None = None
         self.logo_preview_img: ImageTk.PhotoImage | None = None
@@ -175,7 +170,6 @@ class DokuDingsApp(tk.Tk):
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
 
-    # ------------------------------------------------- Platzhalter
     @staticmethod
     def _normalize_placeholder_items(raw: Any) -> list[tuple[str, str]]:
         items: list[tuple[str, str]] = []
@@ -246,7 +240,6 @@ class DokuDingsApp(tk.Tk):
         self.placeholder_items = self._load_placeholder_items()
         self.placeholders = [code for code, _ in self.placeholder_items]
 
-    # ------------------------------------------------- me.db (settings)
     def _get_me_settings(self) -> dict[str, str]:
         conn = connect_sqlite(self.me_db_path, read_only=False)
         try:
@@ -267,7 +260,6 @@ class DokuDingsApp(tk.Tk):
         finally:
             conn.close()
 
-    # --------------------------------------------------------------- UI
     def _build_ui(self) -> None:
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
@@ -1391,7 +1383,6 @@ class DokuDingsApp(tk.Tk):
             row=5, column=2, padx=(6, 0)
         )
 
-        # Physischer Drucker mit Standard & Fallback
         self.v_printer_choice = tk.StringVar(value=SYSTEM_DEFAULT_PRINTER_LABEL)
         ttk.Label(f, text="Drucker (physisch):").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
         self.cmb_printer = ttk.Combobox(f, textvariable=self.v_printer_choice, state="readonly")
@@ -1810,7 +1801,9 @@ class DokuDingsApp(tk.Tk):
 
         ops_box = ttk.Frame(db_box)
         ops_box.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Button(ops_box, text="Profile verwalten…", command=self._open_profile_manager).pack(side="left", padx=(0, 6))
+        ttk.Button(ops_box, text="Profile / Absenderzeile…", command=self._open_profile_manager).pack(
+            side="left", padx=(0, 6)
+        )
         ttk.Button(ops_box, text="DB-Backup erstellen", command=self._create_db_backup).pack(side="left", padx=(0, 6))
         ttk.Button(ops_box, text="Backup wiederherstellen…", command=self._restore_db_backup).pack(
             side="left", padx=(0, 6)
@@ -1883,12 +1876,14 @@ class DokuDingsApp(tk.Tk):
         self.sign_preview_lbl = ttk.Label(prev_row, text="(Keine Unterschrift)", relief=tk.GROOVE)
         self.sign_preview_lbl.pack(side="left", padx=(0, 12), ipadx=8, ipady=6)
 
-        self.logo_preview_lbl = ttk.Label(prev_row, text="(Kein Logo)", relief=tk.GROOVE, anchor="center")
-        self.logo_preview_lbl.pack(side="left", ipadx=8, ipady=6)
+        logo_frame = ttk.Frame(prev_row, relief=tk.GROOVE, borderwidth=1, width=220, height=96)
+        logo_frame.pack(side="left", padx=(0, 10))
+        logo_frame.pack_propagate(False)
+        self.logo_preview_lbl = ttk.Label(logo_frame, text="(Kein Logo)", anchor="center")
+        self.logo_preview_lbl.pack(fill=tk.BOTH, expand=True)
 
-        # Rechts neben dem Logo-Feld: Höhen-Skalierung mit Pfeilen nach oben/unten
         logo_scale_box = ttk.Frame(prev_row)
-        logo_scale_box.pack(side="left", padx=(10, 0), anchor="center")
+        logo_scale_box.pack(side="left", padx=(4, 0), anchor="center")
         ttk.Label(logo_scale_box, text="Logo-Höhe (pt):").pack(side="left", padx=(0, 4))
         self.spin_logo_height = ttk.Spinbox(
             logo_scale_box,
@@ -1901,6 +1896,9 @@ class DokuDingsApp(tk.Tk):
         )
         self.spin_logo_height.pack(side="left")
         self.spin_logo_height.bind("<KeyRelease>", lambda _e: self._on_logo_height_changed())
+        ttk.Button(logo_scale_box, text="Absenderzeile…", command=self._open_temp_profile_override).pack(
+            side="left", padx=(10, 0)
+        )
 
         self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
         ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
@@ -1967,8 +1965,8 @@ class DokuDingsApp(tk.Tk):
         if not logo_path or not logo_path.exists():
             self.logo_preview_lbl.configure(text="(Kein Logo)", image="")
             return
-        target_h_px = max(24, min(140, int(round(self._get_logo_height_pt() * 1.33))))
-        max_w_px = 260
+        target_h_px = max(24, min(88, int(round(self._get_logo_height_pt() * 1.1))))
+        max_w_px = 204
         img = Image.open(logo_path).convert("RGBA")
         orig_w, orig_h = img.size
         if orig_h > 0:
@@ -2149,7 +2147,6 @@ class DokuDingsApp(tk.Tk):
         self.sign_preview_img = ImageTk.PhotoImage(img)
         self.sign_preview_lbl.configure(image=self.sign_preview_img, text="")
 
-    # ------------------------------------------------------- DB-Pfad-UI
     def _update_db_path_ui(self) -> None:
         self.me_db_path_var.set(str(self.me_db_path))
         self.v_active_me_info.set(f"Aktive me.db: {self.me_db_path}")
@@ -2265,7 +2262,6 @@ class DokuDingsApp(tk.Tk):
             else:
                 self.local_link_var.set(True)
 
-    # ---------------------------------------------------- Laden/Speichern
     def _mark_dirty(self) -> None:
         self.dirty = True
 
@@ -2338,7 +2334,6 @@ class DokuDingsApp(tk.Tk):
             }
         )
 
-        # Sitzungs-Entsperrung nicht dauerhaft in bootstrap.json schreiben; nur Lock sichern.
         self.data_db_readonly = bool(self.readonly_var.get())
         boot = load_bootstrap()
         if self.data_db_readonly:
@@ -2358,7 +2353,6 @@ class DokuDingsApp(tk.Tk):
         self.status_var_set(f"Einstellungen gespeichert ({ro_txt}).")
         write_log("INFO", f"Persönliche Einstellungen in me.db gespeichert | data.db read_only={self.data_db_readonly}")
 
-    # ------------------------------------ Hintergrund-Worker (Word/Mail)
     def _prompt_missing_betreff(self) -> bool:
         if self.v_betreff.get().strip():
             return True
@@ -2660,7 +2654,6 @@ class DokuDingsApp(tk.Tk):
             pass
         self.after(100, self._poll_job_queue)
 
-    # ------------------------------------------------------------ Beenden
     def _on_exit(self) -> None:
         if self._is_running:
             self._stop_event.set()
