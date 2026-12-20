@@ -4,7 +4,6 @@ import datetime
 import json
 import queue
 import shutil
-import sqlite3
 import threading
 import tkinter as tk
 import traceback
@@ -23,6 +22,7 @@ from brief_engine import (
     clear_image_cache,
     format_eur,
     format_percent,
+    list_physical_printers,
     pick_value,
     read_records,
     read_text_from_file,
@@ -56,31 +56,35 @@ from ui_dialogs import (
     run_first_start_wizard,
 )
 
-DEFAULT_PLACEHOLDERS = [
-    "[bm_Anschrift]",
-    "[bm_Anrede]",
-    "[bm_Datum]",
-    "[bm_Betreff]",
-    "[bm_Text]",
-    "[bm_Anlage]",
-    "[bm_Anlagen]",
-    "[bm_Bearbeiter]",
-    "[bm_GrussName]",
-    "[bm_Position]",
-    "[bm_Abteilung]",
-    "[bm_Telefon]",
-    "[bm_Fax]",
-    "[bm_EMail]",
-    "[bm_AlterPreis]",
-    "[bm_neuerPreis]",
-    "[bm_Steigerung_Prozent]",
-    "[bm_Unterschrift]",
-    "[bm_Logo]",
-    "[bm_Absenderzeile]",
-    "[bm_Fuss_Links]",
-    "[bm_Fuss_Mitte]",
-    "[bm_Fuss_Rechts]",
+SYSTEM_DEFAULT_PRINTER_LABEL = "(Systemstandarddrucker)"
+
+DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
+    ("[bm_Anschrift]", "Anschrift"),
+    ("[bm_Anrede]", "Anrede"),
+    ("[bm_Datum]", "Datum"),
+    ("[bm_Betreff]", "Betreff"),
+    ("[bm_Text]", "Text"),
+    ("[bm_Anlage]", "Anlage"),
+    ("[bm_Anlagen]", "Anlagen"),
+    ("[bm_Bearbeiter]", "Bearbeiter"),
+    ("[bm_GrussName]", "GrussName"),
+    ("[bm_Position]", "Position"),
+    ("[bm_Abteilung]", "Abteilung"),
+    ("[bm_Telefon]", "Telefon"),
+    ("[bm_Fax]", "Fax"),
+    ("[bm_EMail]", "eigene E-Mail-Adresse"),
+    ("[bm_AlterPreis]", "Alter Preis"),
+    ("[bm_neuerPreis]", "neuer Preis"),
+    ("[bm_Steigerung_Prozent]", "Steigerung in %"),
+    ("[bm_Unterschrift]", "Unterschrift"),
+    ("[bm_Logo]", "Logo"),
+    ("[bm_Absenderzeile]", "Absenderzeile"),
+    ("[bm_Fuss_Links]", "Fußzeile links"),
+    ("[bm_Fuss_Mitte]", "Fußzeile mitte"),
+    ("[bm_Fuss_Rechts]", "Fußzeile rechts"),
 ]
+
+DEFAULT_PLACEHOLDERS = [code for code, _ in DEFAULT_PLACEHOLDER_ITEMS]
 
 
 class DokuDingsApp(tk.Tk):
@@ -128,8 +132,9 @@ class DokuDingsApp(tk.Tk):
         saved_tpl = cfg.get("vorlage_path")
         self.tpl_path: Path | None = Path(saved_tpl) if saved_tpl else None
 
-        # Dynamische Platzhalter
-        self.placeholders: list[str] = self._load_placeholders()
+        # Dynamische Platzhalter (Code + Beschreibung)
+        self.placeholder_items: list[tuple[str, str]] = self._load_placeholder_items()
+        self.placeholders: list[str] = [code for code, _ in self.placeholder_items]
 
         # Serienbrief- & Gruppen-Zustand
         self.records: list[dict[str, Any]] = []
@@ -154,6 +159,7 @@ class DokuDingsApp(tk.Tk):
 
         self._build_ui()
         self._load_settings_into_ui()
+        self._refresh_printer_choices()
         self._update_db_path_ui()
         self._reload_profiles()
         self._reload_textbausteine()
@@ -168,35 +174,75 @@ class DokuDingsApp(tk.Tk):
         )
 
     # ------------------------------------------------- Platzhalter
-    def _load_placeholders(self) -> list[str]:
+    @staticmethod
+    def _normalize_placeholder_items(raw: Any) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        if not isinstance(raw, list):
+            return items
+        for entry in raw:
+            if isinstance(entry, dict):
+                code = str(entry.get("code") or "").strip()
+                label = str(entry.get("label") or "").strip()
+                if code:
+                    items.append((code, label))
+            elif isinstance(entry, (list, tuple)) and entry:
+                code = str(entry[0] or "").strip()
+                label = str(entry[1] or "").strip() if len(entry) > 1 else ""
+                if code:
+                    items.append((code, label))
+            else:
+                code = str(entry or "").strip()
+                if code:
+                    items.append((code, ""))
+        return items
+
+    def _load_placeholder_items(self) -> list[tuple[str, str]]:
+        db_items: list[tuple[str, str]] = []
+        if self.data_db_path and self.data_db_path.exists():
+            try:
+                conn = connect_sqlite(self.data_db_path, read_only=True)
+                try:
+                    rows = conn.execute(
+                        "SELECT code, label FROM placeholders ORDER BY sort_order, code"
+                    ).fetchall()
+                    db_items = [(str(r["code"]).strip(), str(r["label"] or "").strip()) for r in rows if r["code"]]
+                finally:
+                    conn.close()
+            except Exception:
+                db_items = []
+
         if self.data_db_path and self.data_db_path.exists():
             json_sidecar = self.data_db_path.parent / "placeholders.json"
             if json_sidecar.exists():
                 try:
                     data = json.loads(json_sidecar.read_text(encoding="utf-8"))
-                    if isinstance(data, list) and data:
-                        return [str(x) for x in data]
+                    parsed = self._normalize_placeholder_items(data)
+                    if parsed:
+                        if db_items:
+                            db_labels = {code: lbl for code, lbl in db_items if lbl}
+                            return [(code, lbl or db_labels.get(code, "")) for code, lbl in parsed]
+                        return parsed
                 except Exception:
                     pass
-            try:
-                conn = connect_sqlite(self.data_db_path, read_only=True)
-                try:
-                    rows = conn.execute("SELECT code FROM placeholders ORDER BY sort_order, code").fetchall()
-                    if rows:
-                        return [str(r["code"]) for r in rows]
-                finally:
-                    conn.close()
-            except Exception:
-                pass
+
+        if db_items:
+            return db_items
+
         bundled_json = resource_path("placeholders.json")
         if bundled_json.exists():
             try:
                 data = json.loads(bundled_json.read_text(encoding="utf-8"))
-                if isinstance(data, list) and data:
-                    return [str(x) for x in data]
+                parsed = self._normalize_placeholder_items(data)
+                if parsed:
+                    return parsed
             except Exception:
                 pass
-        return list(DEFAULT_PLACEHOLDERS)
+
+        return list(DEFAULT_PLACEHOLDER_ITEMS)
+
+    def _refresh_placeholders(self) -> None:
+        self.placeholder_items = self._load_placeholder_items()
+        self.placeholders = [code for code, _ in self.placeholder_items]
 
     # ------------------------------------------------- me.db (settings)
     def _get_me_settings(self) -> dict[str, str]:
@@ -243,6 +289,7 @@ class DokuDingsApp(tk.Tk):
             get_db_path=lambda: self.data_db_path,
             on_status=self.status_var_set,
             get_read_only=lambda: self.data_db_readonly,
+            on_groups_changed=self._on_groups_changed_from_stamm,
         )
         self.stamm_view.pack(fill=tk.BOTH, expand=True)
         self._build_tab_anhang()
@@ -280,6 +327,11 @@ class DokuDingsApp(tk.Tk):
         add_footer(self)
         self._sync_footer_actions()
 
+    def _on_groups_changed_from_stamm(self) -> None:
+        self._reload_groups_ui()
+        if self.v_source_mode.get() == "Datenbank (data.db)":
+            self._load_records_from_db()
+
     def _on_tab_changed(self) -> None:
         self._sync_footer_actions()
         current_tab = self.notebook.select()
@@ -289,6 +341,7 @@ class DokuDingsApp(tk.Tk):
         elif current_tab == str(self.tab_anhang):
             self._refresh_mail_tpl_hint()
             self._reload_profiles()
+            self._refresh_printer_choices()
 
     def _sync_footer_actions(self) -> None:
         current_tab = self.notebook.select()
@@ -661,9 +714,11 @@ class DokuDingsApp(tk.Tk):
         ).pack(side=tk.RIGHT)
 
     def _open_placeholder_menu(self) -> None:
+        self._refresh_placeholders()
         menu = tk.Menu(self, tearoff=0)
-        for ph in self.placeholders:
-            menu.add_command(label=ph, command=lambda p=ph: self.txt_body.insert(tk.INSERT, p))
+        for code, label in self.placeholder_items:
+            menu_label = f"{code}  –  {label}" if label else code
+            menu.add_command(label=menu_label, command=lambda p=code: self.txt_body.insert(tk.INSERT, p))
         menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
 
     def _open_placeholder_manager(self) -> None:
@@ -689,10 +744,10 @@ class DokuDingsApp(tk.Tk):
             rows = conn.execute("SELECT code, label, sort_order FROM placeholders ORDER BY sort_order, code").fetchall()
             if not rows:
                 with conn:
-                    for i, ph in enumerate(DEFAULT_PLACEHOLDERS, start=1):
+                    for i, (code, label) in enumerate(DEFAULT_PLACEHOLDER_ITEMS, start=1):
                         conn.execute(
                             "INSERT OR IGNORE INTO placeholders(code, label, sort_order) VALUES(?, ?, ?)",
-                            (ph, "", i * 10),
+                            (code, label, i * 10),
                         )
         finally:
             conn.close()
@@ -761,7 +816,7 @@ class DokuDingsApp(tk.Tk):
                     )
             finally:
                 c.close()
-            self.placeholders = self._load_placeholders()
+            self._refresh_placeholders()
             reload_list()
 
         def delete_item() -> None:
@@ -776,7 +831,7 @@ class DokuDingsApp(tk.Tk):
                 c.close()
             v_code.set("")
             v_label.set("")
-            self.placeholders = self._load_placeholders()
+            self._refresh_placeholders()
             reload_list()
 
         btns = ttk.Frame(frm)
@@ -831,14 +886,18 @@ class DokuDingsApp(tk.Tk):
         self.cmb_source.bind("<<ComboboxSelected>>", lambda _e: self._on_source_mode_changed())
         ttk.Label(
             top_bar,
-            text="Einzel- oder Serienversand richtet sich nach den angekreuzten Zeilen (oder Einzelbrief-Haken).",
+            text="Gruppen/Zeilen wählen die Empfänger für PDF, Druck & Mail (deduplicated).",
             foreground="#555555",
         ).pack(side="left")
 
-        self.grp_bar = ttk.LabelFrame(f, text="Empfänger-Gruppen (Mehrfachauswahl, deduplicated)", padding=(6, 3))
+        self.grp_bar = ttk.LabelFrame(f, text="Empfänger-Gruppen (wiederkehrend, deduplicated)", padding=(6, 3))
         self.grp_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        self.grp_bar.columnconfigure(0, weight=1)
         self.grp_inner = ttk.Frame(self.grp_bar)
-        self.grp_inner.pack(fill=tk.X)
+        self.grp_inner.grid(row=0, column=0, sticky="ew")
+        ttk.Button(self.grp_bar, text="Gruppen…", command=self._open_serie_groups_dialog).grid(
+            row=0, column=1, padx=(8, 0)
+        )
 
         self.lbl_file = ttk.Label(f, text="CSV/Excel-Datei:")
         self.lbl_file.grid(row=2, column=0, sticky="w", padx=(0, 8))
@@ -891,6 +950,19 @@ class DokuDingsApp(tk.Tk):
         self.var_rec_count = tk.StringVar(value="Keine Datensätze geladen.")
         ttk.Label(f, textvariable=self.var_rec_count).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
+    def _open_serie_groups_dialog(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return
+        if self.data_db_readonly:
+            messagebox.showinfo(
+                "Nur lesend geöffnet",
+                "data.db ist im Read-only-Modus. Gruppen anlegen/ändern geht im Tab „Stammdaten & Preise“ bei deaktiviertem Read-only.",
+                parent=self,
+            )
+            return
+        self.stamm_view._open_groups_dialog()
+
     def _reload_groups_ui(self) -> None:
         for w in self.grp_inner.winfo_children():
             w.destroy()
@@ -932,10 +1004,9 @@ class DokuDingsApp(tk.Tk):
         finally:
             conn.close()
         matched = {i for i, rec in enumerate(self.records) if int(rec.get("id") or -1) in member_ids}
-        if matched:
-            self.selected_indices = matched
-            self._populate_tree()
-            self._update_rec_count_label()
+        self.selected_indices = matched
+        self._populate_tree()
+        self._update_rec_count_label()
 
     def _schedule_filter(self) -> None:
         if self._filter_after_id is not None:
@@ -1325,8 +1396,18 @@ class DokuDingsApp(tk.Tk):
             row=5, column=2, padx=(6, 0)
         )
 
+        # Physischer Drucker mit Standard & Fallback
+        self.v_printer_choice = tk.StringVar(value=SYSTEM_DEFAULT_PRINTER_LABEL)
+        ttk.Label(f, text="Drucker (physisch):").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
+        self.cmb_printer = ttk.Combobox(f, textvariable=self.v_printer_choice, state="readonly")
+        self.cmb_printer.grid(row=6, column=1, sticky="ew", pady=(8, 0))
+        pr_btns = ttk.Frame(f)
+        pr_btns.grid(row=6, column=2, padx=(6, 0), pady=(8, 0))
+        ttk.Button(pr_btns, text="Standard speichern", command=self._save_default_printer).pack(side="left", padx=(0, 4))
+        ttk.Button(pr_btns, text="↻", width=3, command=self._refresh_printer_choices).pack(side="left")
+
         opts = ttk.Frame(f)
-        opts.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        opts.grid(row=7, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Checkbutton(opts, text="Als PDF speichern", variable=self.v_out_pdf, command=self._sync_footer_actions).pack(
             side="left", padx=(0, 16)
         )
@@ -1342,9 +1423,43 @@ class DokuDingsApp(tk.Tk):
 
         self.v_mail_tpl_info = tk.StringVar(value="")
         ttk.Label(f, textvariable=self.v_mail_tpl_info, foreground="#555555").grid(
-            row=7, column=0, columnspan=3, sticky="w", pady=(8, 0)
+            row=8, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
         self._refresh_mail_tpl_hint()
+
+    def _refresh_printer_choices(self) -> None:
+        cfg = self._get_me_settings()
+        saved = (cfg.get("default_printer_name") or "").strip()
+        physical = list_physical_printers()
+        values = [SYSTEM_DEFAULT_PRINTER_LABEL] + physical
+        if saved and saved not in values:
+            values.append(saved)
+        self.cmb_printer["values"] = values
+
+        if saved and saved in physical:
+            self.v_printer_choice.set(saved)
+        elif saved and saved not in physical:
+            write_log("WARN", f"Gespeicherter Drucker '{saved}' nicht gefunden – Fallback auf Systemstandarddrucker.")
+            self.v_printer_choice.set(SYSTEM_DEFAULT_PRINTER_LABEL)
+            self.status_var_set(f"Drucker '{saved}' fehlt – Systemstandarddrucker aktiv.")
+        else:
+            self.v_printer_choice.set(SYSTEM_DEFAULT_PRINTER_LABEL)
+
+    def _save_default_printer(self) -> None:
+        choice = self.v_printer_choice.get().strip()
+        to_save = "" if (not choice or choice == SYSTEM_DEFAULT_PRINTER_LABEL) else choice
+        self._save_me_settings({"default_printer_name": to_save})
+        self.status_var_set(f"Standarddrucker gespeichert: {to_save or SYSTEM_DEFAULT_PRINTER_LABEL}")
+
+    def _get_active_printer_name(self) -> str | None:
+        choice = self.v_printer_choice.get().strip()
+        if not choice or choice == SYSTEM_DEFAULT_PRINTER_LABEL:
+            return None
+        physical = list_physical_printers()
+        if physical and choice not in physical:
+            write_log("WARN", f"Drucker '{choice}' nicht mehr vorhanden – Fallback auf Systemstandarddrucker.")
+            return None
+        return choice
 
     def _reload_profiles(self) -> None:
         self.profiles = []
@@ -1868,6 +1983,7 @@ class DokuDingsApp(tk.Tk):
         clear_image_cache()
         shutil.copy2(src, target)
         self._load_settings_into_ui()
+        self._refresh_printer_choices()
         self._reload_profiles()
         self._reload_textbausteine()
         self.stamm_view.reload_data()
@@ -1890,7 +2006,7 @@ class DokuDingsApp(tk.Tk):
     def _show_info_dialog(self) -> None:
         info = (
             "Trennung der Daten:\n"
-            "• me.db: Persönliche Einstellungen, Standard-Profil, eigene Textbausteine.\n"
+            "• me.db: Persönliche Einstellungen, Standard-Profil, Standard-Drucker, eigene Textbausteine.\n"
             "• data.db: Gemeinsame Kunden, Gruppen, Absender-/Fußzeilen-Profile.\n"
             "• company_images/: Zentrale Firmenlogos (Word + Outlook inline per cid).\n"
             "• [bm_Absenderzeile] & [bm_Fuss_Links/Mitte/Rechts]: Leere Blöcke werden sauber entfernt."
@@ -1910,11 +2026,13 @@ class DokuDingsApp(tk.Tk):
         logo = self._resolve_active_logo_path()
         sig = self._resolve_signature_path()
         betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
+        printer_lbl = self._get_active_printer_name() or SYSTEM_DEFAULT_PRINTER_LABEL
         msg = (
             f"Modus: {'Serienbrief' if is_serie else 'Einzelbrief'}\n"
             f"Empfänger gesamt: {count}\n"
             f"Erstes Ziel: {sample}\n"
             f"Betreff: {betreff}\n"
+            f"Drucker: {printer_lbl}\n"
             f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
             f"Logo: {logo.name if logo else '(keins)'}\n"
             f"Unterschrift: {sig.name if sig else '(keine)'}\n"
@@ -2032,7 +2150,7 @@ class DokuDingsApp(tk.Tk):
         cfg = load_bootstrap()
         cfg["data_db_path"] = str(chosen)
         save_bootstrap(cfg)
-        self.placeholders = self._load_placeholders()
+        self._refresh_placeholders()
         self._update_db_path_ui()
         self._reload_profiles()
         self._reload_groups_ui()
@@ -2072,6 +2190,7 @@ class DokuDingsApp(tk.Tk):
         save_bootstrap(cfg)
 
         self._load_settings_into_ui()
+        self._refresh_printer_choices()
         self._update_db_path_ui()
         self._reload_profiles()
         self._reload_textbausteine()
@@ -2089,6 +2208,7 @@ class DokuDingsApp(tk.Tk):
                 cfg = load_bootstrap()
                 cfg.pop("data_db_path", None)
                 save_bootstrap(cfg)
+                self._refresh_placeholders()
                 self._update_db_path_ui()
                 self._reload_profiles()
                 self._reload_groups_ui()
@@ -2144,6 +2264,8 @@ class DokuDingsApp(tk.Tk):
         self._refresh_mail_tpl_hint()
 
     def _save_settings_from_ui(self) -> None:
+        printer_choice = self.v_printer_choice.get().strip() if hasattr(self, "v_printer_choice") else ""
+        printer_val = "" if (not printer_choice or printer_choice == SYSTEM_DEFAULT_PRINTER_LABEL) else printer_choice
         self._save_me_settings(
             {
                 "me_name": self.v_me_name.get().strip(),
@@ -2157,6 +2279,7 @@ class DokuDingsApp(tk.Tk):
                 "dir_pdf": self.v_pdf_dir.get().strip(),
                 "mail_template_path": self.v_mail_tpl_path.get().strip(),
                 "default_logo_file": self.v_logo_file.get().strip(),
+                "default_printer_name": printer_val,
                 "num_anhang": "1" if self.v_num_anhang.get() else "0",
                 "center_anhang": "1" if self.v_center_anhang.get() else "0",
                 "last_import_file": self.v_import_file.get().strip(),
@@ -2275,6 +2398,7 @@ class DokuDingsApp(tk.Tk):
         self._save_settings_from_ui()
         signature_path = self._resolve_signature_path()
         logo_path = self._resolve_active_logo_path()
+        printer_name = self._get_active_printer_name() if self.v_out_print.get() else None
         prof = self._get_active_profile_data()
 
         body_text = self.txt_body.get("1.0", "end-1c").strip()
@@ -2358,6 +2482,7 @@ class DokuDingsApp(tk.Tk):
                 pdf_dir,
                 self.v_out_pdf.get(),
                 self.v_out_print.get(),
+                printer_name,
                 need_mail,
                 mail_tpl_path,
                 list(self.attachments),
@@ -2382,6 +2507,7 @@ class DokuDingsApp(tk.Tk):
         pdf_dir: Path | None,
         out_pdf: bool,
         out_print: bool,
+        printer_name: str | None,
         need_mail: bool,
         mail_tpl_path: Path,
         attachments: list[Path],
@@ -2420,6 +2546,7 @@ class DokuDingsApp(tk.Tk):
                             center_attachments=center_attachments,
                             pdf_output=pdf_path,
                             print_job=out_print,
+                            printer_name=printer_name,
                             signature_path=signature_path,
                             logo_path=logo_path,
                         )
@@ -2437,7 +2564,10 @@ class DokuDingsApp(tk.Tk):
 
                     done_count += 1
                     out_q.put(("progress", done_count))
-                    write_log("INFO", f"Verarbeitet ({idx}/{len(jobs)}): {pdf_path or label} | Mail={need_mail}")
+                    write_log(
+                        "INFO",
+                        f"Verarbeitet ({idx}/{len(jobs)}): {pdf_path or label} | Druck={printer_name or 'System'} | Mail={need_mail}",
+                    )
             finally:
                 if word_ctx is not None:
                     word_ctx.__exit__(None, None, None)
