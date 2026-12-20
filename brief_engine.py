@@ -4,11 +4,12 @@ import base64
 import csv
 import datetime
 import html
+import json
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
-from email.mime.image import MIMEImage
 from pathlib import Path
 
 from db_core import get_log_path, resolve_company_images_dir
@@ -35,6 +36,22 @@ HEADER_FOOTER_BLOCK_KEYS = (
     "bm_Fuss_Rechts",
 )
 
+VIRTUAL_PRINTER_KEYWORDS = (
+    "pdf",
+    "xps",
+    "onenote",
+    "fax",
+    "send to",
+    "microsoft print",
+    "adobe pdf",
+    "foxit",
+    "cutepdf",
+    "bullzip",
+    "do-pdf",
+    "dopdf",
+    "snagit",
+)
+
 # Einfacher RAM-Cache für Logos/Signaturen (Schlüssel: (resolved_path, mtime_ns))
 _IMAGE_BYTES_CACHE: dict[tuple[str, int], bytes] = {}
 
@@ -53,6 +70,59 @@ def _read_image_cached(path: Path) -> bytes:
     data = resolved.read_bytes()
     _IMAGE_BYTES_CACHE[key] = data
     return data
+
+
+def list_physical_printers() -> list[str]:
+    """
+    Ermittelt installierte physische Drucker unter Windows (ohne PDF/XPS/OneNote/Fax).
+    Fällt bei Bedarf auf leere Liste zurück, sodass die UI auf Systemstandard zurückgreift.
+    """
+    if sys.platform != "win32":
+        return []
+
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        (
+            "Get-Printer | Where-Object { "
+            "$_.Attributes -band 0x40 -eq 0 -and "
+            "$_.PortName -notmatch '^(PORTPROMPT|nul|SHRFAX|XPSPort):?$' "
+            "} | Select-Object Name,DriverName,PortName | ConvertTo-Json -Compress"
+        ),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        entries = parsed if isinstance(parsed, list) else [parsed]
+        names: list[str] = []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            name = str(e.get("Name") or "").strip()
+            driver = str(e.get("DriverName") or "").lower()
+            port = str(e.get("PortName") or "").lower()
+            if not name:
+                continue
+            combined = f"{name.lower()} {driver} {port}"
+            if any(kw in combined for kw in VIRTUAL_PRINTER_KEYWORDS):
+                continue
+            if name not in names:
+                names.append(name)
+        return sorted(names, key=str.lower)
+    except Exception as exc:
+        write_log("WARN", f"Physische Drucker konnten nicht abgefragt werden: {exc}")
+        return []
 
 
 def resolve_logo_path(
@@ -382,7 +452,11 @@ def send_outlook_template_mail(
 
         replaced_text_in_html = False
         for key in ordered_keys:
-            val = (base_placeholders.get(key) or "").strip() if key in HEADER_FOOTER_BLOCK_KEYS else base_placeholders.get(key, "")
+            val = (
+                (base_placeholders.get(key) or "").strip()
+                if key in HEADER_FOOTER_BLOCK_KEYS
+                else base_placeholders.get(key, "")
+            )
             needle = f"[{key}]"
             norm_txt = val.replace("\r\n", "\n").replace("\r", "\n")
             html_val = "<br>".join(html.escape(line) for line in norm_txt.split("\n")) if norm_txt else ""
@@ -407,14 +481,12 @@ def send_outlook_template_mail(
                     f'<img src="cid:{cid_logo}" alt="Logo" '
                     f'style="max-height:48px;width:auto;">'
                 )
-                # MAPI PR_ATTACH_CONTENT_ID setzen, damit Outlook cid: auflöst
                 att_logo = mail.Attachments.Add(str(logo_path))
                 try:
                     att_logo.PropertyAccessor.SetProperty(
                         "http://schemas.microsoft.com/mapi/proptag/0x3712001F", cid_logo
                     )
                 except Exception:
-                    # Fallback für HTML-Clients ohne MAPI-Property
                     logo_html = (
                         f'<img src="data:image/{mime};base64,{logo_b64}" alt="Logo" '
                         f'style="max-height:48px;width:auto;">'
@@ -763,6 +835,30 @@ class WordEngine:
                         except Exception:
                             pass
 
+    def _print_with_fallback(self, doc, printer_name: str | None) -> None:
+        prev_printer = None
+        switched = False
+        if printer_name:
+            try:
+                prev_printer = self.word.ActivePrinter
+                if prev_printer != printer_name:
+                    self.word.ActivePrinter = printer_name
+                    switched = True
+            except Exception as exc:
+                write_log(
+                    "WARN",
+                    f"Drucker '{printer_name}' nicht verfügbar – Fallback auf Systemstandarddrucker: {exc}",
+                )
+                switched = False
+        try:
+            doc.PrintOut(Background=False)
+        finally:
+            if switched and prev_printer:
+                try:
+                    self.word.ActivePrinter = prev_printer
+                except Exception:
+                    pass
+
     def generate_letter(
         self,
         data: dict,
@@ -771,6 +867,7 @@ class WordEngine:
         center_attachments: bool = False,
         pdf_output: Path | None = None,
         print_job: bool = False,
+        printer_name: str | None = None,
         signature_path: Path | None = None,
         logo_path: Path | None = None,
     ) -> None:
@@ -801,6 +898,6 @@ class WordEngine:
                 )
 
             if print_job:
-                doc.PrintOut(Background=False)
+                self._print_with_fallback(doc, printer_name)
         finally:
             doc.Close(SaveChanges=0)
