@@ -1,12 +1,12 @@
-name: Build DokuDings v1.2
+name: Build DokuDings (--onedir)
 
 on:
   workflow_dispatch:
     inputs:
       app_version:
-        description: "Versionskennzeichen (z. B. v1.2)"
+        description: "Versionskennzeichen (z. B. v2.0)"
         required: false
-        default: "v1.2"
+        default: "v2.0"
         type: string
       clean_build:
         description: "Vorher build/ und dist/ komplett löschen"
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-windows-exe:
+  build-windows-onedir:
     runs-on: windows-latest
 
     steps:
@@ -44,7 +44,7 @@ jobs:
         run: |
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, dist, *.spec
 
-      - name: DokuDings.exe (--onefile) bauen
+      - name: DokuDings (--onedir) bauen
         shell: pwsh
         run: |
           $addDataArgs = @()
@@ -54,6 +54,9 @@ jobs:
           if (Test-Path "mailvorlage.oft") {
             $addDataArgs += @("--add-data", "mailvorlage.oft;.")
           }
+          if (Test-Path "placeholders.json") {
+            $addDataArgs += @("--add-data", "placeholders.json;.")
+          }
 
           $iconArgs = @()
           if (Test-Path "piepmatz_button.ico") {
@@ -62,7 +65,7 @@ jobs:
 
           pyinstaller `
             --noconfirm `
-            --onefile `
+            --onedir `
             --windowed `
             --name "DokuDings" `
             --hidden-import "PIL._tkinter_finder" `
@@ -72,9 +75,17 @@ jobs:
             @addDataArgs `
             main_dokudings.py
 
-      - name: EXE als Artefakt hochladen
+          New-Item -ItemType Directory -Force -Path "dist/DokuDings/company_images" | Out-Null
+
+      - name: Als ZIP-Artefakt packen
+        shell: pwsh
+        run: |
+          $zipName = "DokuDings-${{ inputs.app_version }}-win64-onedir.zip"
+          Compress-Archive -Path "dist/DokuDings/*" -DestinationPath "dist/$zipName" -Force
+
+      - name: ZIP als Artefakt hochladen
         uses: actions/upload-artifact@v4
         with:
-          name: DokuDings-${{ inputs.app_version }}-win64
-          path: dist/DokuDings.exe
+          name: DokuDings-${{ inputs.app_version }}-win64-onedir
+          path: dist/DokuDings-${{ inputs.app_version }}-win64-onedir.zip
           if-no-files-found: error
