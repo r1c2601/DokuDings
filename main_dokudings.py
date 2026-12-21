@@ -11,7 +11,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Callable
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from brief_engine import (
     DEFAULT_LOGO_HEIGHT_PT,
@@ -142,6 +142,245 @@ class _HoverTooltip:
             self._tip_win = None
 
 
+class XPGlossSkinFactory:
+    """Erzeugt dezente XP-artige Glanz-Skins (Blau & Rot) mit minimaler Eckenrundung (3-4 px)."""
+
+    PALETTES: dict[str, dict[str, tuple[int, int, int]]] = {
+        "blue": {
+            "top": (228, 244, 253),
+            "mid": (132, 192, 232),
+            "bot": (84, 156, 208),
+            "border": (46, 108, 158),
+            "fg": (10, 34, 58),
+        },
+        "primary": {
+            "top": (235, 248, 255),
+            "mid": (102, 178, 228),
+            "bot": (54, 134, 194),
+            "border": (31, 88, 136),
+            "fg": (7, 26, 46),
+        },
+        "red": {
+            "top": (254, 232, 232),
+            "mid": (226, 132, 136),
+            "bot": (192, 86, 92),
+            "border": (138, 52, 58),
+            "fg": (62, 15, 19),
+        },
+        "disabled": {
+            "top": (236, 240, 244),
+            "mid": (214, 220, 226),
+            "bot": (198, 205, 212),
+            "border": (158, 168, 178),
+            "fg": (115, 125, 135),
+        },
+    }
+
+    def __init__(self) -> None:
+        self._cache: dict[tuple[str, str, int, int, int], ImageTk.PhotoImage] = {}
+
+    @staticmethod
+    def _lerp(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+        return (
+            int(a[0] + (b[0] - a[0]) * t),
+            int(a[1] + (b[1] - a[1]) * t),
+            int(a[2] + (b[2] - a[2]) * t),
+        )
+
+    def get_photo(
+        self,
+        palette_name: str,
+        state: str,
+        width: int,
+        height: int,
+        radius: int = 3,
+    ) -> ImageTk.PhotoImage:
+        w = max(24, int(width))
+        h = max(22, int(height))
+        r = max(1, min(4, int(radius)))
+        key = (palette_name, state, w, h, r)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+
+        pal = self.PALETTES.get(palette_name, self.PALETTES["blue"])
+        top = pal["top"]
+        mid = pal["mid"]
+        bot = pal["bot"]
+        border = pal["border"]
+
+        if state == "hover":
+            top = tuple(min(255, c + 14) for c in top)
+            mid = tuple(min(255, c + 12) for c in mid)
+        elif state == "pressed":
+            top, bot = bot, top
+            mid = tuple(max(0, c - 14) for c in mid)
+
+        grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw_g = ImageDraw.Draw(grad)
+        split_y = max(2, int(h * 0.48))
+        for y in range(h):
+            if y < split_y:
+                t = y / float(max(1, split_y - 1))
+                col = self._lerp(top, mid, t)
+            else:
+                t = (y - split_y) / float(max(1, h - split_y - 1))
+                col = self._lerp(mid, bot, t)
+            alpha = 245 if y < split_y else 235
+            draw_g.line([(0, y), (w - 1, y)], fill=(col[0], col[1], col[2], alpha))
+
+        # Zarter oberer Glanzstreifen (XP-Reflex)
+        gloss_h = max(2, int(h * 0.28))
+        for y in range(gloss_h):
+            alpha = int(78 * (1.0 - y / float(gloss_h)))
+            draw_g.line([(2, y + 1), (w - 3, y + 1)], fill=(255, 255, 255, alpha))
+
+        # Maske mit ganz zart abgerundeten Ecken
+        mask = Image.new("L", (w, h), 0)
+        draw_m = ImageDraw.Draw(mask)
+        draw_m.rounded_rectangle([0, 0, w - 1, h - 1], radius=r, fill=255)
+
+        out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        out.paste(grad, (0, 0), mask)
+
+        draw_o = ImageDraw.Draw(out)
+        draw_o.rounded_rectangle([0, 0, w - 1, h - 1], radius=r, outline=(border[0], border[1], border[2], 255), width=1)
+
+        photo = ImageTk.PhotoImage(out)
+        self._cache[key] = photo
+        return photo
+
+
+class XPGlossButton(tk.Canvas):
+    """Leichtgewichtiger Glossy-Button mit minimaler Eckenrundung (3-4 px) und sauberem Disabled-Status."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command: Callable[[], None] | None = None,
+        skin_factory: XPGlossSkinFactory | None = None,
+        palette: str = "blue",
+        width: int = 128,
+        height: int = 30,
+        radius: int = 3,
+        state: str = tk.NORMAL,
+    ) -> None:
+        bg = "#f4f7f9"
+        try:
+            parent_bg = parent.cget("background")
+            if parent_bg:
+                bg = str(parent_bg)
+        except Exception:
+            pass
+        super().__init__(
+            parent,
+            width=width,
+            height=height,
+            highlightthickness=0,
+            bd=0,
+            bg=bg,
+            cursor="hand2" if state != tk.DISABLED else "arrow",
+        )
+        self._text = text
+        self._command = command
+        self._factory = skin_factory or XPGlossSkinFactory()
+        self._palette = palette
+        self._width = width
+        self._height = height
+        self._radius = radius
+        self._state = state
+        self._hover = False
+        self._pressed = False
+        self._img_id: int | None = None
+        self._txt_id: int | None = None
+
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Configure>", self._on_resize)
+        self._redraw()
+
+    def configure(self, cnf=None, **kw) -> Any:
+        if cnf:
+            kw.update(cnf)
+        if "text" in kw:
+            self._text = str(kw.pop("text"))
+        if "command" in kw:
+            self._command = kw.pop("command")
+        if "state" in kw:
+            self._state = str(kw.pop("state"))
+            super().configure(cursor="hand2" if self._state != tk.DISABLED else "arrow")
+        if kw:
+            super().configure(**kw)
+        self._redraw()
+        return None
+
+    config = configure
+
+    def _on_resize(self, event) -> None:
+        nw = max(24, int(event.width))
+        nh = max(22, int(event.height))
+        if nw != self._width or nh != self._height:
+            self._width = nw
+            self._height = nh
+            self._redraw()
+
+    def _on_enter(self, _e=None) -> None:
+        if self._state == tk.DISABLED:
+            return
+        self._hover = True
+        self._redraw()
+
+    def _on_leave(self, _e=None) -> None:
+        self._hover = False
+        self._pressed = False
+        self._redraw()
+
+    def _on_press(self, _e=None) -> None:
+        if self._state == tk.DISABLED:
+            return
+        self._pressed = True
+        self._redraw()
+
+    def _on_release(self, event) -> None:
+        was_pressed = self._pressed
+        self._pressed = False
+        inside = 0 <= event.x <= self._width and 0 <= event.y <= self._height
+        self._redraw()
+        if self._state != tk.DISABLED and was_pressed and inside and callable(self._command):
+            self._command()
+
+    def _redraw(self) -> None:
+        if self._state == tk.DISABLED:
+            pal_key = "disabled"
+            vis_state = "disabled"
+        else:
+            pal_key = self._palette
+            if self._pressed:
+                vis_state = "pressed"
+            elif self._hover:
+                vis_state = "hover"
+            else:
+                vis_state = "normal"
+
+        photo = self._factory.get_photo(pal_key, vis_state, self._width, self._height, self._radius)
+        fg = XPGlossSkinFactory.PALETTES.get(pal_key, XPGlossSkinFactory.PALETTES["blue"])["fg"]
+        fg_hex = f"#{fg[0]:02x}{fg[1]:02x}{fg[2]:02x}"
+
+        self.delete("all")
+        self._img_id = self.create_image(0, 0, anchor="nw", image=photo)
+        self._photo_ref = photo
+        self._txt_id = self.create_text(
+            self._width // 2,
+            self._height // 2,
+            text=self._text,
+            fill=fg_hex,
+            font=("Segoe UI", 9, "bold"),
+        )
+
+
 class DokuDingsApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -209,6 +448,7 @@ class DokuDingsApp(tk.Tk):
         self._is_running = False
         self._stop_event = threading.Event()
         self._job_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.xp_skins = XPGlossSkinFactory()
 
         self._setup_styles()
         self._build_ui()
@@ -240,18 +480,20 @@ class DokuDingsApp(tk.Tk):
                     continue
 
         bg_main = "#f4f7f9"
-        water_blue = "#d6eef8"
-        water_blue_hover = "#bce3f4"
-        water_blue_active = "#a5d6ec"
-        soft_red_tab = "#f6d7d7"
-        soft_red_tab_sel = "#eeB4B4"
+        water_blue = "#cfe8f7"
+        water_blue_hover = "#b4dbf3"
 
         self.configure(bg=bg_main)
         style.configure(".", font=("Segoe UI", 10))
         style.configure("TFrame", background=bg_main)
         style.configure("TLabel", background=bg_main, foreground="#16202a")
         style.configure("TLabelframe", background=bg_main, foreground="#16202a")
-        style.configure("TLabelframe.Label", background=bg_main, foreground="#123047", font=("Segoe UI", 10, "bold"))
+        style.configure(
+            "TLabelframe.Label",
+            background=bg_main,
+            foreground="#123047",
+            font=("Segoe UI", 10, "bold"),
+        )
         style.configure("TCheckbutton", background=bg_main, foreground="#16202a")
         style.configure("TRadiobutton", background=bg_main, foreground="#16202a")
 
@@ -259,61 +501,23 @@ class DokuDingsApp(tk.Tk):
         style.configure(
             "TNotebook.Tab",
             background=water_blue,
-            foreground="#102a43",
+            foreground="#0f2942",
             padding=(14, 7),
             font=("Segoe UI", 10, "bold"),
         )
         style.map(
             "TNotebook.Tab",
             background=[("selected", "#ffffff"), ("active", water_blue_hover)],
-            foreground=[("selected", "#0b2545"), ("active", "#0b2545")],
-        )
-
-        # Wasserblaue Standard-Buttons für bessere Sichtbarkeit
-        style.configure(
-            "TButton",
-            background=water_blue,
-            foreground="#0f2942",
-            bordercolor="#7fb8d4",
-            padding=(10, 5),
-            font=("Segoe UI", 10, "bold"),
-        )
-        style.map(
-            "TButton",
-            background=[("active", water_blue_hover), ("pressed", water_blue_active), ("disabled", "#e3eaee")],
-            foreground=[("disabled", "#7b8a96")],
-        )
-
-        # Primärer Start-Button etwas kräftiger in Wasserblau/Petrol
-        style.configure(
-            "Primary.TButton",
-            background="#9fd8f0",
-            foreground="#082032",
-            bordercolor="#4d99bd",
-            padding=(12, 6),
-            font=("Segoe UI", 10, "bold"),
-        )
-        style.map(
-            "Primary.TButton",
-            background=[("active", "#83c9e7"), ("pressed", "#67b9dc"), ("disabled", "#e3eaee")],
-        )
-
-        # Leicht rötlicher Akzent für die Stammdaten-Leiste / -Aktionen
-        style.configure(
-            "Stamm.TButton",
-            background=soft_red_tab,
-            foreground="#4a1414",
-            bordercolor="#cf8f8f",
-            padding=(10, 5),
-            font=("Segoe UI", 10, "bold"),
-        )
-        style.map(
-            "Stamm.TButton",
-            background=[("active", soft_red_tab_sel), ("pressed", "#e29898")],
+            foreground=[("selected", "#082032"), ("active", "#082032")],
         )
 
         style.configure("Treeview", rowheight=24, font=("Segoe UI", 9))
-        style.configure("Treeview.Heading", background=water_blue, foreground="#0f2942", font=("Segoe UI", 9, "bold"))
+        style.configure(
+            "Treeview.Heading",
+            background=water_blue,
+            foreground="#0f2942",
+            font=("Segoe UI", 9, "bold"),
+        )
 
     def _silent_pdf_assoc_check(self) -> None:
         ok, info = get_pdf_print_association()
@@ -440,6 +644,28 @@ class DokuDingsApp(tk.Tk):
         finally:
             conn.close()
 
+    def _make_btn(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command: Callable[[], None] | None,
+        palette: str = "blue",
+        width: int = 132,
+        height: int = 30,
+        state: str = tk.NORMAL,
+    ) -> XPGlossButton:
+        return XPGlossButton(
+            parent,
+            text=text,
+            command=command,
+            skin_factory=self.xp_skins,
+            palette=palette,
+            width=width,
+            height=height,
+            radius=3,
+            state=state,
+        )
+
     def _build_ui(self) -> None:
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
@@ -450,23 +676,19 @@ class DokuDingsApp(tk.Tk):
         self.tab_cfg = ttk.Frame(self.notebook, padding=10)
         self.tab_stamm = tk.Frame(self.notebook, bg="#f9e6e6", padx=4, pady=4)
 
-        # Reihenfolge: Stammdaten & Preise ganz nach rechts
+        # Stammdaten & Preise ganz nach rechts
         self.notebook.add(self.tab_einzel, text="Brieftext")
         self.notebook.add(self.tab_serie, text="Serienbrief")
         self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
         self.notebook.add(self.tab_cfg, text="Profil, Pfade & Logos")
         self.notebook.add(self.tab_stamm, text="  Stammdaten & Preise  ")
 
-        # Dezente rötliche Markierung für den rechten Tab (funktioniert in vielen Themes)
-        self.notebook.bind("", lambda _e: self._apply_stamm_tab_tint(), add="+")
-        self.after(50, self._apply_stamm_tab_tint)
-
         self._build_tab_einzel()
         self._build_tab_serie()
         self._build_tab_anhang()
         self._build_tab_cfg()
 
-        stamm_top = tk.Frame(self.tab_stamm, bg="#f2cfcf", padx=8, pady=4)
+        stamm_top = tk.Frame(self.tab_stamm, bg="#f2cfcf", padx=8, pady=5)
         stamm_top.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
             stamm_top,
@@ -475,6 +697,14 @@ class DokuDingsApp(tk.Tk):
             fg="#5a1717",
             font=("Segoe UI", 10, "bold"),
         ).pack(side=tk.LEFT)
+        self._make_btn(
+            stamm_top,
+            "Neu laden",
+            lambda: self.stamm_view.reload_data(),
+            palette="red",
+            width=105,
+            height=26,
+        ).pack(side=tk.RIGHT)
 
         self.stamm_view = StammdatenView(
             self.tab_stamm,
@@ -494,40 +724,41 @@ class DokuDingsApp(tk.Tk):
         status_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
 
         self.status_var = tk.StringVar(value=f"Bereit | {APP_VERSION} | me.db: {self.me_db_path.name}")
-        ttk.Label(status_box, textvariable=self.status_var, foreground="#243b53", font=("Segoe UI", 9, "bold")).pack(
-            anchor=tk.W
-        )
+        ttk.Label(
+            status_box,
+            textvariable=self.status_var,
+            foreground="#243b53",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor=tk.W)
 
         self.progress = ttk.Progressbar(status_box, mode="determinate", length=300)
         self.progress.pack(anchor=tk.W, pady=(2, 0))
 
-        self.btn_exit = ttk.Button(bottom, text="Beenden (F4)", command=self._on_exit)
+        self.btn_exit = self._make_btn(bottom, "Beenden (F4)", self._on_exit, palette="blue", width=116, height=32)
         self.btn_exit.pack(side=tk.RIGHT, padx=(6, 0))
 
-        self.btn_stop = ttk.Button(bottom, text="Stopp", command=self._request_stop, state=tk.DISABLED)
+        self.btn_stop = self._make_btn(
+            bottom, "Stopp", self._request_stop, palette="red", width=86, height=32, state=tk.DISABLED
+        )
         self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
 
-        self.btn_save = ttk.Button(bottom, text="Einstellungen speichern", command=self._save_settings_from_ui)
+        self.btn_save = self._make_btn(
+            bottom, "Einstellungen speichern", self._save_settings_from_ui, palette="blue", width=178, height=32
+        )
         self.btn_save.pack(side=tk.RIGHT, padx=(6, 0))
 
-        self.btn_preview = ttk.Button(bottom, text="Vorschau / Dry-Run", command=self._open_dry_run_preview)
+        self.btn_preview = self._make_btn(
+            bottom, "Vorschau / Dry-Run", self._open_dry_run_preview, palette="blue", width=156, height=32
+        )
         self.btn_preview.pack(side=tk.RIGHT, padx=(6, 0))
 
-        self.btn_run = ttk.Button(
-            bottom, text="PDF / Druck / Mail starten", style="Primary.TButton", command=self._run_generation
+        self.btn_run = self._make_btn(
+            bottom, "PDF / Druck / Mail starten", self._run_generation, palette="primary", width=205, height=34
         )
         self.btn_run.pack(side=tk.RIGHT)
 
         add_footer(self)
         self._sync_footer_actions()
-
-    def _apply_stamm_tab_tint(self) -> None:
-        try:
-            last_idx = self.notebook.index("end") - 1
-            if last_idx >= 0:
-                self.notebook.tab(last_idx, padding=(16, 8))
-        except Exception:
-            pass
 
     def _on_groups_changed_from_stamm(self) -> None:
         self._reload_groups_ui()
@@ -603,17 +834,24 @@ class DokuDingsApp(tk.Tk):
             variable=self.v_einzel_aktiv,
             command=self._on_einzel_toggle,
         ).grid(row=0, column=0, sticky="w")
-        self.btn_einzel_dialog = ttk.Button(
-            top, text="Empfänger / Briefdaten bearbeiten…", command=self._open_einzel_dialog, state=tk.DISABLED
+        self.btn_einzel_dialog = self._make_btn(
+            top,
+            "Empfänger / Briefdaten bearbeiten…",
+            self._open_einzel_dialog,
+            palette="blue",
+            width=235,
+            height=28,
+            state=tk.DISABLED,
         )
         self.btn_einzel_dialog.grid(row=0, column=1, sticky="w", padx=(10, 16))
 
         ttk.Label(top, text="Betreff:", font=("Segoe UI", 10, "bold")).grid(row=0, column=2, sticky="e", padx=(0, 6))
-        ent_betreff = ttk.Entry(top, textvariable=self.v_betreff)
-        ent_betreff.grid(row=0, column=3, sticky="ew")
+        ttk.Entry(top, textvariable=self.v_betreff).grid(row=0, column=3, sticky="ew")
 
         self.lbl_einzel_summary = ttk.Label(
-            f, text="Einzelbrief aus – im Serienbrief-Tab wird die gewählte Quelle genutzt.", foreground="#486581"
+            f,
+            text="Einzelbrief aus – im Serienbrief-Tab wird die gewählte Quelle genutzt.",
+            foreground="#486581",
         )
         self.lbl_einzel_summary.grid(row=1, column=0, sticky="w", pady=(0, 6))
 
@@ -627,38 +865,41 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(body_hdr, text="Text (Platzhalter wie [bm_Logo], [bm_Absenderzeile] oder [bm_Unterschrift]):").pack(
             side="left"
         )
-        ttk.Button(body_hdr, text="Platzhalter verwalten…", command=self._open_placeholder_manager).pack(
-            side="right"
-        )
-        ttk.Button(body_hdr, text="Platzhalter einfügen…", command=self._open_placeholder_menu).pack(
-            side="right", padx=(0, 6)
-        )
+        self._make_btn(
+            body_hdr, "Platzhalter verwalten…", self._open_placeholder_manager, palette="blue", width=165, height=28
+        ).pack(side="right")
+        self._make_btn(
+            body_hdr, "Platzhalter einfügen…", self._open_placeholder_menu, palette="blue", width=165, height=28
+        ).pack(side="right", padx=(0, 6))
 
-        # Links: Kopieren/Einfügen | Rechts: Textbausteine & Import
         tool_bar = ttk.Frame(body_box)
         tool_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         tool_bar.columnconfigure(2, weight=1)
 
-        ttk.Button(tool_bar, text="gesamten Inhalt kopieren", command=self._copy_all_body).grid(
-            row=0, column=0, sticky="w", padx=(0, 4)
+        self._make_btn(tool_bar, "gesamten Inhalt kopieren", self._copy_all_body, palette="blue", width=172, height=28).grid(
+            row=0, column=0, sticky="w", padx=(0, 6)
         )
-        ttk.Button(tool_bar, text="Inhalt einfügen", command=self._paste_body).grid(row=0, column=1, sticky="w")
+        self._make_btn(tool_bar, "Inhalt einfügen", self._paste_body, palette="blue", width=124, height=28).grid(
+            row=0, column=1, sticky="w"
+        )
 
         right_tools = ttk.Frame(tool_bar)
         right_tools.grid(row=0, column=3, sticky="e")
 
         ttk.Label(right_tools, text="Textbaustein:").pack(side="left", padx=(0, 4))
         self.v_baustein = tk.StringVar()
-        self.cmb_baustein = ttk.Combobox(right_tools, textvariable=self.v_baustein, width=26)
-        self.cmb_baustein.pack(side="left", padx=(0, 4))
+        self.cmb_baustein = ttk.Combobox(right_tools, textvariable=self.v_baustein, width=24)
+        self.cmb_baustein.pack(side="left", padx=(0, 6))
         self.cmb_baustein.bind("<<ComboboxSelected>>", lambda _e: self._insert_selected_baustein())
-        ttk.Button(right_tools, text="Als Textbaustein speichern", command=self._save_baustein).pack(
-            side="left", padx=(0, 4)
-        )
-        ttk.Button(right_tools, text="Import…", command=self._open_baustein_import_dialog).pack(
-            side="left", padx=(0, 4)
-        )
-        ttk.Button(right_tools, text="Text aus .docx / .txt laden…", command=self._import_body_text).pack(side="left")
+        self._make_btn(
+            right_tools, "Als Textbaustein speichern", self._save_baustein, palette="blue", width=182, height=28
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(
+            right_tools, "Import…", self._open_baustein_import_dialog, palette="blue", width=92, height=28
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(
+            right_tools, "Text aus .docx / .txt laden…", self._import_body_text, palette="blue", width=196, height=28
+        ).pack(side="left")
 
         self.txt_body = scrolledtext.ScrolledText(body_box, height=14, wrap="word")
         self.txt_body.grid(row=2, column=0, sticky="nsew")
@@ -875,16 +1116,16 @@ class DokuDingsApp(tk.Tk):
                 conn_w.close()
             dlg.destroy()
             self._reload_textbausteine()
-            messagebox.showinfo(
-                "Import fertig",
-                f"{imported} importiert, {skipped} übersprungen.",
-                parent=self,
-            )
+            messagebox.showinfo("Import fertig", f"{imported} importiert, {skipped} übersprungen.", parent=self)
 
         btns = ttk.Frame(frm)
         btns.grid(row=2, column=0, sticky="e", pady=(10, 0))
-        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="Auswahl importieren", command=do_import).pack(side="right")
+        self._make_btn(btns, "Abbrechen", dlg.destroy, palette="blue", width=110, height=30).pack(
+            side="right", padx=(6, 0)
+        )
+        self._make_btn(btns, "Auswahl importieren", do_import, palette="primary", width=155, height=30).pack(
+            side="right"
+        )
 
     def _on_einzel_toggle(self) -> None:
         active = bool(self.v_einzel_aktiv.get())
@@ -936,10 +1177,13 @@ class DokuDingsApp(tk.Tk):
 
         btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
         btns.pack(fill=tk.X)
-        ttk.Button(
+        self._make_btn(
             btns,
-            text="Übernehmen",
-            command=lambda: (self._update_einzel_summary(), dlg.destroy()),
+            "Übernehmen",
+            lambda: (self._update_einzel_summary(), dlg.destroy()),
+            palette="primary",
+            width=120,
+            height=30,
         ).pack(side="right")
 
     def _open_placeholder_menu(self) -> None:
@@ -1065,9 +1309,11 @@ class DokuDingsApp(tk.Tk):
 
         btns = ttk.Frame(frm)
         btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Speichern / Neu", command=save_item).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Löschen", command=delete_item).pack(side="left")
-        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side="right")
+        self._make_btn(btns, "Speichern / Neu", save_item, palette="blue", width=130, height=28).pack(
+            side="left", padx=(0, 6)
+        )
+        self._make_btn(btns, "Löschen", delete_item, palette="red", width=95, height=28).pack(side="left")
+        self._make_btn(btns, "Schließen", dlg.destroy, palette="blue", width=105, height=28).pack(side="right")
 
     def _import_body_text(self) -> None:
         init_dir = self.v_dir_import.get() or str(Path.home())
@@ -1124,7 +1370,7 @@ class DokuDingsApp(tk.Tk):
         self.grp_bar.columnconfigure(0, weight=1)
         self.grp_inner = ttk.Frame(self.grp_bar)
         self.grp_inner.grid(row=0, column=0, sticky="ew")
-        ttk.Button(self.grp_bar, text="Gruppen…", command=self._open_serie_groups_dialog).grid(
+        self._make_btn(self.grp_bar, "Gruppen…", self._open_serie_groups_dialog, palette="blue", width=105, height=28).grid(
             row=0, column=1, padx=(8, 0)
         )
 
@@ -1132,7 +1378,9 @@ class DokuDingsApp(tk.Tk):
         self.lbl_file.grid(row=2, column=0, sticky="w", padx=(0, 8))
         self.ent_file = ttk.Entry(f, textvariable=self.v_import_file)
         self.ent_file.grid(row=2, column=1, sticky="ew")
-        self.btn_import_file = ttk.Button(f, text="Importieren…", command=self._browse_import_file)
+        self.btn_import_file = self._make_btn(
+            f, "Importieren…", self._browse_import_file, palette="blue", width=120, height=28
+        )
         self.btn_import_file.grid(row=2, column=2, padx=(6, 0))
 
         flt_bar = ttk.Frame(f)
@@ -1147,14 +1395,24 @@ class DokuDingsApp(tk.Tk):
         ent_flt = ttk.Entry(flt_bar, textvariable=self.v_filter_text, width=28)
         ent_flt.pack(side="left", fill="x", expand=True, padx=(0, 6))
         ent_flt.bind("<KeyRelease>", lambda _e: self._schedule_filter())
-        ttk.Button(flt_bar, text="Filter löschen", command=self._clear_filter).pack(side="left")
+        self._make_btn(flt_bar, "Filter löschen", self._clear_filter, palette="blue", width=116, height=28).pack(
+            side="left"
+        )
 
         sel_bar = ttk.Frame(f)
         sel_bar.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 4))
-        ttk.Button(sel_bar, text="Alle an", command=self._select_all_records).pack(side="left", padx=(0, 4))
-        ttk.Button(sel_bar, text="Alle aus", command=self._deselect_all_records).pack(side="left", padx=(0, 10))
-        ttk.Button(sel_bar, text="Gefilterte an", command=self._select_visible_records).pack(side="left", padx=(0, 4))
-        ttk.Button(sel_bar, text="Gefilterte aus", command=self._deselect_visible_records).pack(side="left", padx=(0, 10))
+        self._make_btn(sel_bar, "Alle an", self._select_all_records, palette="blue", width=82, height=26).pack(
+            side="left", padx=(0, 4)
+        )
+        self._make_btn(sel_bar, "Alle aus", self._deselect_all_records, palette="blue", width=82, height=26).pack(
+            side="left", padx=(0, 10)
+        )
+        self._make_btn(sel_bar, "Gefilterte an", self._select_visible_records, palette="blue", width=112, height=26).pack(
+            side="left", padx=(0, 4)
+        )
+        self._make_btn(
+            sel_bar, "Gefilterte aus", self._deselect_visible_records, palette="blue", width=112, height=26
+        ).pack(side="left", padx=(0, 10))
         ttk.Label(sel_bar, text="Klick auf Zeile schaltet ☑ / ☐ · Spaltenkopf öffnet Filter.").pack(side="left")
 
         tree_wrap = ttk.Frame(f)
@@ -1456,8 +1714,8 @@ class DokuDingsApp(tk.Tk):
             self._update_headers()
             self._apply_filter()
 
-        ttk.Button(btns, text="Alle", command=reset_col).pack(side="left")
-        ttk.Button(btns, text="Übernehmen", command=apply_col).pack(side="right")
+        self._make_btn(btns, "Alle", reset_col, palette="blue", width=85, height=28).pack(side="left")
+        self._make_btn(btns, "Übernehmen", apply_col, palette="primary", width=115, height=28).pack(side="right")
 
     def _update_headers(self) -> None:
         cols = list(self.tree["columns"])
@@ -1595,10 +1853,12 @@ class DokuDingsApp(tk.Tk):
         self.cmb_profile.grid(row=0, column=1, sticky="ew", padx=(0, 6))
         self.cmb_profile.bind("<<ComboboxSelected>>", lambda _e: self._on_profile_selected())
 
-        ttk.Button(prof_box, text="Als Standard speichern", command=self._save_default_profile).grid(
-            row=0, column=2, padx=(0, 4)
-        )
-        ttk.Button(prof_box, text="Anpassen (nur Lauf)…", command=self._open_temp_profile_override).grid(row=0, column=3)
+        self._make_btn(
+            prof_box, "Als Standard speichern", self._save_default_profile, palette="blue", width=165, height=28
+        ).grid(row=0, column=2, padx=(0, 4))
+        self._make_btn(
+            prof_box, "Anpassen (nur Lauf)…", self._open_temp_profile_override, palette="blue", width=156, height=28
+        ).grid(row=0, column=3)
 
         self.lbl_profile_preview = ttk.Label(prof_box, text="(Kein Profil geladen)", foreground="#486581")
         self.lbl_profile_preview.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
@@ -1610,8 +1870,10 @@ class DokuDingsApp(tk.Tk):
         self.lst_anhang.grid(row=2, column=0, columnspan=2, sticky="nsew")
         ab = ttk.Frame(f)
         ab.grid(row=2, column=2, sticky="n", padx=(8, 0))
-        ttk.Button(ab, text="Hinzufügen…", command=self._add_attachment).pack(fill="x", pady=(0, 4))
-        ttk.Button(ab, text="Entfernen", command=self._remove_attachment).pack(fill="x")
+        self._make_btn(ab, "Hinzufügen…", self._add_attachment, palette="blue", width=124, height=28).pack(
+            fill="x", pady=(0, 4)
+        )
+        self._make_btn(ab, "Entfernen", self._remove_attachment, palette="red", width=124, height=28).pack(fill="x")
 
         self.v_num_anhang = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -1632,9 +1894,9 @@ class DokuDingsApp(tk.Tk):
 
         ttk.Label(f, text="PDF-Exportordner:").grid(row=5, column=0, sticky="w", padx=(0, 8))
         ttk.Entry(f, textvariable=self.v_pdf_dir).grid(row=5, column=1, sticky="ew")
-        ttk.Button(f, text="Wählen…", command=lambda: self._browse_dir_into(self.v_pdf_dir)).grid(
-            row=5, column=2, padx=(6, 0)
-        )
+        self._make_btn(
+            f, "Wählen…", lambda: self._browse_dir_into(self.v_pdf_dir), palette="blue", width=105, height=28
+        ).grid(row=5, column=2, padx=(6, 0))
 
         self.v_printer_choice = tk.StringVar(value=SYSTEM_DEFAULT_PRINTER_LABEL)
         ttk.Label(f, text="Drucker (physisch):").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
@@ -1642,8 +1904,12 @@ class DokuDingsApp(tk.Tk):
         self.cmb_printer.grid(row=6, column=1, sticky="ew", pady=(8, 0))
         pr_btns = ttk.Frame(f)
         pr_btns.grid(row=6, column=2, padx=(6, 0), pady=(8, 0))
-        ttk.Button(pr_btns, text="Standard speichern", command=self._save_default_printer).pack(side="left", padx=(0, 4))
-        ttk.Button(pr_btns, text="↻", width=3, command=self._refresh_printer_choices).pack(side="left")
+        self._make_btn(pr_btns, "Standard speichern", self._save_default_printer, palette="blue", width=142, height=28).pack(
+            side="left", padx=(0, 4)
+        )
+        self._make_btn(pr_btns, "↻", self._refresh_printer_choices, palette="blue", width=38, height=28).pack(
+            side="left"
+        )
 
         opts = ttk.Frame(f)
         opts.grid(row=7, column=0, columnspan=3, sticky="w", pady=(10, 0))
@@ -1831,8 +2097,12 @@ class DokuDingsApp(tk.Tk):
 
         btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
         btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="Nur für diesen Lauf übernehmen", command=apply).pack(side=tk.RIGHT)
+        self._make_btn(btns, "Abbrechen", dlg.destroy, palette="blue", width=110, height=30).pack(
+            side="right", padx=(6, 0)
+        )
+        self._make_btn(btns, "Nur für diesen Lauf übernehmen", apply, palette="primary", width=215, height=30).pack(
+            side="right"
+        )
 
     def _open_personal_address_dialog(self) -> None:
         prof = self._get_personal_profile_data()
@@ -1883,9 +2153,15 @@ class DokuDingsApp(tk.Tk):
 
         btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
         btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="Speichern", command=lambda: save_personal(False)).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="Speichern & als Standard", command=lambda: save_personal(True)).pack(side=tk.RIGHT)
+        self._make_btn(btns, "Abbrechen", dlg.destroy, palette="blue", width=105, height=30).pack(
+            side="right", padx=(6, 0)
+        )
+        self._make_btn(btns, "Speichern", lambda: save_personal(False), palette="blue", width=105, height=30).pack(
+            side="right", padx=(6, 0)
+        )
+        self._make_btn(
+            btns, "Speichern & als Standard", lambda: save_personal(True), palette="primary", width=185, height=30
+        ).pack(side="right")
 
     def _open_profile_manager(self) -> None:
         if not self.data_db_path or not self.data_db_path.exists():
@@ -2058,10 +2334,12 @@ class DokuDingsApp(tk.Tk):
 
         btns = ttk.Frame(frm)
         btns.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Button(btns, text="Neu", command=clear_fields).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Speichern", command=save_prof).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Löschen", command=delete_prof).pack(side="left")
-        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side="right")
+        self._make_btn(btns, "Neu", clear_fields, palette="blue", width=85, height=28).pack(side="left", padx=(0, 6))
+        self._make_btn(btns, "Speichern", save_prof, palette="primary", width=110, height=28).pack(
+            side="left", padx=(0, 6)
+        )
+        self._make_btn(btns, "Löschen", delete_prof, palette="red", width=95, height=28).pack(side="left")
+        self._make_btn(btns, "Schließen", dlg.destroy, palette="blue", width=105, height=28).pack(side="right")
 
     def _resolve_mail_template_path(self) -> Path:
         custom = self.v_mail_tpl_path.get().strip() if hasattr(self, "v_mail_tpl_path") else ""
@@ -2148,7 +2426,9 @@ class DokuDingsApp(tk.Tk):
         ttk.Entry(db_box, textvariable=self.db_path_var, state="readonly").grid(
             row=0, column=1, sticky="ew", padx=(0, 6)
         )
-        ttk.Button(db_box, text="data.db wählen…", command=self._choose_data_db).grid(row=0, column=2)
+        self._make_btn(db_box, "data.db wählen…", self._choose_data_db, palette="blue", width=136, height=28).grid(
+            row=0, column=2
+        )
 
         self.readonly_var = tk.BooleanVar(value=self.data_db_readonly)
         ttk.Checkbutton(
@@ -2173,22 +2453,30 @@ class DokuDingsApp(tk.Tk):
         ttk.Entry(db_box, textvariable=self.me_db_path_var, state="readonly").grid(
             row=2, column=1, sticky="ew", padx=(0, 6), pady=(8, 0)
         )
-        ttk.Button(db_box, text="me.db wählen…", command=self._choose_me_db).grid(row=2, column=2, pady=(8, 0))
+        self._make_btn(db_box, "me.db wählen…", self._choose_me_db, palette="blue", width=136, height=28).grid(
+            row=2, column=2, pady=(8, 0)
+        )
 
         ops_box = ttk.Frame(db_box)
         ops_box.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Button(ops_box, text="Team-Profile (data.db)…", command=self._open_profile_manager).pack(
+        self._make_btn(ops_box, "Team-Profile (data.db)…", self._open_profile_manager, palette="red", width=165, height=28).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(ops_box, text="Eigene Absenderzeile (me.db)…", command=self._open_personal_address_dialog).pack(
+        self._make_btn(
+            ops_box, "Eigene Absenderzeile (me.db)…", self._open_personal_address_dialog, palette="blue", width=205, height=28
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(ops_box, "DB-Backup erstellen", self._create_db_backup, palette="blue", width=142, height=28).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(ops_box, text="DB-Backup erstellen", command=self._create_db_backup).pack(side="left", padx=(0, 6))
-        ttk.Button(ops_box, text="Backup wiederherstellen…", command=self._restore_db_backup).pack(
+        self._make_btn(
+            ops_box, "Backup wiederherstellen…", self._restore_db_backup, palette="blue", width=178, height=28
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(ops_box, "Umgebung prüfen", self._run_env_check, palette="blue", width=132, height=28).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(ops_box, text="Umgebung prüfen", command=self._run_env_check).pack(side="left", padx=(0, 6))
-        ttk.Button(ops_box, text="ⓘ Info", command=self._show_info_dialog).pack(side="left", padx=(0, 6))
+        self._make_btn(ops_box, "ⓘ Info", self._show_info_dialog, palette="blue", width=74, height=28).pack(
+            side="left", padx=(0, 6)
+        )
 
         self.lbl_paths_info = ttk.Label(
             ops_box,
@@ -2238,13 +2526,15 @@ class DokuDingsApp(tk.Tk):
             entry.grid(row=idx, column=1, sticky="ew", pady=2)
             entry.bind("<KeyRelease>", lambda _e: self._mark_dirty())
             if "Standardordner" in label:
-                ttk.Button(f, text="…", width=4, command=lambda v=var: self._browse_dir_into(v)).grid(
+                self._make_btn(f, "…", lambda v=var: self._browse_dir_into(v), palette="blue", width=44, height=26).grid(
                     row=idx, column=2, padx=(6, 0)
                 )
             elif "Word-Vorlage" in label:
-                ttk.Button(f, text="…", width=4, command=self._choose_template).grid(row=idx, column=2, padx=(6, 0))
+                self._make_btn(f, "…", self._choose_template, palette="blue", width=44, height=26).grid(
+                    row=idx, column=2, padx=(6, 0)
+                )
             elif "Mailvorlage" in label:
-                ttk.Button(f, text="…", width=4, command=self._choose_mail_template).grid(
+                self._make_btn(f, "…", self._choose_mail_template, palette="blue", width=44, height=26).grid(
                     row=idx, column=2, padx=(6, 0)
                 )
 
@@ -2254,7 +2544,9 @@ class DokuDingsApp(tk.Tk):
 
         ttk.Label(media_box, text="Unterschrift:").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Entry(media_box, textvariable=self.v_sign_rel, state="readonly").grid(row=0, column=1, sticky="ew", padx=(0, 6))
-        ttk.Button(media_box, text="Bild hochladen…", command=self._upload_signature).grid(row=0, column=2)
+        self._make_btn(media_box, "Bild hochladen…", self._upload_signature, palette="blue", width=136, height=28).grid(
+            row=0, column=2
+        )
 
         ttk.Checkbutton(
             media_box,
@@ -2275,8 +2567,10 @@ class DokuDingsApp(tk.Tk):
 
         logo_btns = ttk.Frame(media_box)
         logo_btns.grid(row=2, column=2, pady=(6, 0))
-        ttk.Button(logo_btns, text="Logo hinzufügen…", command=self._upload_logo).pack(side="left", padx=(0, 4))
-        ttk.Button(logo_btns, text="Leeren", command=self._clear_logo).pack(side="left")
+        self._make_btn(logo_btns, "Logo hinzufügen…", self._upload_logo, palette="blue", width=132, height=28).pack(
+            side="left", padx=(0, 4)
+        )
+        self._make_btn(logo_btns, "Leeren", self._clear_logo, palette="red", width=78, height=28).pack(side="left")
 
         prev_row = ttk.Frame(media_box)
         prev_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
@@ -2883,8 +3177,10 @@ class DokuDingsApp(tk.Tk):
 
         btns = ttk.Frame(frm)
         btns.grid(row=2, column=0, sticky="e", pady=(12, 0))
-        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="Übernehmen & starten", command=accept).pack(side="right")
+        self._make_btn(btns, "Abbrechen", dlg.destroy, palette="blue", width=105, height=30).pack(
+            side="right", padx=(6, 0)
+        )
+        self._make_btn(btns, "Übernehmen & starten", accept, palette="primary", width=165, height=30).pack(side="right")
 
         dlg.bind("<Return>", accept)
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
