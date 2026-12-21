@@ -3,3 +3,4 @@ pillow
 numpy
 openpyxl
 pywin32
+pypdf
