@@ -1112,44 +1112,88 @@ class WordEngine:
                 except Exception:
                     pass
 
-    def _print_pdf_via_word(self, pdf_path: Path, printer_name: str | None) -> bool:
-        """Öffnet ein PDF lautlos in Word, passt die Orientierung an und druckt es ohne Dialog."""
-        if self.word is None or not pdf_path or not pdf_path.exists():
-            return False
-        pdf_doc = None
-        try:
-            pdf_doc = _com_retry(
-                self.word.Documents.Open,
-                FileName=str(pdf_path),
-                ConfirmConversions=False,
-                ReadOnly=True,
-                AddToRecentFiles=False,
-                NoEncodingDialog=True,
-            )
-            try:
-                for s_idx in range(1, pdf_doc.Sections.Count + 1):
-                    ps = pdf_doc.Sections(s_idx).PageSetup
-                    if ps.PageWidth > ps.PageHeight:
-                        ps.Orientation = 1  # wdOrientLandscape
-                    else:
-                        ps.Orientation = 0  # wdOrientPortrait
-            except Exception:
-                pass
+    @staticmethod
+    def _find_sumatra_pdf() -> Path | None:
+        base_dirs: list[Path] = []
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            base_dirs.append(exe_dir)
+            base_dirs.append(exe_dir / "tools")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            mp = Path(meipass)
+            base_dirs.append(mp)
+            base_dirs.append(mp / "tools")
+            base_dirs.append(mp.parent / "tools")
+        here = Path(__file__).resolve().parent
+        base_dirs.extend([here, here / "tools"])
 
-            self._print_with_fallback(pdf_doc, printer_name)
-            write_log("INFO", f"PDF lautlos über Word gedruckt: {pdf_path.name} -> {printer_name or 'System'}")
+        seen: set[str] = set()
+        for d in base_dirs:
+            try:
+                key = str(d.resolve())
+            except Exception:
+                key = str(d)
+            if key in seen:
+                continue
+            seen.add(key)
+            for name in ("SumatraPDF.exe", "SumatraPDF-prerelease.exe"):
+                candidate = d / name
+                if candidate.exists() and candidate.is_file():
+                    return candidate
+
+        install_candidates = [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "SumatraPDF" / "SumatraPDF.exe",
+            Path(os.environ.get("ProgramFiles", "")) / "SumatraPDF" / "SumatraPDF.exe",
+            Path(os.environ.get("ProgramFiles(x86)", "")) / "SumatraPDF" / "SumatraPDF.exe",
+        ]
+        for c in install_candidates:
+            if c.exists() and c.is_file():
+                return c
+
+        found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
+        return Path(found) if found else None
+
+    def _print_pdf_via_sumatra(self, pdf_path: Path, printer_name: str | None) -> bool:
+        """Druckt ein PDF layouttreu und lautlos über eine mitgelieferte/installierte SumatraPDF.exe."""
+        if not pdf_path or not pdf_path.exists():
+            return False
+        sumatra = self._find_sumatra_pdf()
+        if sumatra is None:
+            write_log(
+                "WARN",
+                f"SumatraPDF.exe nicht gefunden – PDF-Anhang '{pdf_path.name}' wurde nicht gedruckt.",
+            )
+            return False
+
+        cmd = (
+            [str(sumatra), "-print-to", printer_name, "-print-settings", "fit", "-silent", str(pdf_path)]
+            if printer_name
+            else [str(sumatra), "-print-to-default", "-print-settings", "fit", "-silent", str(pdf_path)]
+        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0:
+                write_log(
+                    "WARN",
+                    f"SumatraPDF ExitCode={proc.returncode} bei '{pdf_path.name}': {(proc.stderr or '').strip()}",
+                )
+                return False
+            write_log(
+                "INFO",
+                f"PDF-Anhang gedruckt (SumatraPDF): {pdf_path.name} -> {printer_name or 'System'}",
+            )
             return True
         except Exception as exc:
-            write_log("WARN", f"PDF-Druck über Word fehlgeschlagen ({pdf_path.name}): {exc}")
+            write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
             return False
-        finally:
-            if pdf_doc is not None:
-                try:
-                    pdf_doc.Close(SaveChanges=0)
-                except Exception:
-                    pass
-                del pdf_doc
-                gc.collect()
 
     def generate_letter(
         self,
@@ -1231,11 +1275,8 @@ class WordEngine:
                 self._print_with_fallback(doc, printer_name)
                 if print_attachments and deferred_pdfs:
                     for att_pdf in deferred_pdfs:
-                        if not self._print_pdf_via_word(att_pdf, printer_name):
-                            write_log(
-                                "WARN",
-                                f"PDF-Anhang konnte nicht über Word gedruckt werden: {att_pdf.name}",
-                            )
+                        self._print_pdf_via_sumatra(att_pdf, printer_name)
+                        time.sleep(0.5)
         finally:
             try:
                 doc.Close(SaveChanges=0)
