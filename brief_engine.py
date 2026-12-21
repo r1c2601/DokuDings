@@ -326,42 +326,8 @@ def write_log(level: str, message: str, log_path: Path | None = None) -> None:
 
 
 def find_sumatra_pdf() -> Path | None:
-    base_dirs: list[Path] = []
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        base_dirs.extend([exe_dir, exe_dir / "tools"])
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        mp = Path(meipass)
-        base_dirs.extend([mp, mp / "tools", mp.parent / "tools"])
-    here = Path(__file__).resolve().parent
-    base_dirs.extend([here, here / "tools"])
-
-    seen: set[str] = set()
-    for d in base_dirs:
-        try:
-            key = str(d.resolve())
-        except Exception:
-            key = str(d)
-        if key in seen:
-            continue
-        seen.add(key)
-        for name in ("SumatraPDF.exe", "SumatraPDF-prerelease.exe"):
-            candidate = d / name
-            if candidate.exists() and candidate.is_file():
-                return candidate
-
-    install_candidates = [
-        Path(os.environ.get("LOCALAPPDATA", "")) / "SumatraPDF" / "SumatraPDF.exe",
-        Path(os.environ.get("ProgramFiles", "")) / "SumatraPDF" / "SumatraPDF.exe",
-        Path(os.environ.get("ProgramFiles(x86)", "")) / "SumatraPDF" / "SumatraPDF.exe",
-    ]
-    for c in install_candidates:
-        if c.exists() and c.is_file():
-            return c
-
-    found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
-    return Path(found) if found else None
+    """Im nativen Testmodus nicht benötigt – bleibt als Dummy für Kompatibilität."""
+    return None
 
 
 def print_existing_pdfs_in_batches(
@@ -372,14 +338,16 @@ def print_existing_pdfs_in_batches(
     stop_evt: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> None:
-    """Druckt bereits erzeugte, fertige PDFs in Blöcken (ohne Word oder PDF-Merge)."""
-    valid = [p for p in pdf_paths if p and p.exists()]
-    if not valid:
+    """Druckt fertige PDFs nativ über Windows ShellExecute (printto / print) ohne SumatraPDF."""
+    _ = sumatra_path
+    if not HAS_WIN32:
+        write_log("WARN", "pywin32 fehlt – nativer Windows-Druck nicht möglich.")
         return
 
-    resolved_sumatra = sumatra_path if (sumatra_path and sumatra_path.exists()) else find_sumatra_pdf()
-    if resolved_sumatra is None:
-        write_log("WARN", "SumatraPDF.exe nicht gefunden – Blockdruck übersprungen.")
+    import win32api  # type: ignore
+
+    valid = [p for p in pdf_paths if p and p.exists()]
+    if not valid:
         return
 
     size = max(1, int(batch_size))
@@ -387,53 +355,58 @@ def print_existing_pdfs_in_batches(
 
     for b_idx in range(total_batches):
         if stop_evt is not None and stop_evt.is_set():
-            write_log("INFO", f"Druckblock nach {b_idx}/{total_batches} Blöcken abgebrochen.")
+            write_log("INFO", f"Nativer Druckblock nach {b_idx}/{total_batches} Blöcken abgebrochen.")
             return
 
         chunk = valid[b_idx * size : (b_idx + 1) * size]
         if on_status:
-            on_status(f"Drucke Block {b_idx + 1}/{total_batches} ({len(chunk)} fertige PDFs) …")
+            on_status(f"Drucke nativ Block {b_idx + 1}/{total_batches} ({len(chunk)} PDFs) …")
 
         start_ns = time.perf_counter_ns()
         ok_count = 0
         for pdf_path in chunk:
             if stop_evt is not None and stop_evt.is_set():
                 break
-            cmd = (
-                [str(resolved_sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
-                if printer_name
-                else [str(resolved_sumatra), "-print-to-default", "-silent", str(pdf_path)]
-            )
             p_start_ns = time.perf_counter_ns()
             try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                p_ms = int((time.perf_counter_ns() - p_start_ns) / 1_000_000)
-                if proc.returncode == 0:
-                    ok_count += 1
-                    write_log(
-                        "INFO",
-                        f"PDF gedruckt (SumatraPDF, {p_ms} ms): {pdf_path.name} -> {printer_name or 'System'}",
+                if printer_name:
+                    win32api.ShellExecute(
+                        0,
+                        "printto",
+                        str(pdf_path),
+                        f'"{printer_name}"',
+                        ".",
+                        0,
                     )
                 else:
-                    write_log(
-                        "WARN",
-                        f"SumatraPDF ExitCode={proc.returncode} ({p_ms} ms) bei '{pdf_path.name}': {(proc.stderr or '').strip()}",
+                    win32api.ShellExecute(
+                        0,
+                        "print",
+                        str(pdf_path),
+                        None,
+                        ".",
+                        0,
                     )
+                p_ms = int((time.perf_counter_ns() - p_start_ns) / 1_000_000)
+                ok_count += 1
+                write_log(
+                    "INFO",
+                    f"PDF nativ übergeben (ShellExecute, {p_ms} ms): {pdf_path.name} -> {printer_name or 'System'}",
+                )
             except Exception as exc:
                 p_ms = int((time.perf_counter_ns() - p_start_ns) / 1_000_000)
-                write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}, {p_ms} ms): {exc}")
+                write_log(
+                    "WARN",
+                    f"Nativer Druck fehlgeschlagen ({pdf_path.name}, {p_ms} ms): {exc}",
+                )
+
+            if len(chunk) > 1:
+                time.sleep(0.5)
 
         duration_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
         write_log(
             "INFO",
-            f"Druckblock {b_idx + 1}/{total_batches} fertig: {ok_count}/{len(chunk)} PDFs in {duration_ms} ms.",
+            f"Nativer Druckblock {b_idx + 1}/{total_batches} fertig: {ok_count}/{len(chunk)} PDFs in {duration_ms} ms.",
         )
 
 
