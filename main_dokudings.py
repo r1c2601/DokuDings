@@ -167,6 +167,27 @@ class XPGlossSkinFactory:
             "border": (138, 52, 58),
             "fg": (62, 15, 19),
         },
+        "tab_blue": {
+            "top": (236, 248, 255),
+            "mid": (152, 205, 238),
+            "bot": (104, 170, 216),
+            "border": (56, 118, 168),
+            "fg": (10, 34, 58),
+        },
+        "tab_blue_sel": {
+            "top": (255, 255, 255),
+            "mid": (212, 236, 250),
+            "bot": (166, 212, 242),
+            "border": (35, 92, 142),
+            "fg": (7, 26, 46),
+        },
+        "tab_red": {
+            "top": (255, 238, 238),
+            "mid": (232, 154, 158),
+            "bot": (204, 108, 114),
+            "border": (146, 58, 64),
+            "fg": (62, 15, 19),
+        },
         "disabled": {
             "top": (236, 240, 244),
             "mid": (214, 220, 226),
@@ -229,13 +250,11 @@ class XPGlossSkinFactory:
             alpha = 245 if y < split_y else 235
             draw_g.line([(0, y), (w - 1, y)], fill=(col[0], col[1], col[2], alpha))
 
-        # Zarter oberer Glanzstreifen (XP-Reflex)
         gloss_h = max(2, int(h * 0.28))
         for y in range(gloss_h):
             alpha = int(78 * (1.0 - y / float(gloss_h)))
             draw_g.line([(2, y + 1), (w - 3, y + 1)], fill=(255, 255, 255, alpha))
 
-        # Maske mit ganz zart abgerundeten Ecken
         mask = Image.new("L", (w, h), 0)
         draw_m = ImageDraw.Draw(mask)
         draw_m.rounded_rectangle([0, 0, w - 1, h - 1], radius=r, fill=255)
@@ -244,7 +263,9 @@ class XPGlossSkinFactory:
         out.paste(grad, (0, 0), mask)
 
         draw_o = ImageDraw.Draw(out)
-        draw_o.rounded_rectangle([0, 0, w - 1, h - 1], radius=r, outline=(border[0], border[1], border[2], 255), width=1)
+        draw_o.rounded_rectangle(
+            [0, 0, w - 1, h - 1], radius=r, outline=(border[0], border[1], border[2], 255), width=1
+        )
 
         photo = ImageTk.PhotoImage(out)
         self._cache[key] = photo
@@ -385,8 +406,8 @@ class DokuDingsApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"DokuDings {APP_VERSION}")
-        self.geometry("1260x840")
-        self.minsize(1020, 680)
+        self.geometry("1280x900")
+        self.minsize(1060, 760)
 
         self.ico_file = resource_path(ICO_ICON_FILENAME)
         if self.ico_file.exists():
@@ -449,6 +470,7 @@ class DokuDingsApp(tk.Tk):
         self._stop_event = threading.Event()
         self._job_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.xp_skins = XPGlossSkinFactory()
+        self._tab_imgs: dict[str, ImageTk.PhotoImage] = {}
 
         self._setup_styles()
         self._build_ui()
@@ -471,17 +493,15 @@ class DokuDingsApp(tk.Tk):
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self)
-        for theme in ("clam", "vista", "xpnative"):
-            if theme in style.theme_names():
-                try:
-                    style.theme_use(theme)
-                    break
-                except tk.TclError:
-                    continue
+        # 'clam' erlaubt eigene Tab-Images & Farben am zuverlässigsten
+        if "clam" in style.theme_names():
+            try:
+                style.theme_use("clam")
+            except tk.TclError:
+                pass
 
         bg_main = "#f4f7f9"
         water_blue = "#cfe8f7"
-        water_blue_hover = "#b4dbf3"
 
         self.configure(bg=bg_main)
         style.configure(".", font=("Segoe UI", 10))
@@ -497,27 +517,52 @@ class DokuDingsApp(tk.Tk):
         style.configure("TCheckbutton", background=bg_main, foreground="#16202a")
         style.configure("TRadiobutton", background=bg_main, foreground="#16202a")
 
-        style.configure("TNotebook", background=bg_main, borderwidth=0)
+        style.configure("TNotebook", background=bg_main, borderwidth=0, tabmargins=(2, 2, 2, 0))
         style.configure(
             "TNotebook.Tab",
             background=water_blue,
             foreground="#0f2942",
-            padding=(14, 7),
+            padding=(12, 6),
             font=("Segoe UI", 10, "bold"),
         )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", "#ffffff"), ("active", water_blue_hover)],
+            background=[("selected", "#ffffff"), ("active", "#b4dbf3")],
             foreground=[("selected", "#082032"), ("active", "#082032")],
         )
 
-        style.configure("Treeview", rowheight=24, font=("Segoe UI", 9))
+        style.configure("Treeview", rowheight=22, font=("Segoe UI", 9))
         style.configure(
             "Treeview.Heading",
             background=water_blue,
             foreground="#0f2942",
             font=("Segoe UI", 9, "bold"),
         )
+
+    def _apply_xp_tab_skins(self) -> None:
+        """Legt XP-Glanz-Bilder auf die Reiter (Blau für Standard, Rot für Stammdaten & Preise)."""
+        try:
+            n_tabs = self.notebook.index("end")
+            if n_tabs < 5:
+                return
+            sel_idx = self.notebook.index(self.notebook.select())
+            for i in range(n_tabs):
+                is_stamm = i == n_tabs - 1
+                is_sel = i == sel_idx
+                if is_stamm:
+                    pal = "tab_red"
+                    st = "hover" if is_sel else "normal"
+                else:
+                    pal = "tab_blue_sel" if is_sel else "tab_blue"
+                    st = "normal"
+                img = self.xp_skins.get_photo(pal, st, 185, 32, radius=3)
+                self._tab_imgs[f"tab_{i}"] = img
+                try:
+                    self.notebook.tab(i, image=img, compound="image")
+                except tk.TclError:
+                    pass
+        except Exception:
+            pass
 
     def _silent_pdf_assoc_check(self) -> None:
         ok, info = get_pdf_print_association()
@@ -667,8 +712,14 @@ class DokuDingsApp(tk.Tk):
         )
 
     def _build_ui(self) -> None:
+        # Footer zuerst packen, damit er immer sichtbar bleibt
+        add_footer(self)
+
+        bottom = ttk.Frame(self, padding=(10, 4, 10, 4))
+        bottom.pack(side=tk.BOTTOM, fill=tk.X)
+
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
+        self.notebook.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
 
         self.tab_einzel = ttk.Frame(self.notebook, padding=10)
         self.tab_serie = ttk.Frame(self.notebook, padding=10)
@@ -676,12 +727,11 @@ class DokuDingsApp(tk.Tk):
         self.tab_cfg = ttk.Frame(self.notebook, padding=10)
         self.tab_stamm = tk.Frame(self.notebook, bg="#f9e6e6", padx=4, pady=4)
 
-        # Stammdaten & Preise ganz nach rechts
         self.notebook.add(self.tab_einzel, text="Brieftext")
         self.notebook.add(self.tab_serie, text="Serienbrief")
         self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
         self.notebook.add(self.tab_cfg, text="Profil, Pfade & Logos")
-        self.notebook.add(self.tab_stamm, text="  Stammdaten & Preise  ")
+        self.notebook.add(self.tab_stamm, text="Stammdaten & Preise")
 
         self._build_tab_einzel()
         self._build_tab_serie()
@@ -716,9 +766,7 @@ class DokuDingsApp(tk.Tk):
         self.stamm_view.pack(fill=tk.BOTH, expand=True)
 
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
-
-        bottom = ttk.Frame(self, padding=(10, 4, 10, 2))
-        bottom.pack(fill=tk.X)
+        self.after(60, self._apply_xp_tab_skins)
 
         status_box = ttk.Frame(bottom)
         status_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
@@ -757,7 +805,6 @@ class DokuDingsApp(tk.Tk):
         )
         self.btn_run.pack(side=tk.RIGHT)
 
-        add_footer(self)
         self._sync_footer_actions()
 
     def _on_groups_changed_from_stamm(self) -> None:
@@ -766,6 +813,7 @@ class DokuDingsApp(tk.Tk):
             self._load_records_from_db(preserve_selection=True)
 
     def _on_tab_changed(self) -> None:
+        self._apply_xp_tab_skins()
         self._sync_footer_actions()
         current_tab = self.notebook.select()
         if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
@@ -1420,7 +1468,7 @@ class DokuDingsApp(tk.Tk):
         tree_wrap.columnconfigure(0, weight=1)
         tree_wrap.rowconfigure(0, weight=1)
 
-        self.tree = ttk.Treeview(tree_wrap, show="tree headings", height=12)
+        self.tree = ttk.Treeview(tree_wrap, show="tree headings", height=10)
         self.tree.heading("#0", text="Aktiv")
         self.tree.column("#0", width=62, minwidth=62, stretch=False, anchor="center")
         self.tree.grid(row=0, column=0, sticky="nsew")
