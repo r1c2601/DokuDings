@@ -9,12 +9,13 @@ import tkinter as tk
 import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageTk
 
 from brief_engine import (
     DEFAULT_LOGO_HEIGHT_PT,
+    HAS_WIN32,
     ICO_ICON_FILENAME,
     MAIL_TEMPLATE_FILENAME,
     WordEngine,
@@ -25,12 +26,14 @@ from brief_engine import (
     format_percent,
     list_physical_printers,
     pick_value,
+    pythoncom,
     read_records,
     read_text_from_file,
     resolve_logo_path,
     resource_path,
     sanitize_filename,
     send_outlook_template_mail,
+    win32com,
     write_log,
 )
 from db_core import (
@@ -87,6 +90,52 @@ DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
 ]
 
 DEFAULT_PLACEHOLDERS = [code for code, _ in DEFAULT_PLACEHOLDER_ITEMS]
+
+
+class _HoverTooltip:
+    """Einfacher Mouseover-Tooltip für dynamischen Pfad-Status."""
+
+    def __init__(self, widget: tk.Widget, text_provider: Callable[[], str]) -> None:
+        self.widget = widget
+        self.text_provider = text_provider
+        self._tip_win: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _show(self, _event=None) -> None:
+        if self._tip_win is not None:
+            return
+        text = (self.text_provider() or "").strip()
+        if not text:
+            return
+        x = self.widget.winfo_rootx() + 18
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        win = tk.Toplevel(self.widget)
+        win.wm_overrideredirect(True)
+        win.wm_geometry(f"+{x}+{y}")
+        lbl = tk.Label(
+            win,
+            text=text,
+            justify=tk.LEFT,
+            background="#ffffe0",
+            foreground="#111111",
+            relief=tk.SOLID,
+            borderwidth=1,
+            padx=8,
+            pady=6,
+            font=("Segoe UI", 9),
+        )
+        lbl.pack()
+        self._tip_win = win
+
+    def _hide(self, _event=None) -> None:
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except Exception:
+                pass
+            self._tip_win = None
 
 
 class DokuDingsApp(tk.Tk):
@@ -162,6 +211,7 @@ class DokuDingsApp(tk.Tk):
         self._reload_profiles()
         self._reload_textbausteine()
         self._init_source_mode()
+        self._refresh_backup_status()
 
         self.after(100, self._poll_job_queue)
         self.bind("<F4>", lambda _e: self._on_exit())
@@ -341,6 +391,9 @@ class DokuDingsApp(tk.Tk):
             self._refresh_mail_tpl_hint()
             self._reload_profiles()
             self._refresh_printer_choices()
+        elif current_tab == str(self.tab_cfg):
+            self._refresh_logo_choices()
+            self._refresh_backup_status()
 
     def _sync_footer_actions(self) -> None:
         current_tab = self.notebook.select()
@@ -1731,7 +1784,6 @@ class DokuDingsApp(tk.Tk):
                 messagebox.showwarning("Hinweis", "Bitte einen Profilnamen eingeben.", parent=dlg)
                 return
 
-            # Dublettenprüfung für identische Absenderzeile unter anderem Namen
             norm_abs = self._normalize_text_for_dup_check(abs_line)
             if norm_abs:
                 for existing in cache:
@@ -1933,7 +1985,22 @@ class DokuDingsApp(tk.Tk):
             side="left", padx=(0, 6)
         )
         ttk.Button(ops_box, text="Umgebung prüfen", command=self._run_env_check).pack(side="left", padx=(0, 6))
-        ttk.Button(ops_box, text="ⓘ Info", command=self._show_info_dialog).pack(side="left")
+        ttk.Button(ops_box, text="ⓘ Info", command=self._show_info_dialog).pack(side="left", padx=(0, 6))
+
+        self.lbl_paths_info = ttk.Label(
+            ops_box,
+            text="ℹ Pfade",
+            foreground="#0b57d0",
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_paths_info.pack(side="left", padx=(4, 0))
+        _HoverTooltip(self.lbl_paths_info, self._build_paths_status_tooltip)
+
+        self.v_backup_status = tk.StringVar(value="Letztes Backup: noch keins vorhanden")
+        ttk.Label(db_box, textvariable=self.v_backup_status, foreground="#555555").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        )
 
         self.v_me_name = tk.StringVar()
         self.v_me_pos = tk.StringVar()
@@ -1946,6 +2013,7 @@ class DokuDingsApp(tk.Tk):
         self.v_tpl_path = tk.StringVar(value=str(self.tpl_path) if self.tpl_path else "")
         self.v_mail_tpl_path = tk.StringVar()
         self.v_sign_rel = tk.StringVar()
+        self.v_sign_enabled = tk.BooleanVar(value=True)
         self.v_logo_file = tk.StringVar()
         self.v_logo_height_pt = tk.IntVar(value=int(DEFAULT_LOGO_HEIGHT_PT))
 
@@ -1985,18 +2053,30 @@ class DokuDingsApp(tk.Tk):
         ttk.Entry(media_box, textvariable=self.v_sign_rel, state="readonly").grid(row=0, column=1, sticky="ew", padx=(0, 6))
         ttk.Button(media_box, text="Bild hochladen…", command=self._upload_signature).grid(row=0, column=2)
 
-        ttk.Label(media_box, text="Logo-Datei:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
-        self.cmb_logo = ttk.Combobox(media_box, textvariable=self.v_logo_file, state="readonly")
-        self.cmb_logo.grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=(6, 0))
+        ttk.Checkbutton(
+            media_box,
+            text="Unterschrift in Brief & Mail einsetzen (wenn Haken aus, wird [bm_Unterschrift] leer entfernt)",
+            variable=self.v_sign_enabled,
+            command=self._mark_dirty,
+        ).grid(row=1, column=1, columnspan=2, sticky="w", pady=(4, 0))
+
+        ttk.Label(media_box, text="Logo-Datei:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        self.cmb_logo = ttk.Combobox(
+            media_box,
+            textvariable=self.v_logo_file,
+            state="readonly",
+            postcommand=self._refresh_logo_choices,
+        )
+        self.cmb_logo.grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=(6, 0))
         self.cmb_logo.bind("<<ComboboxSelected>>", lambda _e: self._on_logo_combo_changed())
 
         logo_btns = ttk.Frame(media_box)
-        logo_btns.grid(row=1, column=2, pady=(6, 0))
+        logo_btns.grid(row=2, column=2, pady=(6, 0))
         ttk.Button(logo_btns, text="Logo hinzufügen…", command=self._upload_logo).pack(side="left", padx=(0, 4))
         ttk.Button(logo_btns, text="Leeren", command=self._clear_logo).pack(side="left")
 
         prev_row = ttk.Frame(media_box)
-        prev_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        prev_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.sign_preview_lbl = ttk.Label(prev_row, text="(Keine Unterschrift)", relief=tk.GROOVE)
         self.sign_preview_lbl.pack(side="left", padx=(0, 12), ipadx=8, ipady=6)
 
@@ -2029,6 +2109,46 @@ class DokuDingsApp(tk.Tk):
             row=14, column=0, columnspan=3, sticky="w"
         )
 
+    def _build_paths_status_tooltip(self) -> str:
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        tpl_path = Path(self.v_tpl_path.get().strip()) if self.v_tpl_path.get().strip() else self.tpl_path
+        oft_path = self._resolve_mail_template_path()
+        log_path = get_log_path()
+
+        def fmt_item(label: str, path: Path | None) -> str:
+            if path is None:
+                return f"• {label}: [nicht gesetzt]"
+            status = "OK (erreichbar)" if path.exists() else "FEHLT"
+            return f"• {label}: [{status}]\n  {path}"
+
+        lines = [
+            fmt_item("me.db", self.me_db_path),
+            fmt_item("data.db", self.data_db_path),
+            fmt_item("Word-Vorlage (.docm)", tpl_path),
+            fmt_item("Outlook-Vorlage (.oft)", oft_path),
+            fmt_item("Logo-Ordner (company_images/)", logo_dir),
+            fmt_item("Log-Datei (pc.log)", log_path),
+        ]
+        return "\n".join(lines)
+
+    def _refresh_backup_status(self) -> None:
+        if not hasattr(self, "v_backup_status"):
+            return
+        candidates: list[Path] = []
+        me_bdir = self.me_db_path.parent / "backups"
+        if me_bdir.exists():
+            candidates.extend(me_bdir.glob("*_backup_*.db"))
+        if self.data_db_path and self.data_db_path.exists():
+            data_bdir = self.data_db_path.parent / "backups"
+            if data_bdir.exists():
+                candidates.extend(data_bdir.glob("*_backup_*.db"))
+        if not candidates:
+            self.v_backup_status.set("Letztes Backup: noch keins vorhanden")
+            return
+        newest = max(candidates, key=lambda p: p.stat().st_mtime)
+        ts = datetime.datetime.fromtimestamp(newest.stat().st_mtime).strftime("%d.%m.%Y %H:%M")
+        self.v_backup_status.set(f"Letztes Backup am {ts} ({newest.name})")
+
     def _on_logo_height_changed(self) -> None:
         self._refresh_logo_preview()
         self._mark_dirty()
@@ -2043,6 +2163,8 @@ class DokuDingsApp(tk.Tk):
         self.cmb_logo["values"] = files
         cur = self.v_logo_file.get().strip()
         if cur and cur not in files and files:
+            self.v_logo_file.set(files[0])
+        elif not cur and files:
             self.v_logo_file.set(files[0])
         self._refresh_logo_preview()
 
@@ -2110,6 +2232,7 @@ class DokuDingsApp(tk.Tk):
             if self.data_db_path and self.data_db_path.exists():
                 b_data = backup_sqlite_db(self.data_db_path)
                 created.append(b_data.name)
+            self._refresh_backup_status()
             msg = "Backup erstellt: " + ", ".join(created)
             self.status_var_set(msg)
             messagebox.showinfo("Backup fertig", msg, parent=self)
@@ -2140,20 +2263,50 @@ class DokuDingsApp(tk.Tk):
         self._refresh_printer_choices()
         self._reload_profiles()
         self._reload_textbausteine()
+        self._refresh_backup_status()
         self.stamm_view.reload_data()
         messagebox.showinfo("Erledigt", f"{target.name} wurde wiederhergestellt.", parent=self)
+
+    @staticmethod
+    def _check_com_app(prog_id: str) -> str:
+        if not HAS_WIN32 or win32com is None or pythoncom is None:
+            return "FEHLT (pywin32 nicht installiert)"
+        initialized = False
+        try:
+            pythoncom.CoInitialize()
+            initialized = True
+            app = win32com.client.DispatchEx(prog_id)
+            version = str(getattr(app, "Version", "") or "").strip()
+            if prog_id == "Word.Application":
+                try:
+                    app.Quit(SaveChanges=0)
+                except Exception:
+                    pass
+            return f"OK ({version})" if version else "OK"
+        except Exception as exc:
+            return f"FEHLER ({exc})"
+        finally:
+            if initialized:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
 
     def _run_env_check(self) -> None:
         logo_dir = resolve_company_images_dir(self.data_db_path)
         tpl_ok = bool(self.tpl_path and self.tpl_path.exists())
         oft_ok = self._resolve_mail_template_path().exists()
         data_ok = bool(self.data_db_path and self.data_db_path.exists())
+        word_status = self._check_com_app("Word.Application")
+        outlook_status = self._check_com_app("Outlook.Application")
         lines = [
             f"me.db: {'OK' if self.me_db_path.exists() else 'FEHLT'} ({self.me_db_path})",
             f"data.db: {'OK' if data_ok else 'NICHT VERBUNDEN'} ({self.data_db_path or '-'})",
             f"company_images/: {'OK' if logo_dir.exists() else 'FEHLT'} ({logo_dir})",
             f"Word-Vorlage: {'OK' if tpl_ok else 'FEHLT'} ({self.tpl_path or '-'})",
             f"Mailvorlage (.oft): {'OK' if oft_ok else 'FEHLT'} ({self._resolve_mail_template_path()})",
+            f"Word-COM: {word_status}",
+            f"Outlook-COM: {outlook_status}",
         ]
         messagebox.showinfo("Umgebungs-Check", "\n".join(lines), parent=self)
 
@@ -2178,7 +2331,12 @@ class DokuDingsApp(tk.Tk):
             sample = self.v_firma.get().strip() or self.v_person.get().strip() or "Einzelbrief"
 
         logo = self._resolve_active_logo_path()
-        sig = self._resolve_signature_path()
+        sig = self._resolve_signature_path() if self.v_sign_enabled.get() else None
+        sig_label = (
+            sig.name
+            if sig
+            else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
+        )
         betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
         printer_lbl = self._get_active_printer_name() or SYSTEM_DEFAULT_PRINTER_LABEL
         msg = (
@@ -2189,7 +2347,7 @@ class DokuDingsApp(tk.Tk):
             f"Drucker: {printer_lbl}\n"
             f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
             f"Logo: {logo.name if logo else '(keins)'} ({self._get_logo_height_pt():.0f} pt)\n"
-            f"Unterschrift: {sig.name if sig else '(keine)'}\n"
+            f"Unterschrift: {sig_label}\n"
             f"Anlagen: {len(self.attachments)}"
         )
         messagebox.showinfo("Dry-Run / Vorschau", msg, parent=self)
@@ -2273,6 +2431,7 @@ class DokuDingsApp(tk.Tk):
         self.v_active_me_info.set(f"Aktive me.db: {self.me_db_path}")
         self._refresh_mail_tpl_hint()
         self._refresh_logo_choices()
+        self._refresh_backup_status()
 
         if self.data_db_path:
             self.db_path_var.set(str(self.data_db_path))
@@ -2419,6 +2578,7 @@ class DokuDingsApp(tk.Tk):
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
         self.readonly_var.set(self.data_db_readonly)
 
+        self.v_sign_enabled.set(cfg.get("unterschrift_aktiv", "1") == "1")
         rel_sign = cfg.get("unterschrift_relpath", "")
         self.v_sign_rel.set(rel_sign)
         resolved_sign = self._resolve_signature_path()
@@ -2427,7 +2587,8 @@ class DokuDingsApp(tk.Tk):
         else:
             self.sign_preview_lbl.configure(text="(Keine Unterschrift)", image="")
 
-        self._refresh_logo_preview()
+        self._refresh_logo_choices()
+        self._refresh_backup_status()
 
         last_imp = cfg.get("last_import_file", "")
         if last_imp:
@@ -2464,6 +2625,7 @@ class DokuDingsApp(tk.Tk):
                 "center_anhang": "1" if self.v_center_anhang.get() else "0",
                 "last_import_file": self.v_import_file.get().strip(),
                 "unterschrift_relpath": self.v_sign_rel.get().strip(),
+                "unterschrift_aktiv": "1" if self.v_sign_enabled.get() else "0",
             }
         )
 
@@ -2576,7 +2738,7 @@ class DokuDingsApp(tk.Tk):
             return
 
         self._save_settings_from_ui()
-        signature_path = self._resolve_signature_path()
+        signature_path = self._resolve_signature_path() if self.v_sign_enabled.get() else None
         logo_path = self._resolve_active_logo_path()
         logo_height_pt = self._get_logo_height_pt()
         printer_name = self._get_active_printer_name() if self.v_out_print.get() else None
