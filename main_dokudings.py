@@ -1430,9 +1430,9 @@ class DokuDingsApp(tk.Tk):
             variable=self.v_center_anhang,
         ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
-        self.v_out_pdf = tk.BooleanVar(value=True)
+        # Alle drei Ausgabe-Haken nativ auf False
+        self.v_out_pdf = tk.BooleanVar(value=False)
         self.v_out_print = tk.BooleanVar(value=False)
-        self.v_print_attachments = tk.BooleanVar(value=False)
         self.v_out_mail = tk.BooleanVar(value=False)
         self.v_pdf_dir = tk.StringVar()
 
@@ -1457,13 +1457,10 @@ class DokuDingsApp(tk.Tk):
             side="left", padx=(0, 16)
         )
         ttk.Checkbutton(
-            opts, text="Direkt drucken", variable=self.v_out_print, command=self._sync_footer_actions
-        ).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(
             opts,
-            text="Anhang mit drucken",
-            variable=self.v_print_attachments,
-            command=self._mark_dirty,
+            text="Druck im Anschluss",
+            variable=self.v_out_print,
+            command=self._sync_footer_actions,
         ).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(
             opts,
@@ -1499,16 +1496,8 @@ class DokuDingsApp(tk.Tk):
     def _save_default_printer(self) -> None:
         choice = self.v_printer_choice.get().strip()
         to_save = "" if (not choice or choice == SYSTEM_DEFAULT_PRINTER_LABEL) else choice
-        self._save_me_settings(
-            {
-                "default_printer_name": to_save,
-                "print_attachments": "1" if self.v_print_attachments.get() else "0",
-            }
-        )
-        self.status_var_set(
-            f"Standarddrucker gespeichert: {to_save or SYSTEM_DEFAULT_PRINTER_LABEL} | "
-            f"Anhang mit drucken: {'an' if self.v_print_attachments.get() else 'aus'}"
-        )
+        self._save_me_settings({"default_printer_name": to_save})
+        self.status_var_set(f"Standarddrucker gespeichert: {to_save or SYSTEM_DEFAULT_PRINTER_LABEL}")
 
     def _get_active_printer_name(self) -> str | None:
         choice = self.v_printer_choice.get().strip()
@@ -1546,7 +1535,12 @@ class DokuDingsApp(tk.Tk):
 
         names = [p["profilname"] for p in self.profiles]
         personal = self._get_personal_profile_data()
-        if personal.get("absenderzeile") or personal.get("fuss_links") or personal.get("fuss_mitte") or personal.get("fuss_rechts"):
+        if (
+            personal.get("absenderzeile")
+            or personal.get("fuss_links")
+            or personal.get("fuss_mitte")
+            or personal.get("fuss_rechts")
+        ):
             names.append(PERSONAL_PROFILE_LABEL)
 
         self.cmb_profile["values"] = names
@@ -2359,8 +2353,9 @@ class DokuDingsApp(tk.Tk):
             f"Empfänger gesamt: {count}\n"
             f"Erstes Ziel: {sample}\n"
             f"Betreff: {betreff}\n"
+            f"Als PDF speichern: {'ja' if self.v_out_pdf.get() else 'nein'}\n"
+            f"Druck im Anschluss: {'ja' if self.v_out_print.get() else 'nein'}\n"
             f"Drucker: {printer_lbl}\n"
-            f"Anhang mit drucken: {'ja' if self.v_print_attachments.get() else 'nein'}\n"
             f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
             f"Logo: {logo.name if logo else '(keins)'} ({self._get_logo_height_pt():.0f} pt)\n"
             f"Unterschrift: {sig_label}\n"
@@ -2592,7 +2587,6 @@ class DokuDingsApp(tk.Tk):
             self.v_logo_height_pt.set(int(DEFAULT_LOGO_HEIGHT_PT))
         self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
-        self.v_print_attachments.set(cfg.get("print_attachments", "0") == "1")
         self.readonly_var.set(self.data_db_readonly)
 
         self.v_sign_enabled.set(cfg.get("unterschrift_aktiv", "1") == "1")
@@ -2640,7 +2634,6 @@ class DokuDingsApp(tk.Tk):
                 "default_printer_name": printer_val,
                 "num_anhang": "1" if self.v_num_anhang.get() else "0",
                 "center_anhang": "1" if self.v_center_anhang.get() else "0",
-                "print_attachments": "1" if self.v_print_attachments.get() else "0",
                 "last_import_file": self.v_import_file.get().strip(),
                 "unterschrift_relpath": self.v_sign_rel.get().strip(),
                 "unterschrift_aktiv": "1" if self.v_sign_enabled.get() else "0",
@@ -2724,12 +2717,32 @@ class DokuDingsApp(tk.Tk):
         if self._is_running:
             return
 
-        need_word = self.v_out_pdf.get() or self.v_out_print.get()
-        need_mail = self.v_out_mail.get()
-        if not need_word and not need_mail:
-            messagebox.showwarning("Keine Ausgabe", "Bitte PDF, Druck oder Outlook-Versand auswählen.", parent=self)
+        out_pdf = bool(self.v_out_pdf.get())
+        out_print = bool(self.v_out_print.get())
+        need_mail = bool(self.v_out_mail.get())
+
+        if not out_pdf and not out_print and not need_mail:
+            messagebox.showwarning(
+                "Keine Ausgabe",
+                "Bitte „Als PDF speichern“, „Druck im Anschluss“ oder Outlook-Versand auswählen.",
+                parent=self,
+            )
             return
 
+        pdf_dir = Path(self.v_pdf_dir.get().strip()) if self.v_pdf_dir.get().strip() else None
+        if out_print and not out_pdf:
+            messagebox.showwarning(
+                "PDF erforderlich",
+                "Für „Druck im Anschluss“ muss „Als PDF speichern“ aktiv sein, damit die frisch erzeugte PDF gedruckt werden kann.",
+                parent=self,
+            )
+            return
+
+        if out_pdf and pdf_dir is None:
+            messagebox.showwarning("Kein Zielordner", "Bitte einen PDF-Exportordner auswählen.", parent=self)
+            return
+
+        need_word = out_pdf or out_print
         if not self._prompt_missing_betreff():
             return
 
@@ -2739,11 +2752,6 @@ class DokuDingsApp(tk.Tk):
                 "Bitte im Tab „Profil, Pfade & Logos“ eine gültige vorlage.docm wählen.",
                 parent=self,
             )
-            return
-
-        pdf_dir = Path(self.v_pdf_dir.get().strip()) if self.v_pdf_dir.get().strip() else None
-        if self.v_out_pdf.get() and pdf_dir is None:
-            messagebox.showwarning("Kein Zielordner", "Bitte einen PDF-Exportordner auswählen.", parent=self)
             return
 
         mail_tpl_path = self._resolve_mail_template_path()
@@ -2759,8 +2767,7 @@ class DokuDingsApp(tk.Tk):
         signature_path = self._resolve_signature_path() if self.v_sign_enabled.get() else None
         logo_path = self._resolve_active_logo_path()
         logo_height_pt = self._get_logo_height_pt()
-        printer_name = self._get_active_printer_name() if self.v_out_print.get() else None
-        print_attachments = bool(self.v_out_print.get() and self.v_print_attachments.get())
+        printer_name = self._get_active_printer_name() if out_print else None
         prof = self._get_active_profile_data()
 
         body_text = self.txt_body.get("1.0", "end-1c").strip()
@@ -2842,9 +2849,8 @@ class DokuDingsApp(tk.Tk):
                 jobs,
                 self.tpl_path,
                 pdf_dir,
-                self.v_out_pdf.get(),
-                self.v_out_print.get(),
-                print_attachments,
+                out_pdf,
+                out_print,
                 printer_name,
                 need_mail,
                 mail_tpl_path,
@@ -2871,7 +2877,6 @@ class DokuDingsApp(tk.Tk):
         pdf_dir: Path | None,
         out_pdf: bool,
         out_print: bool,
-        print_attachments: bool,
         printer_name: str | None,
         need_mail: bool,
         mail_tpl_path: Path,
@@ -2911,8 +2916,7 @@ class DokuDingsApp(tk.Tk):
                             number_attachments=number_attachments,
                             center_attachments=center_attachments,
                             pdf_output=pdf_path,
-                            print_job=out_print,
-                            print_attachments=print_attachments,
+                            print_after_pdf=out_print,
                             printer_name=printer_name,
                             signature_path=signature_path,
                             logo_path=logo_path,
@@ -2935,7 +2939,8 @@ class DokuDingsApp(tk.Tk):
                     out_q.put(("progress", done_count))
                     write_log(
                         "INFO",
-                        f"Verarbeitet ({idx}/{len(jobs)}): {pdf_path or label} | Druck={printer_name or 'System'} (Anhang={print_attachments}) | Mail={need_mail}",
+                        f"Verarbeitet ({idx}/{len(jobs)}): {pdf_path or label} | "
+                        f"PDF={out_pdf} | Druck_im_Anschluss={out_print} ({printer_name or 'System'}) | Mail={need_mail}",
                     )
             finally:
                 if word_ctx is not None:
