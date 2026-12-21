@@ -1149,7 +1149,7 @@ class DokuDingsApp(tk.Tk):
             conn.close()
 
         self.column_filters.clear()
-        self.selected_indices = set(range(len(self.records)))
+        self.selected_indices = set()
         self.visible_indices = list(range(len(self.records)))
         cols = [c for c in (self.records[0].keys() if self.records else []) if c != "id"]
         self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
@@ -1157,7 +1157,7 @@ class DokuDingsApp(tk.Tk):
         self.v_filter_text.set("")
         self._populate_tree()
         self._update_rec_count_label()
-        self.status_var_set(f"Quelle: data.db ({len(self.records)} Kunden)")
+        self.status_var_set(f"Quelle: data.db ({len(self.records)} Kunden – alle unangehakt)")
 
     def _update_rec_count_label(self) -> None:
         if not self.records:
@@ -1338,7 +1338,7 @@ class DokuDingsApp(tk.Tk):
     def _load_records_from_path(self, file_path: Path, activate_serie: bool = True) -> None:
         self.records = read_records(file_path)
         self.column_filters.clear()
-        self.selected_indices = set(range(len(self.records)))
+        self.selected_indices = set()
         self.visible_indices = list(range(len(self.records)))
         cols = list(self.records[0].keys()) if self.records else []
         self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
@@ -1349,7 +1349,7 @@ class DokuDingsApp(tk.Tk):
             self.v_einzel_aktiv.set(False)
             self._on_einzel_toggle()
         self._update_rec_count_label()
-        write_log("INFO", f"{len(self.records)} Datensätze importiert aus {file_path}")
+        write_log("INFO", f"{len(self.records)} Datensätze importiert aus {file_path} (nativ unangehakt)")
 
     def _browse_import_file(self) -> None:
         init_dir = self.v_dir_import.get() or str(Path.home())
