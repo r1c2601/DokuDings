@@ -607,9 +607,9 @@ def send_outlook_template_mail(
 
         cur_subj = mail.Subject or ""
         if "[bm_Betreff]" in cur_subj:
-            mail.Subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip()
+            final_subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip() or resolved_subject
         else:
-            mail.Subject = resolved_subject
+            final_subject = resolved_subject
 
         html_body = mail.HTMLBody or ""
         text_body = mail.Body or ""
@@ -707,6 +707,8 @@ def send_outlook_template_mail(
             if att and att.exists():
                 mail.Attachments.Add(str(att))
 
+        mail.Subject = final_subject
+        write_log("INFO", f"Outlook-Mail wird gesendet an {mail.To} | Betreff='{mail.Subject}'")
         mail.Send()
     finally:
         mail = None
@@ -1119,37 +1121,108 @@ class WordEngine:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _find_sumatra_pdf() -> Path | None:
+        candidates = [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "SumatraPDF" / "SumatraPDF.exe",
+            Path(os.environ.get("ProgramFiles", "")) / "SumatraPDF" / "SumatraPDF.exe",
+            Path(os.environ.get("ProgramFiles(x86)", "")) / "SumatraPDF" / "SumatraPDF.exe",
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
+        return Path(found) if found else None
+
+    @staticmethod
+    def _find_acrobat() -> Path | None:
+        candidates = [
+            Path(os.environ.get("ProgramFiles", "")) / "Adobe" / "Acrobat DC" / "Acrobat" / "Acrobat.exe",
+            Path(os.environ.get("ProgramFiles(x86)", "")) / "Adobe" / "Acrobat Reader DC" / "Reader" / "AcroRd32.exe",
+            Path(os.environ.get("ProgramFiles", "")) / "Adobe" / "Acrobat Reader DC" / "Reader" / "AcroRd32.exe",
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
+
     def _print_pdf_attachments(self, pdf_files: list[Path], printer_name: str | None) -> None:
         valid_pdfs = [p for p in pdf_files if p and p.exists() and p.suffix.lower() == ".pdf"]
         if not valid_pdfs:
             return
-        if sys.platform != "win32" or not HAS_WIN32API or win32api is None:
-            write_log("WARN", "PDF-Anhang-Druck nur unter Windows mit pywin32/win32api unterstützt.")
+        if sys.platform != "win32":
+            write_log("WARN", "PDF-Anhang-Druck nur unter Windows unterstützt.")
             return
+
+        sumatra = self._find_sumatra_pdf()
+        acrobat = self._find_acrobat()
 
         for pdf_path in valid_pdfs:
             sent = False
-            if printer_name:
+
+            if HAS_WIN32API and win32api is not None:
+                if printer_name:
+                    try:
+                        rc = win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', ".", 0)
+                        if rc > 32:
+                            sent = True
+                            write_log("INFO", f"PDF-Anhang gedruckt (printto): {pdf_path.name} -> {printer_name}")
+                        else:
+                            write_log("WARN", f"printto für {pdf_path.name} lieferte Code {rc}.")
+                    except Exception as exc:
+                        write_log("WARN", f"printto für {pdf_path.name} fehlgeschlagen: {exc}")
+
+                if not sent:
+                    try:
+                        rc = win32api.ShellExecute(0, "print", str(pdf_path), None, ".", 0)
+                        if rc > 32:
+                            sent = True
+                            write_log("INFO", f"PDF-Anhang gedruckt (ShellExecute print): {pdf_path.name}")
+                        else:
+                            write_log("WARN", f"ShellExecute print für {pdf_path.name} lieferte Code {rc}.")
+                    except Exception as exc:
+                        write_log("WARN", f"ShellExecute print für {pdf_path.name} fehlgeschlagen: {exc}")
+
+            if not sent and sumatra is not None:
                 try:
-                    params = f'"{pdf_path}" "{printer_name}"'
-                    rc = win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', ".", 0)
-                    if rc > 32:
-                        sent = True
-                        write_log("INFO", f"PDF-Anhang an Drucker gesendet (printto): {pdf_path.name} -> {printer_name}")
-                    else:
-                        write_log("WARN", f"printto für {pdf_path.name} lieferte Code {rc} – versuche print.")
-                        _ = params
+                    cmd = (
+                        [str(sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
+                        if printer_name
+                        else [str(sumatra), "-print-to-default", "-silent", str(pdf_path)]
+                    )
+                    subprocess.run(cmd, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    sent = True
+                    write_log("INFO", f"PDF-Anhang gedruckt (SumatraPDF): {pdf_path.name}")
                 except Exception as exc:
-                    write_log("WARN", f"printto für {pdf_path.name} fehlgeschlagen: {exc}")
+                    write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
+
+            if not sent and acrobat is not None:
+                try:
+                    cmd = (
+                        [str(acrobat), "/t", str(pdf_path), printer_name]
+                        if printer_name
+                        else [str(acrobat), "/p", str(pdf_path)]
+                    )
+                    subprocess.run(cmd, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    sent = True
+                    write_log("INFO", f"PDF-Anhang gedruckt (Acrobat): {pdf_path.name}")
+                except Exception as exc:
+                    write_log("WARN", f"Acrobat-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
 
             if not sent:
                 try:
-                    rc = win32api.ShellExecute(0, "print", str(pdf_path), None, ".", 0)
-                    if rc > 32:
-                        sent = True
-                        write_log("INFO", f"PDF-Anhang an Standarddrucker gesendet (print): {pdf_path.name}")
-                    else:
-                        write_log("WARN", f"PDF-Anhang konnte nicht gedruckt werden ({pdf_path.name}), Code={rc}.")
+                    ps_cmd = (
+                        f"Start-Process -FilePath '{str(pdf_path).replace(chr(39), chr(39)*2)}' "
+                        "-Verb Print -WindowStyle Hidden"
+                    )
+                    subprocess.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                        timeout=25,
+                        check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    sent = True
+                    write_log("INFO", f"PDF-Anhang gedruckt (Start-Process): {pdf_path.name}")
                 except Exception as exc:
                     write_log("WARN", f"PDF-Anhang-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
 
