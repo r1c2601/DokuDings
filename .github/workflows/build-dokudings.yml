@@ -70,6 +70,7 @@ jobs:
             --name "DokuDings" `
             --hidden-import "PIL._tkinter_finder" `
             --hidden-import "win32com.client" `
+            --hidden-import "pypdf" `
             --exclude-module "matplotlib" `
             --exclude-module "scipy" `
             --exclude-module "pandas" `
