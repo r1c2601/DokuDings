@@ -83,6 +83,80 @@ def _read_image_cached(path: Path) -> bytes:
     return data
 
 
+def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
+    """Hängt PDF-Anlagen verlustfrei an main_pdf an (pypdf/PyPDF2 oder fitz)."""
+    valid_pdfs = [p for p in pdf_attachments if p and p.exists() and p.suffix.lower() == ".pdf"]
+    if not valid_pdfs:
+        return
+
+    tmp_out = main_pdf.with_suffix(".merged.tmp.pdf")
+
+    # 1. Versuch: pypdf / PyPDF2
+    writer = None
+    reader_cls = None
+    try:
+        from pypdf import PdfReader, PdfWriter  # type: ignore
+
+        writer = PdfWriter()
+        reader_cls = PdfReader
+    except ImportError:
+        try:
+            from PyPDF2 import PdfReader, PdfWriter  # type: ignore
+
+            writer = PdfWriter()
+            reader_cls = PdfReader
+        except ImportError:
+            writer = None
+            reader_cls = None
+
+    if writer is not None and reader_cls is not None:
+        try:
+            main_reader = reader_cls(str(main_pdf))
+            for page in main_reader.pages:
+                writer.add_page(page)
+            for att_pdf in valid_pdfs:
+                try:
+                    att_reader = reader_cls(str(att_pdf))
+                    for page in att_reader.pages:
+                        writer.add_page(page)
+                except Exception as exc:
+                    write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
+            with tmp_out.open("wb") as f:
+                writer.write(f)
+            shutil.move(str(tmp_out), str(main_pdf))
+            return
+        except Exception as exc:
+            write_log("WARN", f"pypdf/PyPDF2 PDF-Merge fehlgeschlagen, versuche PyMuPDF: {exc}")
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
+
+    # 2. Versuch: PyMuPDF (fitz)
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open(str(main_pdf))
+        for att_pdf in valid_pdfs:
+            try:
+                src = fitz.open(str(att_pdf))
+                doc.insert_pdf(src)
+                src.close()
+            except Exception as exc:
+                write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
+        doc.save(str(tmp_out))
+        doc.close()
+        shutil.move(str(tmp_out), str(main_pdf))
+        return
+    except ImportError:
+        write_log(
+            "WARN",
+            "Kein PDF-Merge-Paket (pypdf/PyPDF2/fitz) installiert – PDF-Anhänge wurden nicht an das PDF angehängt.",
+        )
+    except Exception as exc:
+        write_log("WARN", f"PyMuPDF PDF-Merge fehlgeschlagen: {exc}")
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+
+
 def list_physical_printers() -> list[str]:
     """
     Ermittelt installierte Drucker unter Windows primär über win32print
@@ -873,43 +947,73 @@ class WordEngine:
         except Exception:
             pass
 
+    def _clear_section_headers_footers(self, sec) -> None:
+        try:
+            sec.PageSetup.DifferentFirstPageHeaderFooter = False
+        except Exception:
+            pass
+        for hf_idx in (1, 2, 3):
+            try:
+                hdr = sec.Headers(hf_idx)
+                hdr.LinkToPrevious = False
+                for t_idx in range(hdr.Range.Tables.Count, 0, -1):
+                    hdr.Range.Tables(t_idx).Delete()
+                hdr.Range.Text = ""
+            except Exception:
+                pass
+            try:
+                ftr = sec.Footers(hf_idx)
+                ftr.LinkToPrevious = False
+                for t_idx in range(ftr.Range.Tables.Count, 0, -1):
+                    ftr.Range.Tables(t_idx).Delete()
+                ftr.Range.Text = ""
+            except Exception:
+                pass
+
     def _attach_files(
         self, doc, attachments: list[Path], number_attachments: bool, center_vertical: bool = False
-    ) -> None:
+    ) -> list[Path]:
+        """Fügt Bild- und Word-Anhänge in Word ein und gibt ungemergte PDF-Anhänge zurück."""
         brief_sections = doc.Sections.Count
+        deferred_pdfs: list[Path] = []
 
         for att in attachments:
-            if not att.exists():
+            if not att or not att.exists():
                 continue
             ext = att.suffix.lower().lstrip(".")
             if ext not in ("pdf", "docx", "doc", "jpg", "jpeg", "png", "bmp"):
                 continue
 
+            if ext == "pdf":
+                deferred_pdfs.append(att)
+                continue
+
             rng = doc.Content
             rng.Collapse(0)
-            rng.InsertBreak(2)
+            rng.InsertBreak(2)  # wdSectionBreakNextPage
 
             att_sec = doc.Sections(doc.Sections.Count)
-            self._compact_attachment_section(att_sec, center_vertical=center_vertical)
+            if not number_attachments:
+                self._clear_section_headers_footers(att_sec)
 
-            max_w = att_sec.PageSetup.PageWidth - att_sec.PageSetup.LeftMargin - att_sec.PageSetup.RightMargin
-            max_h = (
-                att_sec.PageSetup.PageHeight
-                - att_sec.PageSetup.TopMargin
-                - att_sec.PageSetup.BottomMargin
-                - 12
-            )
-
-            rng = att_sec.Range
-            rng.Collapse(0)
             if ext in ("jpg", "jpeg", "png", "bmp"):
+                self._compact_attachment_section(att_sec, center_vertical=center_vertical)
+                max_w = att_sec.PageSetup.PageWidth - att_sec.PageSetup.LeftMargin - att_sec.PageSetup.RightMargin
+                max_h = (
+                    att_sec.PageSetup.PageHeight
+                    - att_sec.PageSetup.TopMargin
+                    - att_sec.PageSetup.BottomMargin
+                    - 12
+                )
+                r_img = att_sec.Range
+                r_img.Collapse(0)
                 if center_vertical:
-                    rng.ParagraphFormat.Alignment = 1
-                shp = att_sec.Range.InlineShapes.AddPicture(
+                    r_img.ParagraphFormat.Alignment = 1
+                shp = r_img.InlineShapes.AddPicture(
                     FileName=str(att),
                     LinkToFile=False,
                     SaveWithDocument=True,
-                    Range=rng,
+                    Range=r_img,
                 )
                 shp.LockAspectRatio = -1
                 if shp.Width > max_w:
@@ -918,7 +1022,9 @@ class WordEngine:
                     shp.Height = max_h
             else:
                 try:
-                    rng.InsertFile(
+                    r_doc = att_sec.Range
+                    r_doc.Collapse(0)
+                    r_doc.InsertFile(
                         FileName=str(att),
                         ConfirmConversions=False,
                         Link=False,
@@ -927,28 +1033,11 @@ class WordEngine:
                 except Exception as exc:
                     write_log("WARN", f"Anlage konnte nicht in Word eingefügt werden ({att.name}): {exc}")
 
-        if doc.Sections.Count > brief_sections:
+        if doc.Sections.Count > brief_sections and not number_attachments:
             for s_idx in range(brief_sections + 1, doc.Sections.Count + 1):
-                sec = doc.Sections(s_idx)
-                self._compact_attachment_section(sec, center_vertical=center_vertical)
+                self._clear_section_headers_footers(doc.Sections(s_idx))
 
-                if not number_attachments:
-                    sec.PageSetup.DifferentFirstPageHeaderFooter = False
-                    hdr = sec.Headers(1)
-                    hdr.LinkToPrevious = False
-                    for t_idx in range(hdr.Range.Tables.Count, 0, -1):
-                        hdr.Range.Tables(t_idx).Delete()
-                    hdr.Range.Text = ""
-
-                    for f_idx in (1, 2, 3):
-                        try:
-                            ftr = sec.Footers(f_idx)
-                            ftr.LinkToPrevious = False
-                            for t_idx in range(ftr.Range.Tables.Count, 0, -1):
-                                ftr.Range.Tables(t_idx).Delete()
-                            ftr.Range.Text = ""
-                        except Exception:
-                            pass
+        return deferred_pdfs
 
     def _print_with_fallback(self, doc, printer_name: str | None) -> None:
         prev_printer = None
@@ -997,6 +1086,7 @@ class WordEngine:
             else self.template_path
         )
         doc = self.word.Documents.Add(Template=str(source_tpl))
+        deferred_pdfs: list[Path] = []
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
             for key in ordered_keys:
@@ -1024,7 +1114,7 @@ class WordEngine:
             )
 
             if attachments:
-                self._attach_files(
+                deferred_pdfs = self._attach_files(
                     doc,
                     attachments,
                     number_attachments,
@@ -1038,6 +1128,13 @@ class WordEngine:
                     ExportFormat=17,
                     OpenAfterExport=False,
                     OptimizeFor=0,
+                )
+                if deferred_pdfs:
+                    _merge_pdf_attachments(pdf_output, deferred_pdfs)
+            elif deferred_pdfs:
+                write_log(
+                    "WARN",
+                    f"{len(deferred_pdfs)} PDF-Anhang/Anhänge übersprungen, da kein pdf_output gesetzt wurde.",
                 )
 
             if print_job:
