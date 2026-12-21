@@ -25,6 +25,7 @@ from brief_engine import (
     find_sumatra_pdf,
     format_eur,
     format_percent,
+    get_pdf_print_association,
     list_physical_printers,
     pick_value,
     print_existing_pdfs_in_batches,
@@ -145,8 +146,8 @@ class DokuDingsApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"DokuDings {APP_VERSION}")
-        self.geometry("1240x820")
-        self.minsize(980, 680)
+        self.geometry("1260x840")
+        self.minsize(1020, 680)
 
         self.ico_file = resource_path(ICO_ICON_FILENAME)
         if self.ico_file.exists():
@@ -192,10 +193,12 @@ class DokuDingsApp(tk.Tk):
         self.records: list[dict[str, Any]] = []
         self.visible_indices: list[int] = []
         self.selected_indices: set[int] = set()
+        self.selected_record_keys: set[str] = set()
         self.column_filters: dict[str, set[str]] = {}
         self.attachments: list[Path] = []
         self.group_vars: dict[int, tk.BooleanVar] = {}
         self._filter_after_id: str | None = None
+        self._db_records_loaded_for: tuple[str, bool] | None = None
 
         self.profiles: list[dict[str, Any]] = []
         self.temp_profile_override: dict[str, str] | None = None
@@ -207,6 +210,7 @@ class DokuDingsApp(tk.Tk):
         self._stop_event = threading.Event()
         self._job_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
 
+        self._setup_styles()
         self._build_ui()
         self._load_settings_into_ui()
         self._refresh_printer_choices()
@@ -216,6 +220,7 @@ class DokuDingsApp(tk.Tk):
         self._init_source_mode()
         self._refresh_backup_status()
 
+        self.after(150, self._silent_pdf_assoc_check)
         self.after(100, self._poll_job_queue)
         self.bind("<F4>", lambda _e: self._on_exit())
         self.protocol("WM_DELETE_WINDOW", self._on_exit)
@@ -223,6 +228,123 @@ class DokuDingsApp(tk.Tk):
             "INFO",
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
+
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self)
+        for theme in ("clam", "vista", "xpnative"):
+            if theme in style.theme_names():
+                try:
+                    style.theme_use(theme)
+                    break
+                except tk.TclError:
+                    continue
+
+        bg_main = "#f4f7f9"
+        water_blue = "#d6eef8"
+        water_blue_hover = "#bce3f4"
+        water_blue_active = "#a5d6ec"
+        soft_red_tab = "#f6d7d7"
+        soft_red_tab_sel = "#eeB4B4"
+
+        self.configure(bg=bg_main)
+        style.configure(".", font=("Segoe UI", 10))
+        style.configure("TFrame", background=bg_main)
+        style.configure("TLabel", background=bg_main, foreground="#16202a")
+        style.configure("TLabelframe", background=bg_main, foreground="#16202a")
+        style.configure("TLabelframe.Label", background=bg_main, foreground="#123047", font=("Segoe UI", 10, "bold"))
+        style.configure("TCheckbutton", background=bg_main, foreground="#16202a")
+        style.configure("TRadiobutton", background=bg_main, foreground="#16202a")
+
+        style.configure("TNotebook", background=bg_main, borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            background=water_blue,
+            foreground="#102a43",
+            padding=(14, 7),
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", "#ffffff"), ("active", water_blue_hover)],
+            foreground=[("selected", "#0b2545"), ("active", "#0b2545")],
+        )
+
+        # Wasserblaue Standard-Buttons für bessere Sichtbarkeit
+        style.configure(
+            "TButton",
+            background=water_blue,
+            foreground="#0f2942",
+            bordercolor="#7fb8d4",
+            padding=(10, 5),
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.map(
+            "TButton",
+            background=[("active", water_blue_hover), ("pressed", water_blue_active), ("disabled", "#e3eaee")],
+            foreground=[("disabled", "#7b8a96")],
+        )
+
+        # Primärer Start-Button etwas kräftiger in Wasserblau/Petrol
+        style.configure(
+            "Primary.TButton",
+            background="#9fd8f0",
+            foreground="#082032",
+            bordercolor="#4d99bd",
+            padding=(12, 6),
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[("active", "#83c9e7"), ("pressed", "#67b9dc"), ("disabled", "#e3eaee")],
+        )
+
+        # Leicht rötlicher Akzent für die Stammdaten-Leiste / -Aktionen
+        style.configure(
+            "Stamm.TButton",
+            background=soft_red_tab,
+            foreground="#4a1414",
+            bordercolor="#cf8f8f",
+            padding=(10, 5),
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.map(
+            "Stamm.TButton",
+            background=[("active", soft_red_tab_sel), ("pressed", "#e29898")],
+        )
+
+        style.configure("Treeview", rowheight=24, font=("Segoe UI", 9))
+        style.configure("Treeview.Heading", background=water_blue, foreground="#0f2942", font=("Segoe UI", 9, "bold"))
+
+    def _silent_pdf_assoc_check(self) -> None:
+        ok, info = get_pdf_print_association()
+        if not ok:
+            write_log("WARN", f"PDF-Druckzuordnung fehlt beim Start: {info}")
+
+    @staticmethod
+    def _record_key(rec: dict[str, Any]) -> str:
+        ext = str(rec.get("extern_key") or "").strip()
+        if ext:
+            return f"ext:{ext}"
+        rid = rec.get("id")
+        if rid is not None and str(rid).strip() != "":
+            return f"id:{rid}"
+        parts = [
+            str(rec.get("Firma") or "").strip().lower(),
+            str(rec.get("Person") or "").strip().lower(),
+            str(rec.get("PLZ") or "").strip().lower(),
+            str(rec.get("Mail") or "").strip().lower(),
+        ]
+        return "row:" + "|".join(parts)
+
+    def _sync_selected_indices_from_keys(self) -> None:
+        self.selected_indices = {
+            i for i, rec in enumerate(self.records) if self._record_key(rec) in self.selected_record_keys
+        }
+
+    def _sync_selected_keys_from_indices(self) -> None:
+        self.selected_record_keys = {
+            self._record_key(self.records[i]) for i in self.selected_indices if 0 <= i < len(self.records)
+        }
 
     @staticmethod
     def _normalize_text_for_dup_check(text: str) -> str:
@@ -324,18 +446,36 @@ class DokuDingsApp(tk.Tk):
 
         self.tab_einzel = ttk.Frame(self.notebook, padding=10)
         self.tab_serie = ttk.Frame(self.notebook, padding=10)
-        self.tab_stamm = ttk.Frame(self.notebook, padding=4)
         self.tab_anhang = ttk.Frame(self.notebook, padding=10)
         self.tab_cfg = ttk.Frame(self.notebook, padding=10)
+        self.tab_stamm = tk.Frame(self.notebook, bg="#f9e6e6", padx=4, pady=4)
 
+        # Reihenfolge: Stammdaten & Preise ganz nach rechts
         self.notebook.add(self.tab_einzel, text="Brieftext")
         self.notebook.add(self.tab_serie, text="Serienbrief")
-        self.notebook.add(self.tab_stamm, text="Stammdaten & Preise")
         self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
         self.notebook.add(self.tab_cfg, text="Profil, Pfade & Logos")
+        self.notebook.add(self.tab_stamm, text="  Stammdaten & Preise  ")
+
+        # Dezente rötliche Markierung für den rechten Tab (funktioniert in vielen Themes)
+        self.notebook.bind("", lambda _e: self._apply_stamm_tab_tint(), add="+")
+        self.after(50, self._apply_stamm_tab_tint)
 
         self._build_tab_einzel()
         self._build_tab_serie()
+        self._build_tab_anhang()
+        self._build_tab_cfg()
+
+        stamm_top = tk.Frame(self.tab_stamm, bg="#f2cfcf", padx=8, pady=4)
+        stamm_top.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            stamm_top,
+            text="Stammdaten & Preise (gemeinsame Datenbank)",
+            bg="#f2cfcf",
+            fg="#5a1717",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
         self.stamm_view = StammdatenView(
             self.tab_stamm,
             get_db_path=lambda: self.data_db_path,
@@ -344,8 +484,6 @@ class DokuDingsApp(tk.Tk):
             on_groups_changed=self._on_groups_changed_from_stamm,
         )
         self.stamm_view.pack(fill=tk.BOTH, expand=True)
-        self._build_tab_anhang()
-        self._build_tab_cfg()
 
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
 
@@ -356,7 +494,9 @@ class DokuDingsApp(tk.Tk):
         status_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
 
         self.status_var = tk.StringVar(value=f"Bereit | {APP_VERSION} | me.db: {self.me_db_path.name}")
-        ttk.Label(status_box, textvariable=self.status_var, foreground="#444444").pack(anchor=tk.W)
+        ttk.Label(status_box, textvariable=self.status_var, foreground="#243b53", font=("Segoe UI", 9, "bold")).pack(
+            anchor=tk.W
+        )
 
         self.progress = ttk.Progressbar(status_box, mode="determinate", length=300)
         self.progress.pack(anchor=tk.W, pady=(2, 0))
@@ -373,23 +513,39 @@ class DokuDingsApp(tk.Tk):
         self.btn_preview = ttk.Button(bottom, text="Vorschau / Dry-Run", command=self._open_dry_run_preview)
         self.btn_preview.pack(side=tk.RIGHT, padx=(6, 0))
 
-        self.btn_run = ttk.Button(bottom, text="PDF / Druck / Mail starten", command=self._run_generation)
+        self.btn_run = ttk.Button(
+            bottom, text="PDF / Druck / Mail starten", style="Primary.TButton", command=self._run_generation
+        )
         self.btn_run.pack(side=tk.RIGHT)
 
         add_footer(self)
         self._sync_footer_actions()
 
+    def _apply_stamm_tab_tint(self) -> None:
+        try:
+            last_idx = self.notebook.index("end") - 1
+            if last_idx >= 0:
+                self.notebook.tab(last_idx, padding=(16, 8))
+        except Exception:
+            pass
+
     def _on_groups_changed_from_stamm(self) -> None:
         self._reload_groups_ui()
         if self.v_source_mode.get() == "Datenbank (data.db)":
-            self._load_records_from_db()
+            self._load_records_from_db(preserve_selection=True)
 
     def _on_tab_changed(self) -> None:
         self._sync_footer_actions()
         current_tab = self.notebook.select()
         if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
             self._reload_groups_ui()
-            self._load_records_from_db()
+            db_sig = (str(self.data_db_path or ""), bool(self.data_db_readonly))
+            if not self.records or self._db_records_loaded_for != db_sig:
+                self._load_records_from_db(preserve_selection=True)
+            else:
+                self._sync_selected_indices_from_keys()
+                self._populate_tree()
+                self._update_rec_count_label()
         elif current_tab == str(self.tab_anhang):
             self._refresh_mail_tpl_hint()
             self._reload_profiles()
@@ -439,19 +595,25 @@ class DokuDingsApp(tk.Tk):
 
         top = ttk.Frame(f)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        top.columnconfigure(3, weight=1)
+
         ttk.Checkbutton(
             top,
             text="Einzelbrief-Empfänger aktiv",
             variable=self.v_einzel_aktiv,
             command=self._on_einzel_toggle,
-        ).pack(side="left")
+        ).grid(row=0, column=0, sticky="w")
         self.btn_einzel_dialog = ttk.Button(
             top, text="Empfänger / Briefdaten bearbeiten…", command=self._open_einzel_dialog, state=tk.DISABLED
         )
-        self.btn_einzel_dialog.pack(side="left", padx=(10, 0))
+        self.btn_einzel_dialog.grid(row=0, column=1, sticky="w", padx=(10, 16))
+
+        ttk.Label(top, text="Betreff:", font=("Segoe UI", 10, "bold")).grid(row=0, column=2, sticky="e", padx=(0, 6))
+        ent_betreff = ttk.Entry(top, textvariable=self.v_betreff)
+        ent_betreff.grid(row=0, column=3, sticky="ew")
 
         self.lbl_einzel_summary = ttk.Label(
-            f, text="Einzelbrief aus – im Serienbrief-Tab wird die gewählte Quelle genutzt.", foreground="#555555"
+            f, text="Einzelbrief aus – im Serienbrief-Tab wird die gewählte Quelle genutzt.", foreground="#486581"
         )
         self.lbl_einzel_summary.grid(row=1, column=0, sticky="w", pady=(0, 6))
 
@@ -465,26 +627,38 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(body_hdr, text="Text (Platzhalter wie [bm_Logo], [bm_Absenderzeile] oder [bm_Unterschrift]):").pack(
             side="left"
         )
-        ttk.Button(body_hdr, text="Text aus .docx / .txt laden…", command=self._import_body_text).pack(side="right")
         ttk.Button(body_hdr, text="Platzhalter verwalten…", command=self._open_placeholder_manager).pack(
-            side="right", padx=(0, 6)
+            side="right"
         )
         ttk.Button(body_hdr, text="Platzhalter einfügen…", command=self._open_placeholder_menu).pack(
             side="right", padx=(0, 6)
         )
 
+        # Links: Kopieren/Einfügen | Rechts: Textbausteine & Import
         tool_bar = ttk.Frame(body_box)
         tool_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        ttk.Button(tool_bar, text="gesamten Inhalt kopieren", command=self._copy_all_body).pack(side="left", padx=(0, 4))
-        ttk.Button(tool_bar, text="Inhalt einfügen", command=self._paste_body).pack(side="left", padx=(0, 12))
+        tool_bar.columnconfigure(2, weight=1)
 
-        ttk.Label(tool_bar, text="Textbaustein:").pack(side="left", padx=(0, 4))
+        ttk.Button(tool_bar, text="gesamten Inhalt kopieren", command=self._copy_all_body).grid(
+            row=0, column=0, sticky="w", padx=(0, 4)
+        )
+        ttk.Button(tool_bar, text="Inhalt einfügen", command=self._paste_body).grid(row=0, column=1, sticky="w")
+
+        right_tools = ttk.Frame(tool_bar)
+        right_tools.grid(row=0, column=3, sticky="e")
+
+        ttk.Label(right_tools, text="Textbaustein:").pack(side="left", padx=(0, 4))
         self.v_baustein = tk.StringVar()
-        self.cmb_baustein = ttk.Combobox(tool_bar, textvariable=self.v_baustein, width=26)
+        self.cmb_baustein = ttk.Combobox(right_tools, textvariable=self.v_baustein, width=26)
         self.cmb_baustein.pack(side="left", padx=(0, 4))
         self.cmb_baustein.bind("<<ComboboxSelected>>", lambda _e: self._insert_selected_baustein())
-        ttk.Button(tool_bar, text="Als Textbaustein speichern", command=self._save_baustein).pack(side="left", padx=(0, 4))
-        ttk.Button(tool_bar, text="Import…", command=self._open_baustein_import_dialog).pack(side="left")
+        ttk.Button(right_tools, text="Als Textbaustein speichern", command=self._save_baustein).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(right_tools, text="Import…", command=self._open_baustein_import_dialog).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(right_tools, text="Text aus .docx / .txt laden…", command=self._import_body_text).pack(side="left")
 
         self.txt_body = scrolledtext.ScrolledText(body_box, height=14, wrap="word")
         self.txt_body.grid(row=2, column=0, sticky="nsew")
@@ -766,7 +940,7 @@ class DokuDingsApp(tk.Tk):
             btns,
             text="Übernehmen",
             command=lambda: (self._update_einzel_summary(), dlg.destroy()),
-        ).pack(side=tk.RIGHT)
+        ).pack(side="right")
 
     def _open_placeholder_menu(self) -> None:
         self._refresh_placeholders()
@@ -941,8 +1115,8 @@ class DokuDingsApp(tk.Tk):
         self.cmb_source.bind("<<ComboboxSelected>>", lambda _e: self._on_source_mode_changed())
         ttk.Label(
             top_bar,
-            text="Gruppen/Zeilen wählen die Empfänger für PDF, Druck & Mail (deduplicated).",
-            foreground="#555555",
+            text="Gruppen/Zeilen wählen die Empfänger für PDF, Druck & Mail (Auswahl bleibt beim Tab-Wechsel erhalten).",
+            foreground="#486581",
         ).pack(side="left")
 
         self.grp_bar = ttk.LabelFrame(f, text="Empfänger-Gruppen (wiederkehrend, deduplicated)", padding=(6, 3))
@@ -1053,6 +1227,7 @@ class DokuDingsApp(tk.Tk):
             conn.close()
         matched = {i for i, rec in enumerate(self.records) if int(rec.get("id") or -1) in member_ids}
         self.selected_indices = matched
+        self._sync_selected_keys_from_indices()
         self._populate_tree()
         self._update_rec_count_label()
 
@@ -1066,7 +1241,7 @@ class DokuDingsApp(tk.Tk):
             self.v_source_mode.set("Datenbank (data.db)")
             self._apply_source_visibility()
             self._reload_groups_ui()
-            self._load_records_from_db()
+            self._load_records_from_db(preserve_selection=False)
         else:
             self.v_source_mode.set("CSV / Excel-Datei")
             self._apply_source_visibility()
@@ -1086,16 +1261,18 @@ class DokuDingsApp(tk.Tk):
         self._apply_source_visibility()
         if self.v_source_mode.get() == "Datenbank (data.db)":
             self._reload_groups_ui()
-            self._load_records_from_db()
+            self._load_records_from_db(preserve_selection=False)
         else:
             imp_path = Path(self.v_import_file.get().strip()) if self.v_import_file.get().strip() else None
             if imp_path and imp_path.exists():
-                self._load_records_from_path(imp_path, activate_serie=True)
+                self._load_records_from_path(imp_path, activate_serie=True, preserve_selection=False)
             else:
                 self.records = []
                 self.visible_indices = []
                 self.selected_indices.clear()
+                self.selected_record_keys.clear()
                 self.column_filters.clear()
+                self._db_records_loaded_for = None
                 self._populate_tree()
                 self._update_rec_count_label()
 
@@ -1110,9 +1287,12 @@ class DokuDingsApp(tk.Tk):
             self.ent_file.grid()
             self.btn_import_file.grid()
 
-    def _load_records_from_db(self) -> None:
+    def _load_records_from_db(self, preserve_selection: bool = True) -> None:
         if not self.data_db_path or not self.data_db_path.exists():
             return
+        if not preserve_selection:
+            self.selected_record_keys.clear()
+
         conn = connect_sqlite(self.data_db_path, read_only=True)
         try:
             cols_info = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
@@ -1151,8 +1331,9 @@ class DokuDingsApp(tk.Tk):
         finally:
             conn.close()
 
+        self._db_records_loaded_for = (str(self.data_db_path), bool(self.data_db_readonly))
         self.column_filters.clear()
-        self.selected_indices = set()
+        self._sync_selected_indices_from_keys()
         self.visible_indices = list(range(len(self.records)))
         cols = [c for c in (self.records[0].keys() if self.records else []) if c != "id"]
         self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
@@ -1160,7 +1341,7 @@ class DokuDingsApp(tk.Tk):
         self.v_filter_text.set("")
         self._populate_tree()
         self._update_rec_count_label()
-        self.status_var_set(f"Quelle: data.db ({len(self.records)} Kunden – alle unangehakt)")
+        self.status_var_set(f"Quelle: data.db ({len(self.records)} Kunden, {len(self.selected_indices)} ausgewählt)")
 
     def _update_rec_count_label(self) -> None:
         if not self.records:
@@ -1298,11 +1479,14 @@ class DokuDingsApp(tk.Tk):
             idx = int(row_id)
         except ValueError:
             return
+        rec_key = self._record_key(self.records[idx])
         if idx in self.selected_indices:
             self.selected_indices.remove(idx)
+            self.selected_record_keys.discard(rec_key)
             self.tree.item(row_id, text="☐")
         else:
             self.selected_indices.add(idx)
+            self.selected_record_keys.add(rec_key)
             self.tree.item(row_id, text="☑")
         self._update_rec_count_label()
 
@@ -1310,6 +1494,7 @@ class DokuDingsApp(tk.Tk):
         if not self.records:
             return
         self.selected_indices = set(range(len(self.records)))
+        self._sync_selected_keys_from_indices()
         for idx in self.visible_indices:
             if self.tree.exists(str(idx)):
                 self.tree.item(str(idx), text="☑")
@@ -1319,6 +1504,7 @@ class DokuDingsApp(tk.Tk):
         if not self.records:
             return
         self.selected_indices.clear()
+        self.selected_record_keys.clear()
         for idx in self.visible_indices:
             if self.tree.exists(str(idx)):
                 self.tree.item(str(idx), text="☐")
@@ -1327,6 +1513,7 @@ class DokuDingsApp(tk.Tk):
     def _select_visible_records(self) -> None:
         for idx in self.visible_indices:
             self.selected_indices.add(idx)
+            self.selected_record_keys.add(self._record_key(self.records[idx]))
             if self.tree.exists(str(idx)):
                 self.tree.item(str(idx), text="☑")
         self._update_rec_count_label()
@@ -1334,14 +1521,19 @@ class DokuDingsApp(tk.Tk):
     def _deselect_visible_records(self) -> None:
         for idx in self.visible_indices:
             self.selected_indices.discard(idx)
+            self.selected_record_keys.discard(self._record_key(self.records[idx]))
             if self.tree.exists(str(idx)):
                 self.tree.item(str(idx), text="☐")
         self._update_rec_count_label()
 
-    def _load_records_from_path(self, file_path: Path, activate_serie: bool = True) -> None:
+    def _load_records_from_path(
+        self, file_path: Path, activate_serie: bool = True, preserve_selection: bool = False
+    ) -> None:
+        if not preserve_selection:
+            self.selected_record_keys.clear()
         self.records = read_records(file_path)
         self.column_filters.clear()
-        self.selected_indices = set()
+        self._sync_selected_indices_from_keys()
         self.visible_indices = list(range(len(self.records)))
         cols = list(self.records[0].keys()) if self.records else []
         self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
@@ -1352,7 +1544,7 @@ class DokuDingsApp(tk.Tk):
             self.v_einzel_aktiv.set(False)
             self._on_einzel_toggle()
         self._update_rec_count_label()
-        write_log("INFO", f"{len(self.records)} Datensätze importiert aus {file_path} (nativ unangehakt)")
+        write_log("INFO", f"{len(self.records)} Datensätze importiert aus {file_path}")
 
     def _browse_import_file(self) -> None:
         init_dir = self.v_dir_import.get() or str(Path.home())
@@ -1365,7 +1557,7 @@ class DokuDingsApp(tk.Tk):
             return
         self.v_import_file.set(p)
         try:
-            self._load_records_from_path(Path(p), activate_serie=True)
+            self._load_records_from_path(Path(p), activate_serie=True, preserve_selection=False)
         except Exception as exc:
             messagebox.showerror("Import-Fehler", str(exc), parent=self)
             write_log("ERROR", f"Import-Fehler bei {p}: {exc}")
@@ -1387,7 +1579,7 @@ class DokuDingsApp(tk.Tk):
             mark = "☑" if idx in self.selected_indices else "☐"
             self.tree.insert("", "end", iid=str(idx), text=mark, values=[rec.get(c, "") for c in cols])
 
-    # ------------------------------------------------------ Tab 4: Anlagen & Profile
+    # ------------------------------------------------------ Tab 3: Anlagen & Profile
     def _build_tab_anhang(self) -> None:
         f = self.tab_anhang
         f.columnconfigure(1, weight=1)
@@ -1408,7 +1600,7 @@ class DokuDingsApp(tk.Tk):
         )
         ttk.Button(prof_box, text="Anpassen (nur Lauf)…", command=self._open_temp_profile_override).grid(row=0, column=3)
 
-        self.lbl_profile_preview = ttk.Label(prof_box, text="(Kein Profil geladen)", foreground="#555555")
+        self.lbl_profile_preview = ttk.Label(prof_box, text="(Kein Profil geladen)", foreground="#486581")
         self.lbl_profile_preview.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
         ttk.Label(f, text="Anlagen (werden ohne Kopf-/Fußzeile & Seitenzahl angehängt):").grid(
@@ -1433,7 +1625,6 @@ class DokuDingsApp(tk.Tk):
             variable=self.v_center_anhang,
         ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
-        # Alle drei Ausgabe-Haken nativ auf False
         self.v_out_pdf = tk.BooleanVar(value=False)
         self.v_out_print = tk.BooleanVar(value=False)
         self.v_out_mail = tk.BooleanVar(value=False)
@@ -1473,7 +1664,7 @@ class DokuDingsApp(tk.Tk):
         ).pack(side="left")
 
         self.v_mail_tpl_info = tk.StringVar(value="")
-        ttk.Label(f, textvariable=self.v_mail_tpl_info, foreground="#555555").grid(
+        ttk.Label(f, textvariable=self.v_mail_tpl_info, foreground="#486581").grid(
             row=8, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
         self._refresh_mail_tpl_hint()
@@ -1658,7 +1849,7 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(
             frm,
             text="Wird lokal in me.db gespeichert und im Dropdown als [Privat] angezeigt.",
-            foreground="#555555",
+            foreground="#486581",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         v_abs = tk.StringVar(value=prof.get("absenderzeile", ""))
@@ -1723,7 +1914,7 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(
             frm,
             text="Hinweis: Bitte vor dem Neuanlegen prüfen, ob die Absenderzeile schon existiert (Dubletten werden geprüft).",
-            foreground="#555555",
+            foreground="#486581",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         lb = tk.Listbox(frm, height=6)
@@ -1943,7 +2134,7 @@ class DokuDingsApp(tk.Tk):
         self.lst_anhang.delete(idx)
         del self.attachments[idx]
 
-    # --------------------------------------- Tab 5: Profil, Pfade, Logos & Backup
+    # --------------------------------------- Tab 4: Profil, Pfade, Logos & Backup
     def _build_tab_cfg(self) -> None:
         f = self.tab_cfg
         f.columnconfigure(1, weight=1)
@@ -2010,7 +2201,7 @@ class DokuDingsApp(tk.Tk):
         _HoverTooltip(self.lbl_paths_info, self._build_paths_status_tooltip)
 
         self.v_backup_status = tk.StringVar(value="Letztes Backup: noch keins vorhanden")
-        ttk.Label(db_box, textvariable=self.v_backup_status, foreground="#555555").grid(
+        ttk.Label(db_box, textvariable=self.v_backup_status, foreground="#486581").grid(
             row=4, column=0, columnspan=3, sticky="w", pady=(6, 0)
         )
 
@@ -2114,10 +2305,10 @@ class DokuDingsApp(tk.Tk):
         self.spin_logo_height.bind("<KeyRelease>", lambda _e: self._on_logo_height_changed())
 
         self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
-        ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
+        ttk.Label(f, textvariable=self.v_active_me_info, foreground="#486581").grid(
             row=13, column=0, columnspan=3, sticky="w", pady=(4, 0)
         )
-        ttk.Label(f, text=f"Lokales Log (PC): {get_log_path()}", foreground="#555555").grid(
+        ttk.Label(f, text=f"Lokales Log (PC): {get_log_path()}", foreground="#486581").grid(
             row=14, column=0, columnspan=3, sticky="w"
         )
 
@@ -2311,12 +2502,14 @@ class DokuDingsApp(tk.Tk):
         data_ok = bool(self.data_db_path and self.data_db_path.exists())
         word_status = self._check_com_app("Word.Application")
         outlook_status = self._check_com_app("Outlook.Application")
+        pdf_assoc_ok, pdf_assoc_info = get_pdf_print_association()
         lines = [
             f"me.db: {'OK' if self.me_db_path.exists() else 'FEHLT'} ({self.me_db_path})",
             f"data.db: {'OK' if data_ok else 'NICHT VERBUNDEN'} ({self.data_db_path or '-'})",
             f"company_images/: {'OK' if logo_dir.exists() else 'FEHLT'} ({logo_dir})",
             f"Word-Vorlage: {'OK' if tpl_ok else 'FEHLT'} ({self.tpl_path or '-'})",
             f"Mailvorlage (.oft): {'OK' if oft_ok else 'FEHLT'} ({self._resolve_mail_template_path()})",
+            f"PDF-Druckzuordnung: {'OK' if pdf_assoc_ok else 'FEHLT'} ({pdf_assoc_info})",
             f"Word-COM: {word_status}",
             f"Outlook-COM: {outlook_status}",
         ]
@@ -2344,11 +2537,7 @@ class DokuDingsApp(tk.Tk):
 
         logo = self._resolve_active_logo_path()
         sig = self._resolve_signature_path() if self.v_sign_enabled.get() else None
-        sig_label = (
-            sig.name
-            if sig
-            else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
-        )
+        sig_label = sig.name if sig else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
         betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
         printer_lbl = self._get_active_printer_name() or SYSTEM_DEFAULT_PRINTER_LABEL
         msg = (
@@ -2484,7 +2673,7 @@ class DokuDingsApp(tk.Tk):
         self.stamm_view.reload_data()
         self.v_source_mode.set("Datenbank (data.db)")
         self._apply_source_visibility()
-        self._load_records_from_db()
+        self._load_records_from_db(preserve_selection=False)
         self.status_var_set(f"Verbunden mit {chosen.name} | {APP_VERSION}")
 
     def _choose_me_db(self) -> None:
@@ -2611,7 +2800,7 @@ class DokuDingsApp(tk.Tk):
                 imp_path = Path(last_imp)
                 if imp_path.exists():
                     try:
-                        self._load_records_from_path(imp_path, activate_serie=True)
+                        self._load_records_from_path(imp_path, activate_serie=True, preserve_selection=False)
                     except Exception as exc:
                         write_log("WARN", f"Letzte Tabelle konnte nicht automatisch geladen werden ({imp_path}): {exc}")
 
@@ -2809,6 +2998,7 @@ class DokuDingsApp(tk.Tk):
                     "Keine Daten", "Bitte zuerst Daten laden (data.db oder CSV/Excel).", parent=self
                 )
                 return
+            self._sync_selected_indices_from_keys()
             chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
             if not chosen:
                 messagebox.showwarning("Keine Auswahl", "Bitte mindestens einen Datensatz ankreuzen (☑).", parent=self)
