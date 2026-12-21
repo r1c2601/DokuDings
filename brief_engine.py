@@ -139,7 +139,6 @@ def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
     if not valid_pdfs:
         return
 
-    # 1. Versuch: pypdf / PyPDF2
     writer = None
     reader_cls = None
     try:
@@ -178,7 +177,6 @@ def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
             write_log("WARN", f"pypdf/PyPDF2 PDF-Merge fehlgeschlagen, versuche PyMuPDF: {exc}")
             tmp_out.unlink(missing_ok=True)
 
-    # 2. Versuch: PyMuPDF (fitz)
     tmp_out = _create_temp_pdf_path(main_pdf)
     try:
         import fitz  # type: ignore
@@ -1135,99 +1133,69 @@ class WordEngine:
         return Path(found) if found else None
 
     @staticmethod
-    def _find_acrobat() -> Path | None:
+    def _find_pdf24_doctool() -> Path | None:
         candidates = [
-            Path(os.environ.get("ProgramFiles", "")) / "Adobe" / "Acrobat DC" / "Acrobat" / "Acrobat.exe",
-            Path(os.environ.get("ProgramFiles(x86)", "")) / "Adobe" / "Acrobat Reader DC" / "Reader" / "AcroRd32.exe",
-            Path(os.environ.get("ProgramFiles", "")) / "Adobe" / "Acrobat Reader DC" / "Reader" / "AcroRd32.exe",
+            Path(os.environ.get("ProgramFiles", "")) / "PDF24" / "pdf24-DocTool.exe",
+            Path(os.environ.get("ProgramFiles(x86)", "")) / "PDF24" / "pdf24-DocTool.exe",
         ]
         for c in candidates:
             if c.exists():
                 return c
-        return None
+        found = shutil.which("pdf24-DocTool.exe")
+        return Path(found) if found else None
 
-    def _print_pdf_attachments(self, pdf_files: list[Path], printer_name: str | None) -> None:
-        valid_pdfs = [p for p in pdf_files if p and p.exists() and p.suffix.lower() == ".pdf"]
-        if not valid_pdfs:
-            return
-        if sys.platform != "win32":
-            write_log("WARN", "PDF-Anhang-Druck nur unter Windows unterstützt.")
-            return
+    def _print_pdf_silent(self, pdf_path: Path, printer_name: str | None) -> bool:
+        """Druckt ein PDF strikt dialogfrei (PDF24-DocTool / SumatraPDF / printto mit Drucker)."""
+        if not pdf_path or not pdf_path.exists():
+            return False
+
+        pdf24 = self._find_pdf24_doctool()
+        if pdf24 is not None:
+            try:
+                cmd = [str(pdf24), "-print", str(pdf_path)]
+                if printer_name:
+                    cmd += ["-printer", printer_name]
+                subprocess.run(
+                    cmd,
+                    timeout=45,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                write_log("INFO", f"PDF dialogfrei gedruckt (PDF24): {pdf_path.name} -> {printer_name or 'System'}")
+                return True
+            except Exception as exc:
+                write_log("WARN", f"PDF24-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
 
         sumatra = self._find_sumatra_pdf()
-        acrobat = self._find_acrobat()
+        if sumatra is not None:
+            try:
+                cmd = (
+                    [str(sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
+                    if printer_name
+                    else [str(sumatra), "-print-to-default", "-silent", str(pdf_path)]
+                )
+                subprocess.run(
+                    cmd,
+                    timeout=45,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                write_log("INFO", f"PDF dialogfrei gedruckt (SumatraPDF): {pdf_path.name} -> {printer_name or 'System'}")
+                return True
+            except Exception as exc:
+                write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
 
-        for pdf_path in valid_pdfs:
-            sent = False
+        if sys.platform == "win32" and HAS_WIN32API and win32api is not None and printer_name:
+            try:
+                rc = win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', ".", 0)
+                if rc > 32:
+                    write_log("INFO", f"PDF gedruckt (printto): {pdf_path.name} -> {printer_name}")
+                    return True
+                write_log("WARN", f"printto für {pdf_path.name} lieferte Code {rc} – kein Dialog-Fallback.")
+            except Exception as exc:
+                write_log("WARN", f"printto für {pdf_path.name} fehlgeschlagen: {exc}")
 
-            if HAS_WIN32API and win32api is not None:
-                if printer_name:
-                    try:
-                        rc = win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', ".", 0)
-                        if rc > 32:
-                            sent = True
-                            write_log("INFO", f"PDF-Anhang gedruckt (printto): {pdf_path.name} -> {printer_name}")
-                        else:
-                            write_log("WARN", f"printto für {pdf_path.name} lieferte Code {rc}.")
-                    except Exception as exc:
-                        write_log("WARN", f"printto für {pdf_path.name} fehlgeschlagen: {exc}")
-
-                if not sent:
-                    try:
-                        rc = win32api.ShellExecute(0, "print", str(pdf_path), None, ".", 0)
-                        if rc > 32:
-                            sent = True
-                            write_log("INFO", f"PDF-Anhang gedruckt (ShellExecute print): {pdf_path.name}")
-                        else:
-                            write_log("WARN", f"ShellExecute print für {pdf_path.name} lieferte Code {rc}.")
-                    except Exception as exc:
-                        write_log("WARN", f"ShellExecute print für {pdf_path.name} fehlgeschlagen: {exc}")
-
-            if not sent and sumatra is not None:
-                try:
-                    cmd = (
-                        [str(sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
-                        if printer_name
-                        else [str(sumatra), "-print-to-default", "-silent", str(pdf_path)]
-                    )
-                    subprocess.run(cmd, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    sent = True
-                    write_log("INFO", f"PDF-Anhang gedruckt (SumatraPDF): {pdf_path.name}")
-                except Exception as exc:
-                    write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
-
-            if not sent and acrobat is not None:
-                try:
-                    cmd = (
-                        [str(acrobat), "/t", str(pdf_path), printer_name]
-                        if printer_name
-                        else [str(acrobat), "/p", str(pdf_path)]
-                    )
-                    subprocess.run(cmd, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    sent = True
-                    write_log("INFO", f"PDF-Anhang gedruckt (Acrobat): {pdf_path.name}")
-                except Exception as exc:
-                    write_log("WARN", f"Acrobat-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
-
-            if not sent:
-                try:
-                    ps_cmd = (
-                        f"Start-Process -FilePath '{str(pdf_path).replace(chr(39), chr(39)*2)}' "
-                        "-Verb Print -WindowStyle Hidden"
-                    )
-                    subprocess.run(
-                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                        timeout=25,
-                        check=False,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    sent = True
-                    write_log("INFO", f"PDF-Anhang gedruckt (Start-Process): {pdf_path.name}")
-                except Exception as exc:
-                    write_log("WARN", f"PDF-Anhang-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
-
-            if sent:
-                time.sleep(1.0)
+        return False
 
     def generate_letter(
         self,
@@ -1254,6 +1222,8 @@ class WordEngine:
         )
         doc = _com_retry(self.word.Documents.Add, Template=str(source_tpl))
         deferred_pdfs: list[Path] = []
+        merged_pdf_ready = False
+        temp_merged_pdf: Path | None = None
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
             for key in ordered_keys:
@@ -1288,31 +1258,49 @@ class WordEngine:
                     center_vertical=center_attachments,
                 )
 
-            if pdf_output is not None:
-                pdf_output.parent.mkdir(parents=True, exist_ok=True)
-                _com_retry(
-                    doc.ExportAsFixedFormat,
-                    OutputFileName=str(pdf_output),
-                    ExportFormat=17,
-                    OpenAfterExport=False,
-                    OptimizeFor=0,
-                )
-                if deferred_pdfs:
-                    _merge_pdf_attachments(pdf_output, deferred_pdfs)
-            elif deferred_pdfs and not (print_job and print_attachments):
+            need_merged_pdf = bool(
+                pdf_output is not None or (print_job and print_attachments and deferred_pdfs)
+            )
+            if need_merged_pdf:
+                target_pdf = pdf_output
+                if target_pdf is None and self._temp_dir is not None:
+                    target_pdf = self._temp_dir / f"{uuid.uuid4().hex}_print_merged.pdf"
+                    temp_merged_pdf = target_pdf
+                if target_pdf is not None:
+                    target_pdf.parent.mkdir(parents=True, exist_ok=True)
+                    _com_retry(
+                        doc.ExportAsFixedFormat,
+                        OutputFileName=str(target_pdf),
+                        ExportFormat=17,
+                        OpenAfterExport=False,
+                        OptimizeFor=0,
+                    )
+                    if deferred_pdfs:
+                        _merge_pdf_attachments(target_pdf, deferred_pdfs)
+                    merged_pdf_ready = True
+            elif deferred_pdfs:
                 write_log(
                     "WARN",
                     f"{len(deferred_pdfs)} PDF-Anhang/Anhänge übersprungen, da kein pdf_output gesetzt wurde.",
                 )
 
             if print_job:
-                self._print_with_fallback(doc, printer_name)
-                if print_attachments and deferred_pdfs:
-                    self._print_pdf_attachments(deferred_pdfs, printer_name)
+                merged_target = pdf_output if (pdf_output is not None and merged_pdf_ready) else temp_merged_pdf
+                if print_attachments and deferred_pdfs and merged_target is not None and merged_target.exists():
+                    if not self._print_pdf_silent(merged_target, printer_name):
+                        write_log(
+                            "WARN",
+                            "Kein dialogfreier PDF-Drucker verfügbar – drucke nur Hauptdokument über Word.",
+                        )
+                        self._print_with_fallback(doc, printer_name)
+                else:
+                    self._print_with_fallback(doc, printer_name)
         finally:
             try:
                 doc.Close(SaveChanges=0)
             except Exception:
                 pass
             del doc
+            if temp_merged_pdf is not None:
+                temp_merged_pdf.unlink(missing_ok=True)
             gc.collect()
