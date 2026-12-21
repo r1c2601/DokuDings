@@ -22,10 +22,12 @@ from brief_engine import (
     build_address_block,
     build_salutation,
     clear_image_cache,
+    find_sumatra_pdf,
     format_eur,
     format_percent,
     list_physical_printers,
     pick_value,
+    print_existing_pdfs_in_batches,
     pythoncom,
     read_records,
     read_text_from_file,
@@ -62,6 +64,7 @@ from ui_dialogs import (
 
 SYSTEM_DEFAULT_PRINTER_LABEL = "(Systemstandarddrucker)"
 PERSONAL_PROFILE_LABEL = "[Privat] Eigene Absenderzeile"
+PRINT_BATCH_SIZE = 5
 
 DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
     ("[bm_Anschrift]", "Anschrift"),
@@ -2354,7 +2357,7 @@ class DokuDingsApp(tk.Tk):
             f"Erstes Ziel: {sample}\n"
             f"Betreff: {betreff}\n"
             f"Als PDF speichern: {'ja' if self.v_out_pdf.get() else 'nein'}\n"
-            f"Druck im Anschluss: {'ja' if self.v_out_print.get() else 'nein'}\n"
+            f"Druck im Anschluss: {'ja' if self.v_out_print.get() else 'nein'} (Blockgröße {PRINT_BATCH_SIZE})\n"
             f"Drucker: {printer_lbl}\n"
             f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
             f"Logo: {logo.name if logo else '(keins)'} ({self._get_logo_height_pt():.0f} pt)\n"
@@ -2733,7 +2736,7 @@ class DokuDingsApp(tk.Tk):
         if out_print and not out_pdf:
             messagebox.showwarning(
                 "PDF erforderlich",
-                "Für „Druck im Anschluss“ muss „Als PDF speichern“ aktiv sein, damit die frisch erzeugte PDF gedruckt werden kann.",
+                "Für „Druck im Anschluss“ muss „Als PDF speichern“ aktiv sein, damit die frisch erzeugten PDFs gedruckt werden können.",
                 parent=self,
             )
             return
@@ -2893,6 +2896,9 @@ class DokuDingsApp(tk.Tk):
         out_q: queue.Queue[tuple[str, Any]],
     ) -> None:
         done_count = 0
+        pending_pdfs: list[Path] = []
+        sumatra_path = find_sumatra_pdf() if out_print else None
+
         try:
             need_word = out_pdf or out_print
             word_ctx = WordEngine(tpl_path) if (need_word and tpl_path) else None
@@ -2916,8 +2922,6 @@ class DokuDingsApp(tk.Tk):
                             number_attachments=number_attachments,
                             center_attachments=center_attachments,
                             pdf_output=pdf_path,
-                            print_after_pdf=out_print,
-                            printer_name=printer_name,
                             signature_path=signature_path,
                             logo_path=logo_path,
                             logo_height_pt=logo_height_pt,
@@ -2935,6 +2939,19 @@ class DokuDingsApp(tk.Tk):
                             logo_height_pt=logo_height_pt,
                         )
 
+                    if out_print and pdf_path is not None and pdf_path.exists():
+                        pending_pdfs.append(pdf_path)
+                        if len(pending_pdfs) >= PRINT_BATCH_SIZE:
+                            print_existing_pdfs_in_batches(
+                                pending_pdfs,
+                                printer_name=printer_name,
+                                sumatra_path=sumatra_path,
+                                batch_size=PRINT_BATCH_SIZE,
+                                stop_evt=stop_evt,
+                                on_status=lambda msg: out_q.put(("status", msg)),
+                            )
+                            pending_pdfs.clear()
+
                     done_count += 1
                     out_q.put(("progress", done_count))
                     write_log(
@@ -2942,6 +2959,17 @@ class DokuDingsApp(tk.Tk):
                         f"Verarbeitet ({idx}/{len(jobs)}): {pdf_path or label} | "
                         f"PDF={out_pdf} | Druck_im_Anschluss={out_print} ({printer_name or 'System'}) | Mail={need_mail}",
                     )
+
+                if out_print and pending_pdfs and not stop_evt.is_set():
+                    print_existing_pdfs_in_batches(
+                        pending_pdfs,
+                        printer_name=printer_name,
+                        sumatra_path=sumatra_path,
+                        batch_size=PRINT_BATCH_SIZE,
+                        stop_evt=stop_evt,
+                        on_status=lambda msg: out_q.put(("status", msg)),
+                    )
+                    pending_pdfs.clear()
             finally:
                 if word_ctx is not None:
                     word_ctx.__exit__(None, None, None)
