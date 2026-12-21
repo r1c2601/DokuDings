@@ -714,6 +714,8 @@ class WordEngine:
         self._com_initialized = False
         self._temp_dir: Path | None = None
         self._working_template: Path | None = None
+        self._sumatra_cache: Path | None = None
+        self._sumatra_checked: bool = False
 
     def __enter__(self):
         if not HAS_WIN32 or win32com is None or pythoncom is None:
@@ -1154,11 +1156,17 @@ class WordEngine:
         found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
         return Path(found) if found else None
 
+    def _get_sumatra_pdf_cached(self) -> Path | None:
+        if not self._sumatra_checked:
+            self._sumatra_cache = self._find_sumatra_pdf()
+            self._sumatra_checked = True
+        return self._sumatra_cache
+
     def _print_pdf_via_sumatra(self, pdf_path: Path, printer_name: str | None) -> bool:
         """Druckt ein PDF layouttreu und lautlos über eine mitgelieferte/installierte SumatraPDF.exe."""
         if not pdf_path or not pdf_path.exists():
             return False
-        sumatra = self._find_sumatra_pdf()
+        sumatra = self._get_sumatra_pdf_cached()
         if sumatra is None:
             write_log(
                 "WARN",
@@ -1167,10 +1175,11 @@ class WordEngine:
             return False
 
         cmd = (
-            [str(sumatra), "-print-to", printer_name, "-print-settings", "fit", "-silent", str(pdf_path)]
+            [str(sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
             if printer_name
-            else [str(sumatra), "-print-to-default", "-print-settings", "fit", "-silent", str(pdf_path)]
+            else [str(sumatra), "-print-to-default", "-silent", str(pdf_path)]
         )
+        start_ns = time.perf_counter_ns()
         try:
             proc = subprocess.run(
                 cmd,
@@ -1180,19 +1189,21 @@ class WordEngine:
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            duration_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
             if proc.returncode != 0:
                 write_log(
                     "WARN",
-                    f"SumatraPDF ExitCode={proc.returncode} bei '{pdf_path.name}': {(proc.stderr or '').strip()}",
+                    f"SumatraPDF ExitCode={proc.returncode} ({duration_ms} ms) bei '{pdf_path.name}': {(proc.stderr or '').strip()}",
                 )
                 return False
             write_log(
                 "INFO",
-                f"PDF-Anhang gedruckt (SumatraPDF): {pdf_path.name} -> {printer_name or 'System'}",
+                f"PDF-Anhang gedruckt (SumatraPDF, {duration_ms} ms): {pdf_path.name} -> {printer_name or 'System'}",
             )
             return True
         except Exception as exc:
-            write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
+            duration_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
+            write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}, {duration_ms} ms): {exc}")
             return False
 
     def generate_letter(
@@ -1274,9 +1285,11 @@ class WordEngine:
             if print_job:
                 self._print_with_fallback(doc, printer_name)
                 if print_attachments and deferred_pdfs:
+                    multi = len(deferred_pdfs) > 1
                     for att_pdf in deferred_pdfs:
                         self._print_pdf_via_sumatra(att_pdf, printer_name)
-                        time.sleep(0.5)
+                        if multi:
+                            time.sleep(0.5)
         finally:
             try:
                 doc.Close(SaveChanges=0)
