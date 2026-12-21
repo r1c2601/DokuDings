@@ -1170,7 +1170,7 @@ class WordEngine:
         if sumatra is None:
             write_log(
                 "WARN",
-                f"SumatraPDF.exe nicht gefunden – PDF-Anhang '{pdf_path.name}' wurde nicht gedruckt.",
+                f"SumatraPDF.exe nicht gefunden – PDF '{pdf_path.name}' wurde nicht gedruckt.",
             )
             return False
 
@@ -1198,13 +1198,25 @@ class WordEngine:
                 return False
             write_log(
                 "INFO",
-                f"PDF-Anhang gedruckt (SumatraPDF, {duration_ms} ms): {pdf_path.name} -> {printer_name or 'System'}",
+                f"PDF gedruckt (SumatraPDF, {duration_ms} ms): {pdf_path.name} -> {printer_name or 'System'}",
             )
             return True
         except Exception as exc:
             duration_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
             write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}, {duration_ms} ms): {exc}")
             return False
+
+    def _export_pdf_merged(self, doc, target_pdf: Path, deferred_pdfs: list[Path]) -> None:
+        target_pdf.parent.mkdir(parents=True, exist_ok=True)
+        _com_retry(
+            doc.ExportAsFixedFormat,
+            OutputFileName=str(target_pdf),
+            ExportFormat=17,
+            OpenAfterExport=False,
+            OptimizeFor=0,
+        )
+        if deferred_pdfs:
+            _merge_pdf_attachments(target_pdf, deferred_pdfs)
 
     def generate_letter(
         self,
@@ -1215,6 +1227,7 @@ class WordEngine:
         pdf_output: Path | None = None,
         print_job: bool = False,
         print_attachments: bool = False,
+        print_merged_pdf: bool = False,
         printer_name: str | None = None,
         signature_path: Path | None = None,
         logo_path: Path | None = None,
@@ -1231,6 +1244,9 @@ class WordEngine:
         )
         doc = _com_retry(self.word.Documents.Add, Template=str(source_tpl))
         deferred_pdfs: list[Path] = []
+        temp_print_pdf: Path | None = None
+        want_merged_print = bool(print_merged_pdf or (print_job and print_attachments))
+
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
             for key in ordered_keys:
@@ -1265,35 +1281,44 @@ class WordEngine:
                     center_vertical=center_attachments,
                 )
 
-            if pdf_output is not None:
-                pdf_output.parent.mkdir(parents=True, exist_ok=True)
-                _com_retry(
-                    doc.ExportAsFixedFormat,
-                    OutputFileName=str(pdf_output),
-                    ExportFormat=17,
-                    OpenAfterExport=False,
-                    OptimizeFor=0,
+            effective_pdf: Path | None = pdf_output
+            if effective_pdf is not None:
+                self._export_pdf_merged(doc, effective_pdf, deferred_pdfs)
+            elif want_merged_print and deferred_pdfs:
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix="dokudings_print_",
+                    suffix=".pdf",
+                    dir=tempfile.gettempdir(),
                 )
-                if deferred_pdfs:
-                    _merge_pdf_attachments(pdf_output, deferred_pdfs)
-            elif deferred_pdfs and not (print_job and print_attachments):
+                os.close(fd)
+                temp_print_pdf = Path(tmp_name)
+                self._export_pdf_merged(doc, temp_print_pdf, deferred_pdfs)
+                effective_pdf = temp_print_pdf
+            elif deferred_pdfs and not want_merged_print:
                 write_log(
                     "WARN",
                     f"{len(deferred_pdfs)} PDF-Anhang/Anhänge übersprungen, da kein pdf_output gesetzt wurde.",
                 )
 
-            if print_job:
+            if want_merged_print and effective_pdf is not None and effective_pdf.exists():
+                printed_ok = self._print_pdf_via_sumatra(effective_pdf, printer_name)
+                if not printed_ok:
+                    write_log(
+                        "WARN",
+                        "Fallback auf Word-Hauptdruck (ohne PDF-Anhang-Re-Import), da SumatraPDF nicht verfügbar oder fehlgeschlagen ist.",
+                    )
+                    self._print_with_fallback(doc, printer_name)
+            elif print_job:
                 self._print_with_fallback(doc, printer_name)
-                if print_attachments and deferred_pdfs:
-                    multi = len(deferred_pdfs) > 1
-                    for att_pdf in deferred_pdfs:
-                        self._print_pdf_via_sumatra(att_pdf, printer_name)
-                        if multi:
-                            time.sleep(0.5)
         finally:
             try:
                 doc.Close(SaveChanges=0)
             except Exception:
                 pass
             del doc
+            if temp_print_pdf is not None:
+                try:
+                    temp_print_pdf.unlink(missing_ok=True)
+                except Exception:
+                    pass
             gc.collect()
