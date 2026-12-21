@@ -167,27 +167,6 @@ class XPGlossSkinFactory:
             "border": (138, 52, 58),
             "fg": (62, 15, 19),
         },
-        "tab_blue": {
-            "top": (236, 248, 255),
-            "mid": (152, 205, 238),
-            "bot": (104, 170, 216),
-            "border": (56, 118, 168),
-            "fg": (10, 34, 58),
-        },
-        "tab_blue_sel": {
-            "top": (255, 255, 255),
-            "mid": (212, 236, 250),
-            "bot": (166, 212, 242),
-            "border": (35, 92, 142),
-            "fg": (7, 26, 46),
-        },
-        "tab_red": {
-            "top": (255, 238, 238),
-            "mid": (232, 154, 158),
-            "bot": (204, 108, 114),
-            "border": (146, 58, 64),
-            "fg": (62, 15, 19),
-        },
         "disabled": {
             "top": (236, 240, 244),
             "mid": (214, 220, 226),
@@ -470,7 +449,6 @@ class DokuDingsApp(tk.Tk):
         self._stop_event = threading.Event()
         self._job_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.xp_skins = XPGlossSkinFactory()
-        self._tab_imgs: dict[str, ImageTk.PhotoImage] = {}
 
         self._setup_styles()
         self._build_ui()
@@ -493,7 +471,6 @@ class DokuDingsApp(tk.Tk):
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self)
-        # 'clam' erlaubt eigene Tab-Images & Farben am zuverlässigsten
         if "clam" in style.theme_names():
             try:
                 style.theme_use("clam")
@@ -522,7 +499,7 @@ class DokuDingsApp(tk.Tk):
             "TNotebook.Tab",
             background=water_blue,
             foreground="#0f2942",
-            padding=(12, 6),
+            padding=(14, 7),
             font=("Segoe UI", 10, "bold"),
         )
         style.map(
@@ -538,31 +515,6 @@ class DokuDingsApp(tk.Tk):
             foreground="#0f2942",
             font=("Segoe UI", 9, "bold"),
         )
-
-    def _apply_xp_tab_skins(self) -> None:
-        """Legt XP-Glanz-Bilder auf die Reiter (Blau für Standard, Rot für Stammdaten & Preise)."""
-        try:
-            n_tabs = self.notebook.index("end")
-            if n_tabs < 5:
-                return
-            sel_idx = self.notebook.index(self.notebook.select())
-            for i in range(n_tabs):
-                is_stamm = i == n_tabs - 1
-                is_sel = i == sel_idx
-                if is_stamm:
-                    pal = "tab_red"
-                    st = "hover" if is_sel else "normal"
-                else:
-                    pal = "tab_blue_sel" if is_sel else "tab_blue"
-                    st = "normal"
-                img = self.xp_skins.get_photo(pal, st, 185, 32, radius=3)
-                self._tab_imgs[f"tab_{i}"] = img
-                try:
-                    self.notebook.tab(i, image=img, compound="image")
-                except tk.TclError:
-                    pass
-        except Exception:
-            pass
 
     def _silent_pdf_assoc_check(self) -> None:
         ok, info = get_pdf_print_association()
@@ -712,7 +664,6 @@ class DokuDingsApp(tk.Tk):
         )
 
     def _build_ui(self) -> None:
-        # Footer zuerst packen, damit er immer sichtbar bleibt
         add_footer(self)
 
         bottom = ttk.Frame(self, padding=(10, 4, 10, 4))
@@ -766,7 +717,6 @@ class DokuDingsApp(tk.Tk):
         self.stamm_view.pack(fill=tk.BOTH, expand=True)
 
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
-        self.after(60, self._apply_xp_tab_skins)
 
         status_box = ttk.Frame(bottom)
         status_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
@@ -813,7 +763,6 @@ class DokuDingsApp(tk.Tk):
             self._load_records_from_db(preserve_selection=True)
 
     def _on_tab_changed(self) -> None:
-        self._apply_xp_tab_skins()
         self._sync_footer_actions()
         current_tab = self.notebook.select()
         if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
