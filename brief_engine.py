@@ -29,6 +29,13 @@ except ImportError:
     win32com = None
     HAS_WIN32 = False
 
+try:
+    import win32api  # type: ignore
+    HAS_WIN32API = True
+except ImportError:
+    win32api = None
+    HAS_WIN32API = False
+
 APP_NAME = "DokuDings"
 DEFAULT_LOG_PATH = get_log_path()
 ICO_ICON_FILENAME = "piepmatz_button.ico"
@@ -600,9 +607,9 @@ def send_outlook_template_mail(
 
         cur_subj = mail.Subject or ""
         if "[bm_Betreff]" in cur_subj:
-            mail.Subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip()
+            final_subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip() or resolved_subject
         else:
-            mail.Subject = resolved_subject
+            final_subject = resolved_subject
 
         html_body = mail.HTMLBody or ""
         text_body = mail.Body or ""
@@ -700,6 +707,9 @@ def send_outlook_template_mail(
             if att and att.exists():
                 mail.Attachments.Add(str(att))
 
+        # Betreff nach Body- und Anlagen-Zuweisung verbindlich setzen
+        mail.Subject = final_subject
+        write_log("INFO", f"Outlook-Mail wird gesendet an {mail.To} | Betreff='{mail.Subject}'")
         mail.Send()
     finally:
         mail = None
@@ -1112,6 +1122,41 @@ class WordEngine:
                 except Exception:
                     pass
 
+    def _print_pdf_attachments(self, pdf_files: list[Path], printer_name: str | None) -> None:
+        valid_pdfs = [p for p in pdf_files if p and p.exists() and p.suffix.lower() == ".pdf"]
+        if not valid_pdfs:
+            return
+        if sys.platform != "win32" or not HAS_WIN32API or win32api is None:
+            write_log("WARN", "PDF-Anhang-Druck nur unter Windows mit pywin32/win32api unterstützt.")
+            return
+
+        for pdf_path in valid_pdfs:
+            sent = False
+            if printer_name:
+                try:
+                    rc = win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', ".", 0)
+                    if rc > 32:
+                        sent = True
+                        write_log("INFO", f"PDF-Anhang an Drucker gesendet (printto): {pdf_path.name} -> {printer_name}")
+                    else:
+                        write_log("WARN", f"printto für {pdf_path.name} lieferte Code {rc} – versuche print.")
+                except Exception as exc:
+                    write_log("WARN", f"printto für {pdf_path.name} fehlgeschlagen: {exc}")
+
+            if not sent:
+                try:
+                    rc = win32api.ShellExecute(0, "print", str(pdf_path), None, ".", 0)
+                    if rc > 32:
+                        sent = True
+                        write_log("INFO", f"PDF-Anhang an Standarddrucker gesendet (print): {pdf_path.name}")
+                    else:
+                        write_log("WARN", f"PDF-Anhang konnte nicht gedruckt werden ({pdf_path.name}), Code={rc}.")
+                except Exception as exc:
+                    write_log("WARN", f"PDF-Anhang-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
+
+            if sent:
+                time.sleep(1.0)
+
     def generate_letter(
         self,
         data: dict,
@@ -1120,6 +1165,7 @@ class WordEngine:
         center_attachments: bool = False,
         pdf_output: Path | None = None,
         print_job: bool = False,
+        print_attachments: bool = False,
         printer_name: str | None = None,
         signature_path: Path | None = None,
         logo_path: Path | None = None,
@@ -1181,7 +1227,7 @@ class WordEngine:
                 )
                 if deferred_pdfs:
                     _merge_pdf_attachments(pdf_output, deferred_pdfs)
-            elif deferred_pdfs:
+            elif deferred_pdfs and not (print_job and print_attachments):
                 write_log(
                     "WARN",
                     f"{len(deferred_pdfs)} PDF-Anhang/Anhänge übersprungen, da kein pdf_output gesetzt wurde.",
@@ -1189,6 +1235,8 @@ class WordEngine:
 
             if print_job:
                 self._print_with_fallback(doc, printer_name)
+                if print_attachments and deferred_pdfs:
+                    self._print_pdf_attachments(deferred_pdfs, printer_name)
         finally:
             try:
                 doc.Close(SaveChanges=0)
