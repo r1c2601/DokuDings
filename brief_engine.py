@@ -607,9 +607,9 @@ def send_outlook_template_mail(
 
         cur_subj = mail.Subject or ""
         if "[bm_Betreff]" in cur_subj:
-            final_subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip() or resolved_subject
+            mail.Subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip()
         else:
-            final_subject = resolved_subject
+            mail.Subject = resolved_subject
 
         html_body = mail.HTMLBody or ""
         text_body = mail.Body or ""
@@ -707,9 +707,6 @@ def send_outlook_template_mail(
             if att and att.exists():
                 mail.Attachments.Add(str(att))
 
-        # Betreff nach Body- und Anlagen-Zuweisung verbindlich setzen
-        mail.Subject = final_subject
-        write_log("INFO", f"Outlook-Mail wird gesendet an {mail.To} | Betreff='{mail.Subject}'")
         mail.Send()
     finally:
         mail = None
@@ -1134,12 +1131,14 @@ class WordEngine:
             sent = False
             if printer_name:
                 try:
+                    params = f'"{pdf_path}" "{printer_name}"'
                     rc = win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', ".", 0)
                     if rc > 32:
                         sent = True
                         write_log("INFO", f"PDF-Anhang an Drucker gesendet (printto): {pdf_path.name} -> {printer_name}")
                     else:
                         write_log("WARN", f"printto für {pdf_path.name} lieferte Code {rc} – versuche print.")
+                        _ = params
                 except Exception as exc:
                     write_log("WARN", f"printto für {pdf_path.name} fehlgeschlagen: {exc}")
 
