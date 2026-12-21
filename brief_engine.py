@@ -1,1198 +1,2979 @@
 from __future__ import annotations
 
-import base64
-import csv
 import datetime
-import gc
-import html
 import json
-import os
-import re
+import queue
 import shutil
-import subprocess
-import sys
-import tempfile
-import time
-import uuid
-import xml.etree.ElementTree as ET
-import zipfile
+import threading
+import tkinter as tk
+import traceback
 from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Any, Callable
 
-from db_core import get_log_path, resolve_company_images_dir
+from PIL import Image, ImageTk
 
-try:
-    import pythoncom
-    import win32com.client
-    HAS_WIN32 = True
-except ImportError:
-    pythoncom = None
-    win32com = None
-    HAS_WIN32 = False
-
-APP_NAME = "DokuDings"
-DEFAULT_LOG_PATH = get_log_path()
-ICO_ICON_FILENAME = "piepmatz_button.ico"
-MAIL_TEMPLATE_FILENAME = "mailvorlage.oft"
-SIGNATURE_MARKER = "[bm_Unterschrift]"
-SIGNATURE_BOOKMARK = "bm_Unterschrift"
-LOGO_MARKER = "[bm_Logo]"
-LOGO_BOOKMARK = "bm_Logo"
-
-DEFAULT_LOGO_HEIGHT_PT = 46.0
-DEFAULT_LOGO_MAX_WIDTH_PT = 260.0
-DEFAULT_SIGNATURE_HEIGHT_PT = 38.0
-DEFAULT_SIGNATURE_MAX_WIDTH_PT = 160.0
-
-HEADER_FOOTER_BLOCK_KEYS = (
-    "bm_Absenderzeile",
-    "bm_Fuss_Links",
-    "bm_Fuss_Mitte",
-    "bm_Fuss_Rechts",
+from brief_engine import (
+    DEFAULT_LOGO_HEIGHT_PT,
+    HAS_WIN32,
+    ICO_ICON_FILENAME,
+    MAIL_TEMPLATE_FILENAME,
+    WordEngine,
+    build_address_block,
+    build_salutation,
+    clear_image_cache,
+    format_eur,
+    format_percent,
+    list_physical_printers,
+    pick_value,
+    pythoncom,
+    read_records,
+    read_text_from_file,
+    resolve_logo_path,
+    resource_path,
+    sanitize_filename,
+    send_outlook_template_mail,
+    win32com,
+    write_log,
+)
+from db_core import (
+    APP_VERSION,
+    backup_sqlite_db,
+    connect_sqlite,
+    get_log_path,
+    init_data_db,
+    init_me_db,
+    is_in_app_tree,
+    load_bootstrap,
+    needs_first_run,
+    resolve_company_images_dir,
+    resolve_default_dirs,
+    resolve_me_db_path,
+    save_bootstrap,
+)
+from image_utils import remove_white_background
+from stammdaten_view import StammdatenView
+from ui_dialogs import (
+    add_footer,
+    confirm_disconnect_db,
+    confirm_unsaved_changes,
+    run_first_start_wizard,
 )
 
-VIRTUAL_PRINTER_KEYWORDS = (
-    "onenote",
-    "microsoft print to pdf",
-    "adobe pdf",
-    "foxit",
-    "cutepdf",
-    "bullzip",
-    "do-pdf",
-    "dopdf",
-    "snagit",
-    "fax",
-    "xps",
-    "send to",
-)
+SYSTEM_DEFAULT_PRINTER_LABEL = "(Systemstandarddrucker)"
+PERSONAL_PROFILE_LABEL = "[Privat] Eigene Absenderzeile"
 
-COM_CALL_REJECTED_CODES = {-2147418111, 0x80010001}
+DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
+    ("[bm_Anschrift]", "Anschrift"),
+    ("[bm_Anrede]", "Anrede"),
+    ("[bm_Datum]", "Datum"),
+    ("[bm_Betreff]", "Betreff"),
+    ("[bm_Text]", "Text"),
+    ("[bm_Anlage]", "Anlage"),
+    ("[bm_Anlagen]", "Anlagen"),
+    ("[bm_Bearbeiter]", "Bearbeiter"),
+    ("[bm_GrussName]", "GrussName"),
+    ("[bm_Position]", "Position"),
+    ("[bm_Abteilung]", "Abteilung"),
+    ("[bm_Telefon]", "Telefon"),
+    ("[bm_Fax]", "Fax"),
+    ("[bm_EMail]", "eigene E-Mail-Adresse"),
+    ("[bm_AlterPreis]", "Alter Preis"),
+    ("[bm_neuerPreis]", "neuer Preis"),
+    ("[bm_Steigerung_Prozent]", "Steigerung in %"),
+    ("[bm_Unterschrift]", "Unterschrift"),
+    ("[bm_Logo]", "Logo"),
+    ("[bm_Absenderzeile]", "Absenderzeile"),
+    ("[bm_Fuss_Links]", "Fußzeile links"),
+    ("[bm_Fuss_Mitte]", "Fußzeile mitte"),
+    ("[bm_Fuss_Rechts]", "Fußzeile rechts"),
+]
 
-# Einfacher RAM-Cache für Logos/Signaturen (Schlüssel: (resolved_path, mtime_ns))
-_IMAGE_BYTES_CACHE: dict[tuple[str, int], bytes] = {}
-
-
-def clear_image_cache() -> None:
-    _IMAGE_BYTES_CACHE.clear()
-
-
-def _read_image_cached(path: Path) -> bytes:
-    resolved = path.resolve()
-    stat = resolved.stat()
-    key = (str(resolved), stat.st_mtime_ns)
-    cached = _IMAGE_BYTES_CACHE.get(key)
-    if cached is not None:
-        return cached
-    data = resolved.read_bytes()
-    _IMAGE_BYTES_CACHE[key] = data
-    return data
+DEFAULT_PLACEHOLDERS = [code for code, _ in DEFAULT_PLACEHOLDER_ITEMS]
 
 
-def _extract_com_hresult(exc: BaseException) -> int | None:
-    args = getattr(exc, "args", None)
-    if isinstance(args, (list, tuple)) and args:
-        first = args[0]
-        if isinstance(first, int):
-            return first
-    hresult = getattr(exc, "hresult", None)
-    if isinstance(hresult, int):
-        return hresult
-    return None
+class _HoverTooltip:
+    """Einfacher Mouseover-Tooltip für dynamischen Pfad-Status."""
 
+    def __init__(self, widget: tk.Widget, text_provider: Callable[[], str]) -> None:
+        self.widget = widget
+        self.text_provider = text_provider
+        self._tip_win: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
 
-def _com_retry(func, *args, retries: int = 5, base_delay: float = 0.25, **kwargs):
-    last_exc: BaseException | None = None
-    for attempt in range(retries):
-        try:
-            return func(*args, **kwargs)
-        except Exception as exc:
-            last_exc = exc
-            hr = _extract_com_hresult(exc)
-            if hr not in COM_CALL_REJECTED_CODES or attempt >= retries - 1:
-                raise
-            delay = base_delay * (attempt + 1)
-            write_log(
-                "WARN",
-                f"Word-COM busy (RPC_E_CALL_REJECTED), Retry {attempt + 1}/{retries - 1} in {delay:.2f}s",
-            )
-            time.sleep(delay)
-    if last_exc is not None:
-        raise last_exc
-    return None
-
-
-def _create_temp_pdf_path(target_pdf: Path) -> Path:
-    fd, tmp_name = tempfile.mkstemp(prefix=".dokudings_merge_", suffix=".pdf", dir=str(target_pdf.parent))
-    os.close(fd)
-    return Path(tmp_name)
-
-
-def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
-    """Hängt PDF-Anlagen verlustfrei und atomar an main_pdf an (pypdf/PyPDF2 oder fitz)."""
-    valid_pdfs = [p for p in pdf_attachments if p and p.exists() and p.suffix.lower() == ".pdf"]
-    if not valid_pdfs:
-        return
-
-    # 1. Versuch: pypdf / PyPDF2
-    writer = None
-    reader_cls = None
-    try:
-        from pypdf import PdfReader, PdfWriter  # type: ignore
-
-        writer = PdfWriter()
-        reader_cls = PdfReader
-    except ImportError:
-        try:
-            from PyPDF2 import PdfReader, PdfWriter  # type: ignore
-
-            writer = PdfWriter()
-            reader_cls = PdfReader
-        except ImportError:
-            writer = None
-            reader_cls = None
-
-    if writer is not None and reader_cls is not None:
-        tmp_out = _create_temp_pdf_path(main_pdf)
-        try:
-            main_reader = reader_cls(str(main_pdf))
-            for page in main_reader.pages:
-                writer.add_page(page)
-            for att_pdf in valid_pdfs:
-                try:
-                    att_reader = reader_cls(str(att_pdf))
-                    for page in att_reader.pages:
-                        writer.add_page(page)
-                except Exception as exc:
-                    write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
-            with tmp_out.open("wb") as f:
-                writer.write(f)
-            os.replace(str(tmp_out), str(main_pdf))
+    def _show(self, _event=None) -> None:
+        if self._tip_win is not None:
             return
-        except Exception as exc:
-            write_log("WARN", f"pypdf/PyPDF2 PDF-Merge fehlgeschlagen, versuche PyMuPDF: {exc}")
-            tmp_out.unlink(missing_ok=True)
+        text = (self.text_provider() or "").strip()
+        if not text:
+            return
+        x = self.widget.winfo_rootx() + 18
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        win = tk.Toplevel(self.widget)
+        win.wm_overrideredirect(True)
+        win.wm_geometry(f"+{x}+{y}")
+        lbl = tk.Label(
+            win,
+            text=text,
+            justify=tk.LEFT,
+            background="#ffffe0",
+            foreground="#111111",
+            relief=tk.SOLID,
+            borderwidth=1,
+            padx=8,
+            pady=6,
+            font=("Segoe UI", 9),
+        )
+        lbl.pack()
+        self._tip_win = win
 
-    # 2. Versuch: PyMuPDF (fitz)
-    tmp_out = _create_temp_pdf_path(main_pdf)
-    try:
-        import fitz  # type: ignore
+    def _hide(self, _event=None) -> None:
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except Exception:
+                pass
+            self._tip_win = None
 
-        doc = fitz.open(str(main_pdf))
-        try:
-            for att_pdf in valid_pdfs:
-                try:
-                    src = fitz.open(str(att_pdf))
-                    try:
-                        doc.insert_pdf(src)
-                    finally:
-                        src.close()
-                except Exception as exc:
-                    write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
-            doc.save(str(tmp_out))
-        finally:
-            doc.close()
-        os.replace(str(tmp_out), str(main_pdf))
-        return
-    except ImportError:
-        tmp_out.unlink(missing_ok=True)
+
+class DokuDingsApp(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title(f"DokuDings {APP_VERSION}")
+        self.geometry("1240x820")
+        self.minsize(980, 680)
+
+        self.ico_file = resource_path(ICO_ICON_FILENAME)
+        if self.ico_file.exists():
+            try:
+                self.iconbitmap(default=str(self.ico_file))
+            except Exception as exc:
+                write_log("WARN", f"ICO-Icon konnte nicht geladen werden ({self.ico_file}): {exc}")
+
+        if needs_first_run():
+            self.withdraw()
+            ok = run_first_start_wizard(self)
+            if not ok:
+                self.destroy()
+                return
+            self.deiconify()
+
+        self.data_dir, self.images_dir = resolve_default_dirs()
+        cfg = load_bootstrap()
+
+        saved_me_db = cfg.get("me_db_path")
+        if saved_me_db and Path(saved_me_db).parent.exists():
+            self.me_db_path: Path = Path(saved_me_db)
+        else:
+            self.me_db_path = resolve_me_db_path()
+
+        init_me_db(self.me_db_path)
+
+        saved_data_db = cfg.get("data_db_path")
+        self.data_db_path: Path | None = Path(saved_data_db) if saved_data_db else None
+        self.data_db_readonly: bool = True
+        if cfg.get("data_db_readonly") is not True:
+            cfg["data_db_readonly"] = True
+            save_bootstrap(cfg)
+        if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
+            init_data_db(self.data_db_path)
+
+        saved_tpl = cfg.get("vorlage_path")
+        self.tpl_path: Path | None = Path(saved_tpl) if saved_tpl else None
+
+        self.placeholder_items: list[tuple[str, str]] = self._load_placeholder_items()
+        self.placeholders: list[str] = [code for code, _ in self.placeholder_items]
+
+        self.records: list[dict[str, Any]] = []
+        self.visible_indices: list[int] = []
+        self.selected_indices: set[int] = set()
+        self.column_filters: dict[str, set[str]] = {}
+        self.attachments: list[Path] = []
+        self.group_vars: dict[int, tk.BooleanVar] = {}
+        self._filter_after_id: str | None = None
+
+        self.profiles: list[dict[str, Any]] = []
+        self.temp_profile_override: dict[str, str] | None = None
+
+        self.dirty = False
+        self.sign_preview_img: ImageTk.PhotoImage | None = None
+        self.logo_preview_img: ImageTk.PhotoImage | None = None
+        self._is_running = False
+        self._stop_event = threading.Event()
+        self._job_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+        self._build_ui()
+        self._load_settings_into_ui()
+        self._refresh_printer_choices()
+        self._update_db_path_ui()
+        self._reload_profiles()
+        self._reload_textbausteine()
+        self._init_source_mode()
+        self._refresh_backup_status()
+
+        self.after(100, self._poll_job_queue)
+        self.bind("<F4>", lambda _e: self._on_exit())
+        self.protocol("WM_DELETE_WINDOW", self._on_exit)
         write_log(
-            "WARN",
-            "Kein PDF-Merge-Paket (pypdf/PyPDF2/fitz) installiert – PDF-Anhänge wurden nicht an das PDF angehängt.",
+            "INFO",
+            f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
-    except Exception as exc:
-        tmp_out.unlink(missing_ok=True)
-        write_log("WARN", f"PyMuPDF PDF-Merge fehlgeschlagen: {exc}")
 
+    @staticmethod
+    def _normalize_text_for_dup_check(text: str) -> str:
+        return " ".join((text or "").lower().split())
 
-def list_physical_printers() -> list[str]:
-    """
-    Ermittelt installierte Drucker unter Windows primär über win32print
-    (inkl. Offline-/Netzwerkdrucker, ohne PowerShell-Hänger) und fällt bei Bedarf
-    auf Get-Printer zurück.
-    """
-    if sys.platform != "win32":
-        return []
+    @staticmethod
+    def _normalize_placeholder_items(raw: Any) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        if not isinstance(raw, list):
+            return items
+        for entry in raw:
+            if isinstance(entry, dict):
+                code = str(entry.get("code") or "").strip()
+                label = str(entry.get("label") or "").strip()
+                if code:
+                    items.append((code, label))
+            elif isinstance(entry, (list, tuple)) and entry:
+                code = str(entry[0] or "").strip()
+                label = str(entry[1] or "").strip() if len(entry) > 1 else ""
+                if code:
+                    items.append((code, label))
+            else:
+                code = str(entry or "").strip()
+                if code:
+                    items.append((code, ""))
+        return items
 
-    names: list[str] = []
-    try:
-        import win32print  # type: ignore
-
-        flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
-        for info in win32print.EnumPrinters(flags, None, 2):
-            name = str(info.get("pPrinterName") or "").strip()
-            driver = str(info.get("pDriverName") or "").lower()
-            port = str(info.get("pPortName") or "").lower()
-            if not name:
-                continue
-            if port.startswith(("portprompt", "nul:", "shrfax", "xpsport")):
-                continue
-            combined = f"{name.lower()} {driver} {port}"
-            if any(kw in combined for kw in VIRTUAL_PRINTER_KEYWORDS):
-                continue
-            if name not in names:
-                names.append(name)
-        if names:
-            return sorted(names, key=str.lower)
-    except Exception as exc:
-        write_log("WARN", f"win32print EnumPrinters fehlgeschlagen, nutze PowerShell-Fallback: {exc}")
-
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        (
-            "$ErrorActionPreference='SilentlyContinue'; "
-            "Get-Printer | Select-Object Name,DriverName,PortName,Attributes | ConvertTo-Json -Compress"
-        ),
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=12,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        raw = (proc.stdout or "").strip()
-        if not raw:
-            write_log("WARN", f"Get-Printer leer. stderr={proc.stderr!r}")
-            return []
-        parsed = json.loads(raw)
-        entries = parsed if isinstance(parsed, list) else [parsed]
-        for e in entries:
-            if not isinstance(e, dict):
-                continue
-            name = str(e.get("Name") or "").strip()
-            driver = str(e.get("DriverName") or "").lower()
-            port = str(e.get("PortName") or "").lower()
-            attrs = int(e.get("Attributes") or 0)
-            if not name:
-                continue
-            if port.startswith(("portprompt", "nul:", "shrfax", "xpsport")):
-                continue
-            combined = f"{name.lower()} {driver} {port}"
-            if any(kw in combined for kw in VIRTUAL_PRINTER_KEYWORDS):
-                continue
-            _ = attrs
-            if name not in names:
-                names.append(name)
-        return sorted(names, key=str.lower)
-    except Exception as exc:
-        write_log("WARN", f"Physische Drucker konnten nicht abgefragt werden: {exc}")
-        return []
-
-
-def resolve_logo_path(
-    logo_filename: str | None,
-    data_db_path: Path | None = None,
-    me_db_path: Path | None = None,
-) -> Path | None:
-    if not logo_filename or not str(logo_filename).strip():
-        return None
-    raw = Path(str(logo_filename).strip())
-    if raw.is_absolute() and raw.exists():
-        return raw
-
-    candidates: list[Path] = [
-        resolve_company_images_dir(data_db_path) / raw.name,
-    ]
-    if data_db_path:
-        candidates.append(data_db_path.parent / "company_images" / raw.name)
-    if me_db_path:
-        candidates.append(me_db_path.parent / "company_images" / raw.name)
-        candidates.append(me_db_path.parent / "images" / raw.name)
-    candidates.append(resource_path(raw.name))
-
-    for c in candidates:
-        if c.exists() and c.is_file():
-            return c
-    return None
-
-
-def resource_path(relative_name: str) -> Path:
-    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    return base_dir / relative_name
-
-
-def write_log(level: str, message: str, log_path: Path | None = None) -> None:
-    target = log_path or get_log_path()
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with target.open("a", encoding="utf-8") as f:
-            f.write(f"[{ts}] [{level}] {message}\n")
-    except OSError:
-        pass
-
-
-def read_text_from_file(file_path: Path) -> str:
-    ext = file_path.suffix.lower()
-    if ext == ".txt":
-        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+    def _load_placeholder_items(self) -> list[tuple[str, str]]:
+        db_items: list[tuple[str, str]] = []
+        if self.data_db_path and self.data_db_path.exists():
             try:
-                return file_path.read_text(encoding=enc)
-            except UnicodeDecodeError:
-                continue
-        raise ValueError("TXT-Kodierung konnte nicht erkannt werden.")
-    if ext == ".docx":
-        with zipfile.ZipFile(file_path, "r") as zf:
-            xml_bytes = zf.read("word/document.xml")
-        root = ET.fromstring(xml_bytes)
-        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-        paragraphs = []
-        for p in root.findall(".//w:body/w:p", ns):
-            texts = [t.text for t in p.findall(".//w:t", ns) if t.text]
-            paragraphs.append("".join(texts))
-        return "\n".join(paragraphs).strip()
-    raise ValueError(f"Nicht unterstütztes Textformat: {ext} (erlaubt: .docx, .txt)")
-
-
-def format_eur(value: str) -> str:
-    if value is None:
-        return ""
-    s = str(value).strip()
-    if not s or "€" in s:
-        return s
-    cleaned = s.replace(" ", "").replace("\u00a0", "")
-    if "," in cleaned and "." in cleaned:
-        if cleaned.rfind(",") > cleaned.rfind("."):
-            cleaned = cleaned.replace(".", "").replace(",", ".")
-        else:
-            cleaned = cleaned.replace(",", "")
-    elif "," in cleaned:
-        cleaned = cleaned.replace(",", ".")
-    try:
-        num = float(cleaned)
-        formatted = f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-        return f"{formatted} €"
-    except ValueError:
-        return s
-
-
-def format_percent(value: str) -> str:
-    if value is None:
-        return ""
-    s = str(value).strip()
-    if not s or "%" in s:
-        return s
-    cleaned = s.replace(",", ".")
-    try:
-        num = float(cleaned)
-        if 0 < abs(num) < 1:
-            num *= 100.0
-        return f"{num:.1f} %".replace(".", ",")
-    except ValueError:
-        return s
-
-
-def sanitize_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", name.strip())
-    cleaned = re.sub(r"\s+", "_", cleaned)
-    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
-    return cleaned[:120] or "Brief"
-
-
-def resolve_subject_fallback(placeholders: dict[str, str], subject: str | None) -> str:
-    for candidate in (
-        subject,
-        placeholders.get("bm_Betreff"),
-        placeholders.get("Betreff"),
-        placeholders.get("subject"),
-    ):
-        if candidate and str(candidate).strip():
-            return str(candidate).strip()
-
-    firma = (placeholders.get("bm_Anschrift") or "").splitlines()[0].strip() if placeholders.get("bm_Anschrift") else ""
-    datum = (placeholders.get("bm_Datum") or "").strip()
-    parts = [p for p in (firma, datum) if p]
-    fallback = f"Mitteilung – {' – '.join(parts)}" if parts else "Mitteilung"
-    write_log("WARN", f"Leerer Betreff abgefangen; Fallback verwendet: '{fallback}'")
-    return fallback
-
-
-def _detect_header_index(rows: list[list[str]]) -> int:
-    known_headers = {
-        "firma", "person", "name", "vorname", "nachname",
-        "strasse", "straße", "anschrift", "plzort", "plz", "ort", "mail", "email", "e-mail",
-    }
-    for idx, r in enumerate(rows[:15]):
-        cleaned_cells = {c.strip().lower() for c in r if c and c.strip()}
-        if len(cleaned_cells & known_headers) >= 2:
-            return idx
-    return 0
-
-
-def _rows_to_records(raw_rows: list[list[str]]) -> list[dict]:
-    if not raw_rows:
-        return []
-    header_idx = _detect_header_index(raw_rows)
-    headers = [h.strip() for h in raw_rows[header_idx]]
-    records = []
-    for r in raw_rows[header_idx + 1 :]:
-        vals = [c.strip() for c in r]
-        if not any(vals):
-            continue
-        first_cell = vals[0].lower() if vals else ""
-        if first_cell.startswith(("gesamt", "summe", "hinweis")):
-            continue
-        rec = {}
-        for idx, h in enumerate(headers):
-            if not h:
-                continue
-            rec[h] = vals[idx] if idx < len(vals) else ""
-        if any(rec.values()):
-            records.append(rec)
-    return records
-
-
-def read_records(file_path: Path) -> list[dict]:
-    ext = file_path.suffix.lower()
-    if ext == ".csv":
-        for enc in ("utf-8-sig", "cp1252", "latin-1"):
-            try:
-                with file_path.open("r", encoding=enc, newline="") as f:
-                    sample = f.read(2048)
-                    f.seek(0)
-                    delim = ";" if sample.count(";") >= sample.count(",") else ","
-                    reader = csv.reader(f, delimiter=delim)
-                    raw_rows = [[(c or "").strip() for c in row] for row in reader]
-                    return _rows_to_records(raw_rows)
-            except UnicodeDecodeError:
-                continue
-        raise ValueError("CSV-Kodierung konnte nicht erkannt werden.")
-    if ext in (".xlsx", ".xlsm"):
-        import openpyxl
-
-        wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-        ws = wb.active
-        raw_rows = [
-            ["" if cell is None else str(cell).strip() for cell in r]
-            for r in ws.iter_rows(values_only=True)
-        ]
-        wb.close()
-        return _rows_to_records(raw_rows)
-    raise ValueError(f"Nicht unterstütztes Dateiformat: {ext}")
-
-
-def pick_value(rec: dict, *candidates: str) -> str:
-    lower_map = {k.lower(): v for k, v in rec.items()}
-    for c in candidates:
-        if c.lower() in lower_map and lower_map[c.lower()]:
-            return lower_map[c.lower()]
-    return ""
-
-
-def build_address_block(rec: dict) -> str:
-    firma = pick_value(rec, "Firma", "Unternehmen", "Institution", "Betrieb", "Organisation")
-    person = pick_value(rec, "Person", "Ansprechpartner", "Name", "Vollname", "Kontakt")
-    if not person:
-        vorname = pick_value(rec, "Vorname", "FirstName")
-        nachname = pick_value(rec, "Nachname", "Familienname", "LastName")
-        person = f"{vorname} {nachname}".strip()
-
-    zusatz = pick_value(rec, "Zusatz", "Abteilung", "Position", "Funktion", "Adresszusatz")
-    strasse = pick_value(rec, "Strasse", "Straße", "Anschrift", "Street")
-    hausnr = pick_value(rec, "Hausnummer", "Hausnr", "Nr", "HouseNumber")
-    if hausnr and hausnr.lower() not in str(strasse).lower():
-        strasse = f"{strasse} {hausnr}".strip()
-
-    plz_ort = pick_value(rec, "PLZOrt", "PLZ_Ort", "PLZ / Ort")
-    if not plz_ort:
-        plz = pick_value(rec, "PLZ", "Postleitzahl", "Zip")
-        ort = pick_value(rec, "Ort", "Stadt", "Wohnort", "City")
-        plz_ort = f"{plz} {ort}".strip()
-
-    lines = []
-    if firma:
-        lines.append(firma)
-    if person and person.lower() != firma.lower():
-        lines.append(person)
-    if zusatz and zusatz.lower() not in (firma.lower(), person.lower()):
-        lines.append(zusatz)
-    if strasse:
-        lines.append(strasse)
-    if plz_ort:
-        lines.append(plz_ort)
-    return "\r".join(lines)
-
-
-def build_salutation(rec: dict) -> str:
-    anrede = pick_value(rec, "Anrede", "Briefanrede")
-    if anrede:
-        return anrede.replace(",,", ",").strip()
-    person = pick_value(rec, "Person", "Ansprechpartner", "Name")
-    if not person:
-        vorname = pick_value(rec, "Vorname")
-        nachname = pick_value(rec, "Nachname", "Familienname")
-        person = f"{vorname} {nachname}".strip()
-    if person.lower().startswith("herr "):
-        return f"Sehr geehrter {person},"
-    if person.lower().startswith("frau "):
-        return f"Sehr geehrte {person},"
-    return "Sehr geehrte Damen und Herren,"
-
-
-def send_outlook_template_mail(
-    template_oft: Path,
-    mail_to: str,
-    subject: str,
-    placeholders: dict[str, str],
-    attachments: list[Path],
-    signature_path: Path | None = None,
-    logo_path: Path | None = None,
-    logo_height_pt: float = DEFAULT_LOGO_HEIGHT_PT,
-) -> None:
-    if not HAS_WIN32 or win32com is None:
-        raise RuntimeError("pywin32 ist nicht installiert.")
-    if not template_oft.exists():
-        raise FileNotFoundError(
-            f"Outlook-Vorlage nicht gefunden: {template_oft}\n"
-            f"Bitte '{MAIL_TEMPLATE_FILENAME}' zentral oder im Ordner von me.db ablegen."
-        )
-    if not mail_to or not mail_to.strip():
-        raise ValueError("Keine Empfänger-E-Mail-Adresse angegeben.")
-
-    resolved_subject = resolve_subject_fallback(placeholders, subject)
-    logo_h_px = max(16, min(160, int(round(float(logo_height_pt)))))
-
-    base_placeholders = {
-        "bm_Anrede": "",
-        "bm_Text": "",
-        "bm_Anlage": "",
-        "bm_Anlagen": "",
-        "bm_GrussName": "",
-        "bm_Bearbeiter": "",
-        "bm_Betreff": resolved_subject,
-        "bm_Datum": "",
-        "bm_Mail": mail_to.strip(),
-        "bm_neuerPreis": "",
-        "bm_AlterPreis": "",
-        "bm_Steigerung_Prozent": "",
-        "bm_Absenderzeile": "",
-        "bm_Fuss_Links": "",
-        "bm_Fuss_Mitte": "",
-        "bm_Fuss_Rechts": "",
-    }
-    for k, v in (placeholders or {}).items():
-        base_placeholders[k] = "" if v is None else str(v)
-
-    if not base_placeholders.get("bm_Anlagen") and base_placeholders.get("bm_Anlage"):
-        base_placeholders["bm_Anlagen"] = base_placeholders["bm_Anlage"]
-    if not base_placeholders.get("bm_GrussName") and base_placeholders.get("bm_Bearbeiter"):
-        base_placeholders["bm_GrussName"] = base_placeholders["bm_Bearbeiter"]
-    if not base_placeholders.get("bm_Betreff"):
-        base_placeholders["bm_Betreff"] = resolved_subject
-
-    tag_gap = "(?:<[^>]+>)*"
-
-    def _replace_html_marker(html_str: str, marker: str, replacement_html: str) -> tuple[str, bool]:
-        if marker in html_str:
-            return html_str.replace(marker, replacement_html), True
-        pattern = re.compile(tag_gap.join(re.escape(ch) for ch in marker), flags=re.DOTALL)
-        new_str, count = pattern.subn(lambda _m: replacement_html, html_str)
-        return new_str, count > 0
-
-    outlook = win32com.client.Dispatch("Outlook.Application")
-    mail = None
-    try:
-        mail = outlook.CreateItemFromTemplate(str(template_oft))
-        mail.To = mail_to.strip()
-
-        cur_subj = mail.Subject or ""
-        if "[bm_Betreff]" in cur_subj:
-            mail.Subject = cur_subj.replace("[bm_Betreff]", base_placeholders["bm_Betreff"]).strip()
-        else:
-            mail.Subject = resolved_subject
-
-        html_body = mail.HTMLBody or ""
-        text_body = mail.Body or ""
-
-        ordered_keys = ["bm_Text"] + [k for k in base_placeholders if k != "bm_Text"]
-
-        replaced_text_in_html = False
-        for key in ordered_keys:
-            val = (
-                (base_placeholders.get(key) or "").strip()
-                if key in HEADER_FOOTER_BLOCK_KEYS
-                else base_placeholders.get(key, "")
-            )
-            needle = f"[{key}]"
-            norm_txt = val.replace("\r\n", "\n").replace("\r", "\n")
-            html_val = "<br>".join(html.escape(line) for line in norm_txt.split("\n")) if norm_txt else ""
-
-            if html_body:
-                html_body, did_rep = _replace_html_marker(html_body, needle, html_val)
-                if did_rep and key == "bm_Text":
-                    replaced_text_in_html = True
-
-            if needle in text_body:
-                text_body = text_body.replace(needle, norm_txt)
-
-        # Logo: strikt inline per cid (niemals als normale Anlage mit Büroklammer!)
-        cid_logo = "dokudings_logo_inline"
-        if logo_path and logo_path.exists():
-            try:
-                logo_bytes = _read_image_cached(logo_path)
-                logo_b64 = base64.b64encode(logo_bytes).decode("ascii")
-                ext = logo_path.suffix.lower().lstrip(".") or "png"
-                mime = "jpeg" if ext in ("jpg", "jpeg") else ext
-                logo_html = (
-                    f'<img src="cid:{cid_logo}" alt="Logo" '
-                    f'style="max-height:{logo_h_px}px;max-width:260px;width:auto;height:auto;">'
-                )
-                att_logo = mail.Attachments.Add(str(logo_path))
+                conn = connect_sqlite(self.data_db_path, read_only=True)
                 try:
-                    att_logo.PropertyAccessor.SetProperty(
-                        "http://schemas.microsoft.com/mapi/proptag/0x3712001F", cid_logo
-                    )
-                except Exception:
-                    logo_html = (
-                        f'<img src="data:image/{mime};base64,{logo_b64}" alt="Logo" '
-                        f'style="max-height:{logo_h_px}px;max-width:260px;width:auto;height:auto;">'
-                    )
-            except Exception as exc:
-                write_log("WARN", f"Inline-Logo konnte nicht eingebettet werden ({logo_path.name}): {exc}")
-                logo_html = ""
-        else:
-            logo_html = ""
-
-        if html_body:
-            html_body, _ = _replace_html_marker(html_body, LOGO_MARKER, logo_html)
-
-        # Unterschrift
-        if signature_path and signature_path.exists():
-            sig_bytes = _read_image_cached(signature_path)
-            ext = signature_path.suffix.lower().lstrip(".") or "png"
-            mime = "jpeg" if ext in ("jpg", "jpeg") else ext
-            b64 = base64.b64encode(sig_bytes).decode("ascii")
-            sig_html = (
-                f'<img src="data:image/{mime};base64,{b64}" alt="Unterschrift" '
-                f'style="max-height:42px;max-width:220px;width:auto;height:auto;">'
-            )
-        else:
-            sig_html = ""
-
-        if html_body:
-            html_body, _ = _replace_html_marker(html_body, SIGNATURE_MARKER, sig_html)
-            if not replaced_text_in_html and base_placeholders.get("bm_Text").strip():
-                norm_txt = base_placeholders["bm_Text"].replace("\r\n", "\n").replace("\r", "\n")
-                intro_html = "<p>" + "<br>".join(html.escape(line) for line in norm_txt.split("\n")) + "</p>"
-                lower_html = html_body.lower()
-                body_pos = lower_html.find("<body")
-                if body_pos != -1:
-                    gt_pos = html_body.find(">", body_pos)
-                    if gt_pos != -1:
-                        html_body = html_body[: gt_pos + 1] + intro_html + html_body[gt_pos + 1 :]
-                    else:
-                        html_body = intro_html + html_body
-                else:
-                    html_body = intro_html + html_body
-            mail.HTMLBody = html_body
-        else:
-            norm_txt = base_placeholders.get("bm_Text", "").replace("\r\n", "\n").replace("\r", "\n")
-            text_body = text_body.replace(SIGNATURE_MARKER, "").replace(LOGO_MARKER, "")
-            if norm_txt and "[bm_Text]" not in (mail.Body or ""):
-                mail.Body = f"{norm_txt}\n\n{text_body}".strip()
-            else:
-                mail.Body = text_body
-
-        for att in attachments:
-            if att and att.exists():
-                mail.Attachments.Add(str(att))
-
-        mail.Send()
-    finally:
-        mail = None
-        outlook = None
-        gc.collect()
-
-
-class WordEngine:
-    def __init__(self, template_path: Path):
-        self.template_path = Path(template_path)
-        self.word = None
-        self._com_initialized = False
-        self._temp_dir: Path | None = None
-        self._working_template: Path | None = None
-
-    def __enter__(self):
-        if not HAS_WIN32 or win32com is None or pythoncom is None:
-            raise RuntimeError("pywin32 ist nicht installiert.")
-        if not self.template_path.exists():
-            raise FileNotFoundError(f"Word-Vorlage nicht gefunden: {self.template_path}")
-
-        pythoncom.CoInitialize()
-        self._com_initialized = True
-
-        self._temp_dir = Path(tempfile.mkdtemp(prefix="dokudings_word_"))
-        self._working_template = self._temp_dir / f"{uuid.uuid4().hex}_{self.template_path.name}"
-        shutil.copy2(self.template_path, self._working_template)
-
-        try:
-            self.word = _com_retry(win32com.client.DispatchEx, "Word.Application")
-            self.word.Visible = False
-            self.word.ScreenUpdating = False
-            self.word.DisplayAlerts = 0
-            return self
-        except Exception:
-            self.__exit__(None, None, None)
-            raise
-
-    def __exit__(self, exc_type, exc, tb):
-        word = self.word
-        self.word = None
-        if word is not None:
-            try:
-                word.ScreenUpdating = True
+                    rows = conn.execute(
+                        "SELECT code, label FROM placeholders ORDER BY sort_order, code"
+                    ).fetchall()
+                    db_items = [(str(r["code"]).strip(), str(r["label"] or "").strip()) for r in rows if r["code"]]
+                finally:
+                    conn.close()
             except Exception:
-                pass
-            try:
-                for i in range(word.Documents.Count, 0, -1):
-                    try:
-                        word.Documents(i).Close(SaveChanges=0)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            try:
-                word.Quit(SaveChanges=0)
-            except Exception:
-                pass
-            del word
+                db_items = []
 
-        gc.collect()
-
-        if self._com_initialized and pythoncom is not None:
-            try:
-                pythoncom.CoUninitialize()
-            except Exception:
-                pass
-            self._com_initialized = False
-
-        if self._temp_dir is not None:
-            shutil.rmtree(self._temp_dir, ignore_errors=True)
-            self._temp_dir = None
-            self._working_template = None
-
-    def _replace_in_range(self, target_range, needle: str, replacement: str) -> bool:
-        replaced = False
-        search_start = target_range.Start
-        search_end = target_range.End
-        while search_start < search_end:
-            r_find = target_range.Duplicate
-            r_find.SetRange(search_start, search_end)
-            f = r_find.Find
-            f.ClearFormatting()
-            f.Text = needle
-            f.Forward = True
-            f.Wrap = 0
-            f.MatchCase = False
-            f.MatchWildcards = False
-            if _com_retry(f.Execute):
-                r_find.Text = replacement
-                replaced = True
-                search_start = r_find.End
-                search_end = target_range.End
-            else:
-                break
-        return replaced
-
-    def _insert_picture_at_range(
-        self,
-        target_range,
-        picture_path: Path,
-        max_height_pt: float = 54.0,
-        max_width_pt: float = 220.0,
-        fit_to_height: bool = False,
-    ) -> None:
-        _read_image_cached(picture_path)
-        target_range.Text = ""
-        shp = _com_retry(
-            target_range.InlineShapes.AddPicture,
-            FileName=str(picture_path),
-            LinkToFile=False,
-            SaveWithDocument=True,
-            Range=target_range,
-        )
-        try:
-            shp.LockAspectRatio = -1
-            if fit_to_height:
-                shp.Height = max_height_pt
-                if shp.Width > max_width_pt:
-                    shp.Width = max_width_pt
-            else:
-                if shp.Height > max_height_pt:
-                    shp.Height = max_height_pt
-                if shp.Width > max_width_pt:
-                    shp.Width = max_width_pt
-        except Exception:
-            pass
-
-    def _replace_image_marker(
-        self,
-        doc,
-        marker: str,
-        bookmark_name: str,
-        picture_path: Path | None,
-        max_height_pt: float,
-        max_width_pt: float = 220.0,
-        fit_to_height: bool = False,
-    ) -> None:
-        has_img = bool(picture_path and picture_path.exists())
-        inserted = False
-
-        rng = doc.StoryRanges(1)
-        visited = set()
-        while rng is not None:
-            story_type = rng.StoryType
-            if story_type not in visited:
-                visited.add(story_type)
-                search_start = rng.Start
-                search_end = rng.End
-                while search_start < search_end:
-                    r_find = rng.Duplicate
-                    r_find.SetRange(search_start, search_end)
-                    f = r_find.Find
-                    f.ClearFormatting()
-                    f.Text = marker
-                    f.Forward = True
-                    f.Wrap = 0
-                    f.MatchCase = False
-                    f.MatchWildcards = False
-                    if _com_retry(f.Execute):
-                        if has_img and picture_path is not None:
-                            self._insert_picture_at_range(
-                                r_find,
-                                picture_path,
-                                max_height_pt=max_height_pt,
-                                max_width_pt=max_width_pt,
-                                fit_to_height=fit_to_height,
-                            )
-                            inserted = True
-                        else:
-                            r_find.Text = ""
-                        search_start = r_find.End
-                        search_end = rng.End
-                    else:
-                        break
-            rng = rng.NextStoryRange
-
-        for sec_idx in range(1, doc.Sections.Count + 1):
-            sec = doc.Sections(sec_idx)
-            for hf_idx in (1, 2, 3):
-                for container in (sec.Headers(hf_idx), sec.Footers(hf_idx)):
-                    try:
-                        r_hf = container.Range
-                        f = r_hf.Find
-                        f.ClearFormatting()
-                        f.Text = marker
-                        f.Forward = True
-                        f.Wrap = 0
-                        f.MatchCase = False
-                        f.MatchWildcards = False
-                        while _com_retry(f.Execute):
-                            if has_img and picture_path is not None:
-                                self._insert_picture_at_range(
-                                    r_hf,
-                                    picture_path,
-                                    max_height_pt=max_height_pt,
-                                    max_width_pt=max_width_pt,
-                                    fit_to_height=fit_to_height,
-                                )
-                                inserted = True
-                            else:
-                                r_hf.Text = ""
-                            r_hf.Collapse(0)
-                    except Exception:
-                        pass
-
-        if not inserted and doc.Bookmarks.Exists(bookmark_name):
-            r_bm = doc.Bookmarks(bookmark_name).Range
-            if has_img and picture_path is not None:
-                self._insert_picture_at_range(
-                    r_bm,
-                    picture_path,
-                    max_height_pt=max_height_pt,
-                    max_width_pt=max_width_pt,
-                    fit_to_height=fit_to_height,
-                )
-                doc.Bookmarks.Add(Name=bookmark_name, Range=r_bm)
-            else:
-                r_bm.Text = ""
-
-    def _set_placeholder(self, doc, bm_name: str, text_value: str) -> None:
-        raw_val = "" if text_value is None else str(text_value)
-        if bm_name in HEADER_FOOTER_BLOCK_KEYS:
-            raw_val = raw_val.strip()
-        clean_txt = raw_val.replace("\r\n", "\r").replace("\n", "\r")
-        if bm_name == "bm_Anrede":
-            clean_txt = clean_txt.replace(",,", ",")
-
-        needle = f"[{bm_name}]"
-        replaced = False
-
-        rng = doc.StoryRanges(1)
-        visited = set()
-        while rng is not None:
-            story_type = rng.StoryType
-            if story_type not in visited:
-                visited.add(story_type)
-                if self._replace_in_range(rng, needle, clean_txt):
-                    replaced = True
-            rng = rng.NextStoryRange
-
-        for sec_idx in range(1, doc.Sections.Count + 1):
-            sec = doc.Sections(sec_idx)
-            for hf_idx in (1, 2, 3):
+        if self.data_db_path and self.data_db_path.exists():
+            json_sidecar = self.data_db_path.parent / "placeholders.json"
+            if json_sidecar.exists():
                 try:
-                    hdr = sec.Headers(hf_idx)
-                    if self._replace_in_range(hdr.Range, needle, clean_txt):
-                        replaced = True
-                except Exception:
-                    pass
-                try:
-                    ftr = sec.Footers(hf_idx)
-                    if self._replace_in_range(ftr.Range, needle, clean_txt):
-                        replaced = True
+                    data = json.loads(json_sidecar.read_text(encoding="utf-8"))
+                    parsed = self._normalize_placeholder_items(data)
+                    if parsed:
+                        if db_items:
+                            db_labels = {code: lbl for code, lbl in db_items if lbl}
+                            return [(code, lbl or db_labels.get(code, "")) for code, lbl in parsed]
+                        return parsed
                 except Exception:
                     pass
 
-        try:
-            for shp in doc.Shapes:
-                if shp.TextFrame.HasText != 0:
-                    if self._replace_in_range(shp.TextFrame.TextRange, needle, clean_txt):
-                        replaced = True
-        except Exception:
-            pass
+        if db_items:
+            return db_items
 
-        if replaced:
+        bundled_json = resource_path("placeholders.json")
+        if bundled_json.exists():
+            try:
+                data = json.loads(bundled_json.read_text(encoding="utf-8"))
+                parsed = self._normalize_placeholder_items(data)
+                if parsed:
+                    return parsed
+            except Exception:
+                pass
+
+        return list(DEFAULT_PLACEHOLDER_ITEMS)
+
+    def _refresh_placeholders(self) -> None:
+        self.placeholder_items = self._load_placeholder_items()
+        self.placeholders = [code for code, _ in self.placeholder_items]
+
+    def _get_me_settings(self) -> dict[str, str]:
+        conn = connect_sqlite(self.me_db_path, read_only=False)
+        try:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+        finally:
+            conn.close()
+
+    def _save_me_settings(self, values: dict[str, str]) -> None:
+        conn = connect_sqlite(self.me_db_path, read_only=False)
+        try:
+            with conn:
+                conn.executemany(
+                    "INSERT INTO settings(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [(k, "" if v is None else str(v)) for k, v in values.items()],
+                )
+        finally:
+            conn.close()
+
+    def _build_ui(self) -> None:
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
+
+        self.tab_einzel = ttk.Frame(self.notebook, padding=10)
+        self.tab_serie = ttk.Frame(self.notebook, padding=10)
+        self.tab_stamm = ttk.Frame(self.notebook, padding=4)
+        self.tab_anhang = ttk.Frame(self.notebook, padding=10)
+        self.tab_cfg = ttk.Frame(self.notebook, padding=10)
+
+        self.notebook.add(self.tab_einzel, text="Brieftext")
+        self.notebook.add(self.tab_serie, text="Serienbrief")
+        self.notebook.add(self.tab_stamm, text="Stammdaten & Preise")
+        self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
+        self.notebook.add(self.tab_cfg, text="Profil, Pfade & Logos")
+
+        self._build_tab_einzel()
+        self._build_tab_serie()
+        self.stamm_view = StammdatenView(
+            self.tab_stamm,
+            get_db_path=lambda: self.data_db_path,
+            on_status=self.status_var_set,
+            get_read_only=lambda: self.data_db_readonly,
+            on_groups_changed=self._on_groups_changed_from_stamm,
+        )
+        self.stamm_view.pack(fill=tk.BOTH, expand=True)
+        self._build_tab_anhang()
+        self._build_tab_cfg()
+
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
+
+        bottom = ttk.Frame(self, padding=(10, 4, 10, 2))
+        bottom.pack(fill=tk.X)
+
+        status_box = ttk.Frame(bottom)
+        status_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
+
+        self.status_var = tk.StringVar(value=f"Bereit | {APP_VERSION} | me.db: {self.me_db_path.name}")
+        ttk.Label(status_box, textvariable=self.status_var, foreground="#444444").pack(anchor=tk.W)
+
+        self.progress = ttk.Progressbar(status_box, mode="determinate", length=300)
+        self.progress.pack(anchor=tk.W, pady=(2, 0))
+
+        self.btn_exit = ttk.Button(bottom, text="Beenden (F4)", command=self._on_exit)
+        self.btn_exit.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.btn_stop = ttk.Button(bottom, text="Stopp", command=self._request_stop, state=tk.DISABLED)
+        self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.btn_save = ttk.Button(bottom, text="Einstellungen speichern", command=self._save_settings_from_ui)
+        self.btn_save.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.btn_preview = ttk.Button(bottom, text="Vorschau / Dry-Run", command=self._open_dry_run_preview)
+        self.btn_preview.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.btn_run = ttk.Button(bottom, text="PDF / Druck / Mail starten", command=self._run_generation)
+        self.btn_run.pack(side=tk.RIGHT)
+
+        add_footer(self)
+        self._sync_footer_actions()
+
+    def _on_groups_changed_from_stamm(self) -> None:
+        self._reload_groups_ui()
+        if self.v_source_mode.get() == "Datenbank (data.db)":
+            self._load_records_from_db()
+
+    def _on_tab_changed(self) -> None:
+        self._sync_footer_actions()
+        current_tab = self.notebook.select()
+        if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
+            self._reload_groups_ui()
+            self._load_records_from_db()
+        elif current_tab == str(self.tab_anhang):
+            self._refresh_mail_tpl_hint()
+            self._reload_profiles()
+            self._refresh_printer_choices()
+        elif current_tab == str(self.tab_cfg):
+            self._refresh_logo_choices()
+            self._refresh_backup_status()
+
+    def _sync_footer_actions(self) -> None:
+        current_tab = self.notebook.select()
+        is_cfg = current_tab == str(self.tab_cfg)
+        if is_cfg:
+            if not self.btn_save.winfo_manager():
+                self.btn_save.pack(side=tk.RIGHT, padx=(6, 0), before=self.btn_preview)
+        else:
+            if self.btn_save.winfo_manager():
+                self.btn_save.pack_forget()
+
+        has_output = bool(self.v_out_pdf.get() or self.v_out_print.get() or self.v_out_mail.get())
+        if self._is_running:
+            self.btn_run.configure(state=tk.DISABLED)
+            self.btn_preview.configure(state=tk.DISABLED)
+        else:
+            self.btn_run.configure(state=tk.NORMAL if has_output else tk.DISABLED)
+            self.btn_preview.configure(state=tk.NORMAL)
+
+    def status_var_set(self, msg: str) -> None:
+        if hasattr(self, "status_var"):
+            self.status_var.set(msg)
+
+    # ------------------------------------------------------ Tab 1: Brieftext
+    def _build_tab_einzel(self) -> None:
+        f = self.tab_einzel
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(2, weight=1)
+
+        self.v_einzel_aktiv = tk.BooleanVar(value=False)
+        self.v_firma = tk.StringVar()
+        self.v_person = tk.StringVar()
+        self.v_abteilung_e = tk.StringVar()
+        self.v_strasse = tk.StringVar()
+        self.v_plz_ort = tk.StringVar()
+        self.v_anrede = tk.StringVar(value="Sehr geehrte Damen und Herren,")
+        self.v_datum = tk.StringVar(value=datetime.date.today().strftime("%d. %B %Y"))
+        self.v_betreff = tk.StringVar()
+        self.v_mail_to = tk.StringVar()
+
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Checkbutton(
+            top,
+            text="Einzelbrief-Empfänger aktiv",
+            variable=self.v_einzel_aktiv,
+            command=self._on_einzel_toggle,
+        ).pack(side="left")
+        self.btn_einzel_dialog = ttk.Button(
+            top, text="Empfänger / Briefdaten bearbeiten…", command=self._open_einzel_dialog, state=tk.DISABLED
+        )
+        self.btn_einzel_dialog.pack(side="left", padx=(10, 0))
+
+        self.lbl_einzel_summary = ttk.Label(
+            f, text="Einzelbrief aus – im Serienbrief-Tab wird die gewählte Quelle genutzt.", foreground="#555555"
+        )
+        self.lbl_einzel_summary.grid(row=1, column=0, sticky="w", pady=(0, 6))
+
+        body_box = ttk.LabelFrame(f, text="Brieftext / Mailtext", padding=8)
+        body_box.grid(row=2, column=0, sticky="nsew")
+        body_box.columnconfigure(0, weight=1)
+        body_box.rowconfigure(2, weight=1)
+
+        body_hdr = ttk.Frame(body_box)
+        body_hdr.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(body_hdr, text="Text (Platzhalter wie [bm_Logo], [bm_Absenderzeile] oder [bm_Unterschrift]):").pack(
+            side="left"
+        )
+        ttk.Button(body_hdr, text="Text aus .docx / .txt laden…", command=self._import_body_text).pack(side="right")
+        ttk.Button(body_hdr, text="Platzhalter verwalten…", command=self._open_placeholder_manager).pack(
+            side="right", padx=(0, 6)
+        )
+        ttk.Button(body_hdr, text="Platzhalter einfügen…", command=self._open_placeholder_menu).pack(
+            side="right", padx=(0, 6)
+        )
+
+        tool_bar = ttk.Frame(body_box)
+        tool_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(tool_bar, text="gesamten Inhalt kopieren", command=self._copy_all_body).pack(side="left", padx=(0, 4))
+        ttk.Button(tool_bar, text="Inhalt einfügen", command=self._paste_body).pack(side="left", padx=(0, 12))
+
+        ttk.Label(tool_bar, text="Textbaustein:").pack(side="left", padx=(0, 4))
+        self.v_baustein = tk.StringVar()
+        self.cmb_baustein = ttk.Combobox(tool_bar, textvariable=self.v_baustein, width=26)
+        self.cmb_baustein.pack(side="left", padx=(0, 4))
+        self.cmb_baustein.bind("<<ComboboxSelected>>", lambda _e: self._insert_selected_baustein())
+        ttk.Button(tool_bar, text="Als Textbaustein speichern", command=self._save_baustein).pack(side="left", padx=(0, 4))
+        ttk.Button(tool_bar, text="Import…", command=self._open_baustein_import_dialog).pack(side="left")
+
+        self.txt_body = scrolledtext.ScrolledText(body_box, height=14, wrap="word")
+        self.txt_body.grid(row=2, column=0, sticky="nsew")
+
+    def _copy_all_body(self) -> None:
+        text = self.txt_body.get("1.0", "end-1c")
+        if not text.strip():
+            self.status_var_set("Nichts zum Kopieren vorhanden.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status_var_set("Gesamter Brieftext in die Zwischenablage kopiert.")
+
+    def _paste_body(self) -> None:
+        try:
+            clip = self.clipboard_get()
+        except tk.TclError:
+            self.status_var_set("Zwischenablage leer oder kein Text vorhanden.")
+            return
+        if not isinstance(clip, str) or not clip.strip():
+            self.status_var_set("Zwischenablage leer oder kein Text vorhanden.")
+            return
+        current = self.txt_body.get("1.0", "end-1c")
+        if current.strip():
+            if not messagebox.askyesno("Vorhandenen Inhalt ersetzen?", "Vorhandenen Inhalt ersetzen?", parent=self):
+                return
+        self.txt_body.delete("1.0", "end")
+        self.txt_body.insert("1.0", clip)
+        self.status_var_set("Inhalt aus Zwischenablage eingefügt.")
+
+    def _reload_textbausteine(self) -> None:
+        names: list[str] = []
+        conn = connect_sqlite(self.me_db_path, read_only=False)
+        try:
+            names.extend(r["name"] for r in conn.execute("SELECT name FROM textbausteine ORDER BY name").fetchall())
+        finally:
+            conn.close()
+        if self.data_db_path and self.data_db_path.exists():
+            try:
+                conn_d = connect_sqlite(self.data_db_path, read_only=True)
+                try:
+                    for r in conn_d.execute("SELECT name FROM textbausteine ORDER BY name").fetchall():
+                        lbl = f"[Team] {r['name']}"
+                        if lbl not in names:
+                            names.append(lbl)
+                finally:
+                    conn_d.close()
+            except Exception:
+                pass
+        self.cmb_baustein["values"] = names
+
+    def _insert_selected_baustein(self) -> None:
+        choice = self.v_baustein.get().strip()
+        if not choice:
+            return
+        content = ""
+        if choice.startswith("[Team] ") and self.data_db_path and self.data_db_path.exists():
+            real_name = choice[7:]
+            conn_d = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                row = conn_d.execute("SELECT inhalt FROM textbausteine WHERE name=?", (real_name,)).fetchone()
+                if row:
+                    content = row["inhalt"]
+            finally:
+                conn_d.close()
+        else:
+            conn = connect_sqlite(self.me_db_path, read_only=False)
+            try:
+                row = conn.execute("SELECT inhalt FROM textbausteine WHERE name=?", (choice,)).fetchone()
+                if row:
+                    content = row["inhalt"]
+            finally:
+                conn.close()
+        if content:
+            self.txt_body.insert(tk.INSERT, content)
+
+    def _save_baustein(self) -> None:
+        text = self.txt_body.get("1.0", "end-1c").strip()
+        if not text:
+            messagebox.showinfo("Leer", "Kein Text zum Speichern vorhanden.", parent=self)
+            return
+        name = self.v_baustein.get().strip().removeprefix("[Team] ")
+        if not name:
+            name = f"Baustein_{datetime.datetime.now().strftime('%H%M%S')}"
+        conn = connect_sqlite(self.me_db_path, read_only=False)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO textbausteine(name, inhalt) VALUES(?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET inhalt=excluded.inhalt, aktualisiert_am=datetime('now','localtime')",
+                    (name, text),
+                )
+        finally:
+            conn.close()
+        self._reload_textbausteine()
+        self.status_var_set(f"Textbaustein gespeichert: {name}")
+
+    def _open_baustein_import_dialog(self) -> None:
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            title="Textbausteine importieren (.docx / .txt)",
+            filetypes=[("Word / Text", "*.docx *.txt"), ("Alle Dateien", "*.*")],
+        )
+        if not paths:
             return
 
-        if doc.Bookmarks.Exists(bm_name):
-            r_bm = doc.Bookmarks(bm_name).Range
-            r_bm.Text = clean_txt
-            doc.Bookmarks.Add(Name=bm_name, Range=r_bm)
-
-    def _compact_attachment_section(self, sec, center_vertical: bool = False) -> None:
-        try:
-            ps = sec.PageSetup
-            ps.TopMargin = 28.35
-            ps.BottomMargin = 28.35
-            ps.LeftMargin = 28.35
-            ps.RightMargin = 28.35
-            ps.HeaderDistance = 14.2
-            ps.FooterDistance = 14.2
-            ps.VerticalAlignment = 1 if center_vertical else 0
-        except Exception:
-            pass
-
-        try:
-            pfmt = sec.Range.ParagraphFormat
-            pfmt.SpaceBefore = 0
-            pfmt.SpaceAfter = 0
-            pfmt.LineSpacingRule = 0
-        except Exception:
-            pass
-
-    def _clear_section_headers_footers(self, sec) -> None:
-        try:
-            sec.PageSetup.DifferentFirstPageHeaderFooter = False
-        except Exception:
-            pass
-        for hf_idx in (1, 2, 3):
+        items: list[dict[str, Any]] = []
+        for p in paths:
+            fp = Path(p)
             try:
-                hdr = sec.Headers(hf_idx)
-                hdr.LinkToPrevious = False
-                for t_idx in range(hdr.Range.Tables.Count, 0, -1):
-                    hdr.Range.Tables(t_idx).Delete()
-                hdr.Range.Text = ""
-            except Exception:
-                pass
-            try:
-                ftr = sec.Footers(hf_idx)
-                ftr.LinkToPrevious = False
-                for t_idx in range(ftr.Range.Tables.Count, 0, -1):
-                    ftr.Range.Tables(t_idx).Delete()
-                ftr.Range.Text = ""
-            except Exception:
-                pass
-
-    def _attach_files(
-        self, doc, attachments: list[Path], number_attachments: bool, center_vertical: bool = False
-    ) -> list[Path]:
-        """Fügt Bild- und Word-Anhänge in Word ein und gibt ungemergte PDF-Anhänge zurück."""
-        brief_sections = doc.Sections.Count
-        deferred_pdfs: list[Path] = []
-
-        for att in attachments:
-            if not att or not att.exists():
-                continue
-            ext = att.suffix.lower().lstrip(".")
-            if ext not in ("pdf", "docx", "doc", "jpg", "jpeg", "png", "bmp"):
-                continue
-
-            if ext == "pdf":
-                deferred_pdfs.append(att)
-                continue
-
-            rng = doc.Content
-            rng.Collapse(0)
-            _com_retry(rng.InsertBreak, 2)  # wdSectionBreakNextPage
-
-            att_sec = doc.Sections(doc.Sections.Count)
-            if not number_attachments:
-                self._clear_section_headers_footers(att_sec)
-
-            if ext in ("jpg", "jpeg", "png", "bmp"):
-                self._compact_attachment_section(att_sec, center_vertical=center_vertical)
-                max_w = att_sec.PageSetup.PageWidth - att_sec.PageSetup.LeftMargin - att_sec.PageSetup.RightMargin
-                max_h = (
-                    att_sec.PageSetup.PageHeight
-                    - att_sec.PageSetup.TopMargin
-                    - att_sec.PageSetup.BottomMargin
-                    - 12
-                )
-                r_img = att_sec.Range
-                r_img.Collapse(0)
-                if center_vertical:
-                    r_img.ParagraphFormat.Alignment = 1
-                shp = _com_retry(
-                    r_img.InlineShapes.AddPicture,
-                    FileName=str(att),
-                    LinkToFile=False,
-                    SaveWithDocument=True,
-                    Range=r_img,
-                )
-                shp.LockAspectRatio = -1
-                if shp.Width > max_w:
-                    shp.Width = max_w
-                if shp.Height > max_h:
-                    shp.Height = max_h
-            else:
-                try:
-                    r_doc = att_sec.Range
-                    r_doc.Collapse(0)
-                    _com_retry(
-                        r_doc.InsertFile,
-                        FileName=str(att),
-                        ConfirmConversions=False,
-                        Link=False,
-                        Attachment=False,
-                    )
-                except Exception as exc:
-                    write_log("WARN", f"Anlage konnte nicht in Word eingefügt werden ({att.name}): {exc}")
-
-        if doc.Sections.Count > brief_sections and not number_attachments:
-            for s_idx in range(brief_sections + 1, doc.Sections.Count + 1):
-                self._clear_section_headers_footers(doc.Sections(s_idx))
-
-        return deferred_pdfs
-
-    def _print_with_fallback(self, doc, printer_name: str | None) -> None:
-        prev_printer = None
-        switched = False
-        if printer_name:
-            try:
-                prev_printer = self.word.ActivePrinter
-                if prev_printer != printer_name:
-                    self.word.ActivePrinter = printer_name
-                    switched = True
+                txt = read_text_from_file(fp)
+                items.append({"path": fp, "name": fp.stem, "text": txt, "error": ""})
             except Exception as exc:
-                write_log(
-                    "WARN",
-                    f"Drucker '{printer_name}' nicht verfügbar – Fallback auf Systemstandarddrucker: {exc}",
-                )
-                switched = False
+                items.append({"path": fp, "name": fp.stem, "text": "", "error": str(exc)})
+
+        target_team = (
+            not self.data_db_readonly
+            and self.data_db_path is not None
+            and self.data_db_path.exists()
+            and messagebox.askyesno(
+                "Ziel wählen",
+                "In gemeinsame Team-Bausteine (data.db) importieren?\n(Nein = lokal in me.db)",
+                parent=self,
+            )
+        )
+        target_db = self.data_db_path if target_team else self.me_db_path
+        assert target_db is not None
+
+        existing_names: set[str] = set()
+        conn_r = connect_sqlite(target_db, read_only=True)
         try:
-            _com_retry(doc.PrintOut, Background=False)
+            existing_names = {str(r["name"]) for r in conn_r.execute("SELECT name FROM textbausteine").fetchall()}
         finally:
-            if switched and prev_printer:
+            conn_r.close()
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Textbaustein-Import – Vorschau & Duplikate")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("760x480")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(1, weight=1)
+
+        dup_var = tk.StringVar(value="skip")
+        dup_bar = ttk.Frame(frm)
+        dup_bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(dup_bar, text="Bei vorhandenen Namen:").pack(side="left", padx=(0, 8))
+        for val, lbl in (("skip", "Überspringen"), ("rename", "Umbenennen"), ("overwrite", "Überschreiben")):
+            ttk.Radiobutton(dup_bar, text=lbl, variable=dup_var, value=val).pack(side="left", padx=(0, 10))
+
+        tree = ttk.Treeview(frm, columns=("name", "status", "preview"), show="tree headings", height=10)
+        tree.heading("#0", text="Import")
+        tree.column("#0", width=65, anchor="center", stretch=False)
+        tree.heading("name", text="Name")
+        tree.column("name", width=210)
+        tree.heading("status", text="Status")
+        tree.column("status", width=120)
+        tree.heading("preview", text="Vorschau")
+        tree.column("preview", width=330)
+        tree.grid(row=1, column=0, sticky="nsew")
+
+        checked: dict[str, bool] = {}
+        for idx, it in enumerate(items):
+            iid = str(idx)
+            is_dup = it["name"] in existing_names
+            has_err = bool(it["error"])
+            checked[iid] = not has_err
+            status = "Fehler" if has_err else ("Duplikat" if is_dup else "Neu")
+            prev = it["error"] if has_err else " ".join(it["text"].split())[:90]
+            tree.insert("", tk.END, iid=iid, text="☑" if checked[iid] else "☐", values=(it["name"], status, prev))
+
+        def toggle_row(event) -> None:
+            iid = tree.identify_row(event.y)
+            if not iid or items[int(iid)]["error"]:
+                return
+            checked[iid] = not checked[iid]
+            tree.item(iid, text="☑" if checked[iid] else "☐")
+
+        tree.bind("<ButtonRelease-1>", toggle_row)
+
+        def do_import() -> None:
+            mode = dup_var.get()
+            imported = 0
+            skipped = 0
+            conn_w = connect_sqlite(target_db, read_only=False)
+            try:
+                with conn_w:
+                    for idx, it in enumerate(items):
+                        if not checked.get(str(idx)) or it["error"]:
+                            continue
+                        name = it["name"]
+                        if name in existing_names:
+                            if mode == "skip":
+                                skipped += 1
+                                continue
+                            if mode == "rename":
+                                n = 2
+                                cand = f"{name}_{n}"
+                                while cand in existing_names:
+                                    n += 1
+                                    cand = f"{name}_{n}"
+                                name = cand
+                        conn_w.execute(
+                            "INSERT INTO textbausteine(name, inhalt) VALUES(?, ?) "
+                            "ON CONFLICT(name) DO UPDATE SET inhalt=excluded.inhalt, aktualisiert_am=datetime('now','localtime')",
+                            (name, it["text"]),
+                        )
+                        existing_names.add(name)
+                        imported += 1
+            finally:
+                conn_w.close()
+            dlg.destroy()
+            self._reload_textbausteine()
+            messagebox.showinfo(
+                "Import fertig",
+                f"{imported} importiert, {skipped} übersprungen.",
+                parent=self,
+            )
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Auswahl importieren", command=do_import).pack(side="right")
+
+    def _on_einzel_toggle(self) -> None:
+        active = bool(self.v_einzel_aktiv.get())
+        self.btn_einzel_dialog.configure(state=tk.NORMAL if active else tk.DISABLED)
+        if active:
+            self._update_einzel_summary()
+        else:
+            self.lbl_einzel_summary.configure(text="Einzelbrief aus – im Serienbrief-Tab wird die gewählte Quelle genutzt.")
+
+    def _update_einzel_summary(self) -> None:
+        parts = [
+            p
+            for p in (
+                self.v_firma.get().strip(),
+                self.v_person.get().strip(),
+                self.v_plz_ort.get().strip(),
+                self.v_betreff.get().strip(),
+            )
+            if p
+        ]
+        txt = " | ".join(parts) if parts else "Noch keine Empfängerdaten gepflegt."
+        self.lbl_einzel_summary.configure(text=f"Aktiv: {txt}")
+
+    def _open_einzel_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Einzelbrief – Empfänger & Briefdaten")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("540x360")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        fields = [
+            ("Firma / Institution:", self.v_firma),
+            ("Person / Name:", self.v_person),
+            ("Position / Zusatz:", self.v_abteilung_e),
+            ("Straße / Hausnr.:", self.v_strasse),
+            ("PLZ Ort:", self.v_plz_ort),
+            ("Anrede:", self.v_anrede),
+            ("Datum:", self.v_datum),
+            ("Betreff:", self.v_betreff),
+            ("E-Mail (optional):", self.v_mail_to),
+        ]
+        for idx, (label, var) in enumerate(fields):
+            ttk.Label(frm, text=label).grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 8))
+            ttk.Entry(frm, textvariable=var).grid(row=idx, column=1, sticky="ew", pady=3)
+
+        btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
+        btns.pack(fill=tk.X)
+        ttk.Button(
+            btns,
+            text="Übernehmen",
+            command=lambda: (self._update_einzel_summary(), dlg.destroy()),
+        ).pack(side=tk.RIGHT)
+
+    def _open_placeholder_menu(self) -> None:
+        self._refresh_placeholders()
+        menu = tk.Menu(self, tearoff=0)
+        for code, label in self.placeholder_items:
+            menu_label = f"{code}  –  {label}" if label else code
+            menu.add_command(label=menu_label, command=lambda p=code: self.txt_body.insert(tk.INSERT, p))
+        menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
+
+    def _open_placeholder_manager(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return
+        if self.data_db_readonly:
+            messagebox.showwarning(
+                "Nur lesend",
+                "data.db ist schreibgeschützt (Read-only). Platzhalter können nicht geändert werden.",
+                parent=self,
+            )
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Platzhalter verwalten (data.db)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("560x430")
+
+        conn = connect_sqlite(self.data_db_path, read_only=False)
+        try:
+            rows = conn.execute("SELECT code, label, sort_order FROM placeholders ORDER BY sort_order, code").fetchall()
+            if not rows:
+                with conn:
+                    for i, (code, label) in enumerate(DEFAULT_PLACEHOLDER_ITEMS, start=1):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO placeholders(code, label, sort_order) VALUES(?, ?, ?)",
+                            (code, label, i * 10),
+                        )
+        finally:
+            conn.close()
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        lb = tk.Listbox(frm, height=12)
+        lb.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        def reload_list() -> None:
+            lb.delete(0, tk.END)
+            c = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                for r in c.execute("SELECT code, label, sort_order FROM placeholders ORDER BY sort_order, code").fetchall():
+                    lb.insert(tk.END, f"{int(r['sort_order']):03d} | {r['code']} | {r['label'] or ''}")
+            finally:
+                c.close()
+
+        reload_list()
+
+        edit_row = ttk.Frame(frm)
+        edit_row.pack(fill=tk.X, pady=(0, 6))
+        v_code = tk.StringVar()
+        v_label = tk.StringVar()
+        v_sort = tk.StringVar(value="100")
+
+        ttk.Label(edit_row, text="Code:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_row, textvariable=v_code, width=22).grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        ttk.Label(edit_row, text="Beschreibung:").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_row, textvariable=v_label, width=18).grid(row=0, column=3, sticky="ew", padx=(0, 8))
+        ttk.Label(edit_row, text="Sort.:").grid(row=0, column=4, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_row, textvariable=v_sort, width=6).grid(row=0, column=5, sticky="w")
+
+        def on_select(_e=None) -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            parts = [p.strip() for p in lb.get(sel[0]).split("|", 2)]
+            if len(parts) == 3:
+                v_sort.set(parts[0])
+                v_code.set(parts[1])
+                v_label.set(parts[2])
+
+        lb.bind("<<ListboxSelect>>", on_select)
+
+        def save_item() -> None:
+            code = v_code.get().strip()
+            if not code:
+                return
+            if not code.startswith("["):
+                code = f"[{code}"
+            if not code.endswith("]"):
+                code = f"{code}]"
+            try:
+                sort_n = int(v_sort.get().strip() or "100")
+            except ValueError:
+                sort_n = 100
+            c = connect_sqlite(self.data_db_path, read_only=False)
+            try:
+                with c:
+                    c.execute(
+                        "INSERT INTO placeholders(code, label, sort_order) VALUES(?, ?, ?) "
+                        "ON CONFLICT(code) DO UPDATE SET label=excluded.label, sort_order=excluded.sort_order",
+                        (code, v_label.get().strip(), sort_n),
+                    )
+            finally:
+                c.close()
+            self._refresh_placeholders()
+            reload_list()
+
+        def delete_item() -> None:
+            code = v_code.get().strip()
+            if not code:
+                return
+            c = connect_sqlite(self.data_db_path, read_only=False)
+            try:
+                with c:
+                    c.execute("DELETE FROM placeholders WHERE code=?", (code,))
+            finally:
+                c.close()
+            v_code.set("")
+            v_label.set("")
+            self._refresh_placeholders()
+            reload_list()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Speichern / Neu", command=save_item).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Löschen", command=delete_item).pack(side="left")
+        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side="right")
+
+    def _import_body_text(self) -> None:
+        init_dir = self.v_dir_import.get() or str(Path.home())
+        p = filedialog.askopenfilename(
+            parent=self,
+            initialdir=init_dir,
+            title="Textvorlage (.docx / .txt) laden",
+            filetypes=[("Word / Text", "*.docx *.txt"), ("Alle Dateien", "*.*")],
+        )
+        if not p:
+            return
+        try:
+            content = read_text_from_file(Path(p))
+            self.txt_body.delete("1.0", "end")
+            self.txt_body.insert("1.0", content)
+            self.status_var_set(f"Text geladen aus: {Path(p).name}")
+            write_log("INFO", f"Brieftext importiert aus {p}")
+        except Exception as exc:
+            messagebox.showerror("Import-Fehler", str(exc), parent=self)
+            write_log("ERROR", f"Textimport fehlgeschlagen ({p}): {exc}")
+
+    # ------------------------------------------------------ Tab 2: Serienbrief
+    def _build_tab_serie(self) -> None:
+        f = self.tab_serie
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(5, weight=1)
+
+        self.v_source_mode = tk.StringVar(value="CSV / Excel-Datei")
+        self.v_import_file = tk.StringVar()
+        self.v_filter_col = tk.StringVar(value="Alle Spalten")
+        self.v_filter_text = tk.StringVar()
+
+        top_bar = ttk.Frame(f)
+        top_bar.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+
+        ttk.Label(top_bar, text="Quelle:").pack(side="left", padx=(0, 6))
+        self.cmb_source = ttk.Combobox(
+            top_bar,
+            textvariable=self.v_source_mode,
+            state="readonly",
+            width=24,
+            values=["Datenbank (data.db)", "CSV / Excel-Datei"],
+        )
+        self.cmb_source.pack(side="left", padx=(0, 10))
+        self.cmb_source.bind("<<ComboboxSelected>>", lambda _e: self._on_source_mode_changed())
+        ttk.Label(
+            top_bar,
+            text="Gruppen/Zeilen wählen die Empfänger für PDF, Druck & Mail (deduplicated).",
+            foreground="#555555",
+        ).pack(side="left")
+
+        self.grp_bar = ttk.LabelFrame(f, text="Empfänger-Gruppen (wiederkehrend, deduplicated)", padding=(6, 3))
+        self.grp_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        self.grp_bar.columnconfigure(0, weight=1)
+        self.grp_inner = ttk.Frame(self.grp_bar)
+        self.grp_inner.grid(row=0, column=0, sticky="ew")
+        ttk.Button(self.grp_bar, text="Gruppen…", command=self._open_serie_groups_dialog).grid(
+            row=0, column=1, padx=(8, 0)
+        )
+
+        self.lbl_file = ttk.Label(f, text="CSV/Excel-Datei:")
+        self.lbl_file.grid(row=2, column=0, sticky="w", padx=(0, 8))
+        self.ent_file = ttk.Entry(f, textvariable=self.v_import_file)
+        self.ent_file.grid(row=2, column=1, sticky="ew")
+        self.btn_import_file = ttk.Button(f, text="Importieren…", command=self._browse_import_file)
+        self.btn_import_file.grid(row=2, column=2, padx=(6, 0))
+
+        flt_bar = ttk.Frame(f)
+        flt_bar.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        ttk.Label(flt_bar, text="Filter:").pack(side="left", padx=(0, 6))
+        self.cmb_filter_col = ttk.Combobox(
+            flt_bar, textvariable=self.v_filter_col, state="readonly", width=18, values=["Alle Spalten"]
+        )
+        self.cmb_filter_col.pack(side="left", padx=(0, 6))
+        self.cmb_filter_col.bind("<<ComboboxSelected>>", lambda _e: self._schedule_filter())
+
+        ent_flt = ttk.Entry(flt_bar, textvariable=self.v_filter_text, width=28)
+        ent_flt.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ent_flt.bind("<KeyRelease>", lambda _e: self._schedule_filter())
+        ttk.Button(flt_bar, text="Filter löschen", command=self._clear_filter).pack(side="left")
+
+        sel_bar = ttk.Frame(f)
+        sel_bar.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 4))
+        ttk.Button(sel_bar, text="Alle an", command=self._select_all_records).pack(side="left", padx=(0, 4))
+        ttk.Button(sel_bar, text="Alle aus", command=self._deselect_all_records).pack(side="left", padx=(0, 10))
+        ttk.Button(sel_bar, text="Gefilterte an", command=self._select_visible_records).pack(side="left", padx=(0, 4))
+        ttk.Button(sel_bar, text="Gefilterte aus", command=self._deselect_visible_records).pack(side="left", padx=(0, 10))
+        ttk.Label(sel_bar, text="Klick auf Zeile schaltet ☑ / ☐ · Spaltenkopf öffnet Filter.").pack(side="left")
+
+        tree_wrap = ttk.Frame(f)
+        tree_wrap.grid(row=5, column=0, columnspan=3, sticky="nsew")
+        tree_wrap.columnconfigure(0, weight=1)
+        tree_wrap.rowconfigure(0, weight=1)
+
+        self.tree = ttk.Treeview(tree_wrap, show="tree headings", height=12)
+        self.tree.heading("#0", text="Aktiv")
+        self.tree.column("#0", width=62, minwidth=62, stretch=False, anchor="center")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+
+        ysb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
+        self.tree.bind("<Button-3>", self._on_header_right_click)
+
+        self.var_rec_count = tk.StringVar(value="Keine Datensätze geladen.")
+        ttk.Label(f, textvariable=self.var_rec_count).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+    def _open_serie_groups_dialog(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return
+        self.stamm_view._open_groups_dialog()
+
+    def _reload_groups_ui(self) -> None:
+        for w in self.grp_inner.winfo_children():
+            w.destroy()
+        self.group_vars.clear()
+        if not self.data_db_path or not self.data_db_path.exists():
+            ttk.Label(self.grp_inner, text="(keine data.db verbunden)", foreground="#666666").pack(side="left")
+            return
+        try:
+            conn = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                rows = conn.execute("SELECT id, name FROM groups ORDER BY name").fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            rows = []
+        if not rows:
+            ttk.Label(self.grp_inner, text="(keine Gruppen angelegt)", foreground="#666666").pack(side="left")
+            return
+        for r in rows:
+            gid = int(r["id"])
+            var = tk.BooleanVar(value=False)
+            self.group_vars[gid] = var
+            ttk.Checkbutton(
+                self.grp_inner, text=str(r["name"]), variable=var, command=self._apply_group_selection
+            ).pack(side="left", padx=(0, 10))
+
+    def _apply_group_selection(self) -> None:
+        active_gids = [gid for gid, v in self.group_vars.items() if v.get()]
+        if not active_gids or not self.data_db_path or not self.data_db_path.exists():
+            return
+        placeholders = ",".join("?" for _ in active_gids)
+        conn = connect_sqlite(self.data_db_path, read_only=True)
+        try:
+            rows = conn.execute(
+                f"SELECT DISTINCT contact_id FROM contact_groups WHERE group_id IN ({placeholders})",
+                active_gids,
+            ).fetchall()
+            member_ids = {int(r["contact_id"]) for r in rows}
+        finally:
+            conn.close()
+        matched = {i for i, rec in enumerate(self.records) if int(rec.get("id") or -1) in member_ids}
+        self.selected_indices = matched
+        self._populate_tree()
+        self._update_rec_count_label()
+
+    def _schedule_filter(self) -> None:
+        if self._filter_after_id is not None:
+            self.after_cancel(self._filter_after_id)
+        self._filter_after_id = self.after(180, self._apply_filter)
+
+    def _init_source_mode(self) -> None:
+        if self.data_db_path and self.data_db_path.exists():
+            self.v_source_mode.set("Datenbank (data.db)")
+            self._apply_source_visibility()
+            self._reload_groups_ui()
+            self._load_records_from_db()
+        else:
+            self.v_source_mode.set("CSV / Excel-Datei")
+            self._apply_source_visibility()
+
+    def _on_source_mode_changed(self) -> None:
+        mode = self.v_source_mode.get()
+        if mode == "Datenbank (data.db)" and (not self.data_db_path or not self.data_db_path.exists()):
+            messagebox.showinfo(
+                "Keine data.db verbunden",
+                "Es ist keine data.db verbunden. Wechsle auf CSV / Excel-Datei.",
+                parent=self,
+            )
+            self.v_source_mode.set("CSV / Excel-Datei")
+            self._apply_source_visibility()
+            return
+
+        self._apply_source_visibility()
+        if self.v_source_mode.get() == "Datenbank (data.db)":
+            self._reload_groups_ui()
+            self._load_records_from_db()
+        else:
+            imp_path = Path(self.v_import_file.get().strip()) if self.v_import_file.get().strip() else None
+            if imp_path and imp_path.exists():
+                self._load_records_from_path(imp_path, activate_serie=True)
+            else:
+                self.records = []
+                self.visible_indices = []
+                self.selected_indices.clear()
+                self.column_filters.clear()
+                self._populate_tree()
+                self._update_rec_count_label()
+
+    def _apply_source_visibility(self) -> None:
+        is_db = self.v_source_mode.get() == "Datenbank (data.db)"
+        if is_db:
+            self.lbl_file.grid_remove()
+            self.ent_file.grid_remove()
+            self.btn_import_file.grid_remove()
+        else:
+            self.lbl_file.grid()
+            self.ent_file.grid()
+            self.btn_import_file.grid()
+
+    def _load_records_from_db(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            return
+        conn = connect_sqlite(self.data_db_path, read_only=True)
+        try:
+            cols_info = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
+
+            def col_expr(name: str, alias: str) -> str:
+                return f"{name} AS {alias}" if name in cols_info else f"'' AS {alias}"
+
+            order_by = "firma COLLATE NOCASE, id" if "firma" in cols_info else "id"
+            sql = f"""
+                SELECT
+                    id AS id,
+                    {col_expr("extern_key", "extern_key")},
+                    {col_expr("firma", "Firma")},
+                    {col_expr("person", "Person")},
+                    {col_expr("abteilung", "Zusatz")},
+                    {col_expr("strasse", "Strasse")},
+                    {col_expr("plz", "PLZ")},
+                    {col_expr("ort", "Ort")},
+                    {col_expr("region", "Region")},
+                    {col_expr("telefon", "Telefon")},
+                    {col_expr("mail", "Mail")},
+                    {col_expr("klasse_code", "Klasse")},
+                    {col_expr("kategorie", "Kategorie")},
+                    {col_expr("sendung_aktiv", "Aktiv")},
+                    {col_expr("alter_preis", "AlterPreis")},
+                    {col_expr("kostensteigerung_pct", "Kostensteigerung_Pct")},
+                    {col_expr("steigerung_prozent", "Steigerung_Prozent")},
+                    {col_expr("neuer_preis", "NeuerPreis")},
+                    {col_expr("differenz", "Differenz")},
+                    {col_expr("hinweis", "Hinweis")}
+                FROM kunden
+                ORDER BY {order_by}
+            """
+            rows = conn.execute(sql).fetchall()
+            self.records = [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+        self.column_filters.clear()
+        self.selected_indices = set(range(len(self.records)))
+        self.visible_indices = list(range(len(self.records)))
+        cols = [c for c in (self.records[0].keys() if self.records else []) if c != "id"]
+        self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
+        self.v_filter_col.set("Alle Spalten")
+        self.v_filter_text.set("")
+        self._populate_tree()
+        self._update_rec_count_label()
+        self.status_var_set(f"Quelle: data.db ({len(self.records)} Kunden)")
+
+    def _update_rec_count_label(self) -> None:
+        if not self.records:
+            self.var_rec_count.set("Keine Datensätze geladen.")
+            return
+        active_col_filters = sum(1 for s in self.column_filters.values() if s)
+        flt_info = f" | Spaltenfilter aktiv: {active_col_filters}" if active_col_filters else ""
+        self.var_rec_count.set(
+            f"{len(self.selected_indices)} von {len(self.records)} ausgewählt | "
+            f"Angezeigt: {len(self.visible_indices)}{flt_info}"
+        )
+
+    def _clear_filter(self) -> None:
+        self.v_filter_col.set("Alle Spalten")
+        self.v_filter_text.set("")
+        self.column_filters.clear()
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        self._filter_after_id = None
+        if not self.records:
+            self.visible_indices = []
+            self._populate_tree()
+            self._update_rec_count_label()
+            return
+        col = self.v_filter_col.get()
+        needle = self.v_filter_text.get().strip().lower()
+
+        matched: list[int] = []
+        for idx, rec in enumerate(self.records):
+            if needle:
+                if col == "Alle Spalten":
+                    if not any(needle in str(v).lower() for k, v in rec.items() if k != "id"):
+                        continue
+                else:
+                    if needle not in str(rec.get(col, "")).lower():
+                        continue
+
+            col_ok = True
+            for f_col, allowed in self.column_filters.items():
+                if not allowed:
+                    continue
+                val = str(rec.get(f_col) or "").strip() or "(Leer)"
+                if val not in allowed:
+                    col_ok = False
+                    break
+            if col_ok:
+                matched.append(idx)
+
+        self.visible_indices = matched
+        self._populate_tree()
+        self._update_rec_count_label()
+
+    def _on_header_right_click(self, event) -> None:
+        if self.tree.identify_region(event.x, event.y) != "heading" or not self.records:
+            return
+        col_id = self.tree.identify_column(event.x)
+        if col_id == "#0":
+            return
+        try:
+            col_idx = int(col_id.replace("#", "")) - 1
+        except ValueError:
+            return
+        cols = list(self.tree["columns"])
+        if 0 <= col_idx < len(cols):
+            self._open_column_filter_popup(cols[col_idx], event.x_root, event.y_root)
+
+    def _open_column_filter_popup(self, col_name: str, x_root: int, y_root: int) -> None:
+        values = sorted({str(r.get(col_name) or "").strip() or "(Leer)" for r in self.records})
+        active_set = set(self.column_filters.get(col_name, set()))
+
+        win = tk.Toplevel(self)
+        win.title(f"Filter: {col_name}")
+        win.transient(self)
+        win.geometry(f"280x360+{x_root}+{y_root}")
+
+        frm = ttk.Frame(win, padding=8)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(frm, highlightthickness=0)
+        sb = ttk.Scrollbar(frm, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        vars_map: dict[str, tk.BooleanVar] = {}
+        for val in values:
+            checked = (not active_set) or (val in active_set)
+            v = tk.BooleanVar(value=checked)
+            vars_map[val] = v
+            ttk.Checkbutton(inner, text=val, variable=v).pack(anchor="w")
+
+        btns = ttk.Frame(win, padding=8)
+        btns.pack(fill=tk.X)
+
+        def reset_col() -> None:
+            self.column_filters.pop(col_name, None)
+            win.destroy()
+            self._update_headers()
+            self._apply_filter()
+
+        def apply_col() -> None:
+            chosen = {val for val, v in vars_map.items() if v.get()}
+            if len(chosen) == len(values) or not chosen:
+                self.column_filters.pop(col_name, None)
+            else:
+                self.column_filters[col_name] = chosen
+            win.destroy()
+            self._update_headers()
+            self._apply_filter()
+
+        ttk.Button(btns, text="Alle", command=reset_col).pack(side="left")
+        ttk.Button(btns, text="Übernehmen", command=apply_col).pack(side="right")
+
+    def _update_headers(self) -> None:
+        cols = list(self.tree["columns"])
+        for c in cols:
+            label = f"{c} ▾" if c in self.column_filters else c
+            self.tree.heading(
+                c,
+                text=label,
+                command=lambda col=c: self._open_column_filter_popup(col, self.winfo_pointerx(), self.winfo_pointery()),
+            )
+
+    def _on_tree_click(self, event) -> None:
+        if self.tree.identify_region(event.x, event.y) == "heading":
+            return
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            return
+        try:
+            idx = int(row_id)
+        except ValueError:
+            return
+        if idx in self.selected_indices:
+            self.selected_indices.remove(idx)
+            self.tree.item(row_id, text="☐")
+        else:
+            self.selected_indices.add(idx)
+            self.tree.item(row_id, text="☑")
+        self._update_rec_count_label()
+
+    def _select_all_records(self) -> None:
+        if not self.records:
+            return
+        self.selected_indices = set(range(len(self.records)))
+        for idx in self.visible_indices:
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☑")
+        self._update_rec_count_label()
+
+    def _deselect_all_records(self) -> None:
+        if not self.records:
+            return
+        self.selected_indices.clear()
+        for idx in self.visible_indices:
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☐")
+        self._update_rec_count_label()
+
+    def _select_visible_records(self) -> None:
+        for idx in self.visible_indices:
+            self.selected_indices.add(idx)
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☑")
+        self._update_rec_count_label()
+
+    def _deselect_visible_records(self) -> None:
+        for idx in self.visible_indices:
+            self.selected_indices.discard(idx)
+            if self.tree.exists(str(idx)):
+                self.tree.item(str(idx), text="☐")
+        self._update_rec_count_label()
+
+    def _load_records_from_path(self, file_path: Path, activate_serie: bool = True) -> None:
+        self.records = read_records(file_path)
+        self.column_filters.clear()
+        self.selected_indices = set(range(len(self.records)))
+        self.visible_indices = list(range(len(self.records)))
+        cols = list(self.records[0].keys()) if self.records else []
+        self.cmb_filter_col["values"] = ["Alle Spalten"] + cols
+        self.v_filter_col.set("Alle Spalten")
+        self.v_filter_text.set("")
+        self._populate_tree()
+        if activate_serie:
+            self.v_einzel_aktiv.set(False)
+            self._on_einzel_toggle()
+        self._update_rec_count_label()
+        write_log("INFO", f"{len(self.records)} Datensätze importiert aus {file_path}")
+
+    def _browse_import_file(self) -> None:
+        init_dir = self.v_dir_import.get() or str(Path.home())
+        p = filedialog.askopenfilename(
+            parent=self,
+            initialdir=init_dir,
+            filetypes=[("Tabellen (CSV/Excel)", "*.csv *.xlsx *.xlsm *.xltx"), ("Alle Dateien", "*.*")],
+        )
+        if not p:
+            return
+        self.v_import_file.set(p)
+        try:
+            self._load_records_from_path(Path(p), activate_serie=True)
+        except Exception as exc:
+            messagebox.showerror("Import-Fehler", str(exc), parent=self)
+            write_log("ERROR", f"Import-Fehler bei {p}: {exc}")
+
+    def _populate_tree(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        if not self.records:
+            self.tree["columns"] = []
+            return
+        cols = [c for c in self.records[0].keys() if c != "id"]
+        self.tree["columns"] = cols
+        self.tree.heading("#0", text="Aktiv")
+        self.tree.column("#0", width=62, minwidth=62, stretch=False, anchor="center")
+        self._update_headers()
+        for c in cols:
+            self.tree.column(c, width=135, anchor="w", stretch=False)
+        for idx in self.visible_indices:
+            rec = self.records[idx]
+            mark = "☑" if idx in self.selected_indices else "☐"
+            self.tree.insert("", "end", iid=str(idx), text=mark, values=[rec.get(c, "") for c in cols])
+
+    # ------------------------------------------------------ Tab 4: Anlagen & Profile
+    def _build_tab_anhang(self) -> None:
+        f = self.tab_anhang
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(2, weight=1)
+
+        prof_box = ttk.LabelFrame(f, text="Absender / Fußzeile (Team aus data.db, Privat aus me.db)", padding=8)
+        prof_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        prof_box.columnconfigure(1, weight=1)
+
+        self.v_profile_choice = tk.StringVar()
+        ttk.Label(prof_box, text="Profil:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.cmb_profile = ttk.Combobox(prof_box, textvariable=self.v_profile_choice, state="readonly")
+        self.cmb_profile.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        self.cmb_profile.bind("<<ComboboxSelected>>", lambda _e: self._on_profile_selected())
+
+        ttk.Button(prof_box, text="Als Standard speichern", command=self._save_default_profile).grid(
+            row=0, column=2, padx=(0, 4)
+        )
+        ttk.Button(prof_box, text="Anpassen (nur Lauf)…", command=self._open_temp_profile_override).grid(row=0, column=3)
+
+        self.lbl_profile_preview = ttk.Label(prof_box, text="(Kein Profil geladen)", foreground="#555555")
+        self.lbl_profile_preview.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        ttk.Label(f, text="Anlagen (werden ohne Kopf-/Fußzeile & Seitenzahl angehängt):").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 4)
+        )
+        self.lst_anhang = tk.Listbox(f, height=6)
+        self.lst_anhang.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        ab = ttk.Frame(f)
+        ab.grid(row=2, column=2, sticky="n", padx=(8, 0))
+        ttk.Button(ab, text="Hinzufügen…", command=self._add_attachment).pack(fill="x", pady=(0, 4))
+        ttk.Button(ab, text="Entfernen", command=self._remove_attachment).pack(fill="x")
+
+        self.v_num_anhang = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            f, text="Anlagen mitnummerieren (Kopf-/Fußzeile behalten)", variable=self.v_num_anhang
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 2))
+
+        self.v_center_anhang = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            f,
+            text="Anlagen vertikal mittig ausrichten (PageSetup.VerticalAlignment)",
+            variable=self.v_center_anhang,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        self.v_out_pdf = tk.BooleanVar(value=True)
+        self.v_out_print = tk.BooleanVar(value=False)
+        self.v_out_mail = tk.BooleanVar(value=False)
+        self.v_pdf_dir = tk.StringVar()
+
+        ttk.Label(f, text="PDF-Exportordner:").grid(row=5, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(f, textvariable=self.v_pdf_dir).grid(row=5, column=1, sticky="ew")
+        ttk.Button(f, text="Wählen…", command=lambda: self._browse_dir_into(self.v_pdf_dir)).grid(
+            row=5, column=2, padx=(6, 0)
+        )
+
+        self.v_printer_choice = tk.StringVar(value=SYSTEM_DEFAULT_PRINTER_LABEL)
+        ttk.Label(f, text="Drucker (physisch):").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
+        self.cmb_printer = ttk.Combobox(f, textvariable=self.v_printer_choice, state="readonly")
+        self.cmb_printer.grid(row=6, column=1, sticky="ew", pady=(8, 0))
+        pr_btns = ttk.Frame(f)
+        pr_btns.grid(row=6, column=2, padx=(6, 0), pady=(8, 0))
+        ttk.Button(pr_btns, text="Standard speichern", command=self._save_default_printer).pack(side="left", padx=(0, 4))
+        ttk.Button(pr_btns, text="↻", width=3, command=self._refresh_printer_choices).pack(side="left")
+
+        opts = ttk.Frame(f)
+        opts.grid(row=7, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(opts, text="Als PDF speichern", variable=self.v_out_pdf, command=self._sync_footer_actions).pack(
+            side="left", padx=(0, 16)
+        )
+        ttk.Checkbutton(
+            opts, text="Direkt drucken", variable=self.v_out_print, command=self._sync_footer_actions
+        ).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(
+            opts,
+            text="Direkt per Outlook senden (zentrale .oft)",
+            variable=self.v_out_mail,
+            command=self._sync_footer_actions,
+        ).pack(side="left")
+
+        self.v_mail_tpl_info = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.v_mail_tpl_info, foreground="#555555").grid(
+            row=8, column=0, columnspan=3, sticky="w", pady=(8, 0)
+        )
+        self._refresh_mail_tpl_hint()
+
+    def _refresh_printer_choices(self) -> None:
+        cfg = self._get_me_settings()
+        saved = (cfg.get("default_printer_name") or "").strip()
+        physical = list_physical_printers()
+        values = [SYSTEM_DEFAULT_PRINTER_LABEL] + physical
+        if saved and saved not in values:
+            values.append(saved)
+        self.cmb_printer["values"] = values
+
+        if saved and saved in physical:
+            self.v_printer_choice.set(saved)
+        elif saved and saved not in physical:
+            write_log("WARN", f"Gespeicherter Drucker '{saved}' nicht gefunden – Fallback auf Systemstandarddrucker.")
+            self.v_printer_choice.set(SYSTEM_DEFAULT_PRINTER_LABEL)
+            self.status_var_set(f"Drucker '{saved}' fehlt – Systemstandarddrucker aktiv.")
+        else:
+            self.v_printer_choice.set(SYSTEM_DEFAULT_PRINTER_LABEL)
+
+    def _save_default_printer(self) -> None:
+        choice = self.v_printer_choice.get().strip()
+        to_save = "" if (not choice or choice == SYSTEM_DEFAULT_PRINTER_LABEL) else choice
+        self._save_me_settings({"default_printer_name": to_save})
+        self.status_var_set(f"Standarddrucker gespeichert: {to_save or SYSTEM_DEFAULT_PRINTER_LABEL}")
+
+    def _get_active_printer_name(self) -> str | None:
+        choice = self.v_printer_choice.get().strip()
+        if not choice or choice == SYSTEM_DEFAULT_PRINTER_LABEL:
+            return None
+        physical = list_physical_printers()
+        if physical and choice not in physical:
+            write_log("WARN", f"Drucker '{choice}' nicht mehr vorhanden – Fallback auf Systemstandarddrucker.")
+            return None
+        return choice
+
+    def _get_personal_profile_data(self) -> dict[str, str]:
+        cfg = self._get_me_settings()
+        return {
+            "profilname": PERSONAL_PROFILE_LABEL,
+            "absenderzeile": (cfg.get("personal_absenderzeile") or "").strip(),
+            "fuss_links": (cfg.get("personal_fuss_links") or "").strip(),
+            "fuss_mitte": (cfg.get("personal_fuss_mitte") or "").strip(),
+            "fuss_rechts": (cfg.get("personal_fuss_rechts") or "").strip(),
+            "logo_dateiname": self.v_logo_file.get().strip() if hasattr(self, "v_logo_file") else "",
+        }
+
+    def _reload_profiles(self) -> None:
+        self.profiles = []
+        if self.data_db_path and self.data_db_path.exists():
+            try:
+                conn = connect_sqlite(self.data_db_path, read_only=True)
                 try:
-                    self.word.ActivePrinter = prev_printer
+                    rows = conn.execute("SELECT * FROM absender_profile ORDER BY profilname").fetchall()
+                    self.profiles = [dict(r) for r in rows]
+                finally:
+                    conn.close()
+            except Exception:
+                self.profiles = []
+
+        names = [p["profilname"] for p in self.profiles]
+        personal = self._get_personal_profile_data()
+        if personal.get("absenderzeile") or personal.get("fuss_links") or personal.get("fuss_mitte") or personal.get("fuss_rechts"):
+            names.append(PERSONAL_PROFILE_LABEL)
+
+        self.cmb_profile["values"] = names
+        cfg = self._get_me_settings()
+        default_name = cfg.get("default_profile_name", "")
+        if default_name in names:
+            self.v_profile_choice.set(default_name)
+        elif names:
+            self.v_profile_choice.set(names[0])
+        else:
+            self.v_profile_choice.set("")
+        self.temp_profile_override = None
+        self._update_profile_preview_label()
+
+    def _on_profile_selected(self) -> None:
+        self.temp_profile_override = None
+        self._update_profile_preview_label()
+
+    def _save_default_profile(self) -> None:
+        name = self.v_profile_choice.get().strip()
+        self._save_me_settings({"default_profile_name": name})
+        self.status_var_set(f"Persönliches Standard-Profil gespeichert: {name or '(keins)'}")
+
+    def _get_active_profile_data(self) -> dict[str, str]:
+        choice = self.v_profile_choice.get().strip()
+        if choice == PERSONAL_PROFILE_LABEL:
+            base = self._get_personal_profile_data()
+        else:
+            base = {
+                "profilname": choice,
+                "absenderzeile": "",
+                "fuss_links": "",
+                "fuss_mitte": "",
+                "fuss_rechts": "",
+                "logo_dateiname": self.v_logo_file.get().strip() if hasattr(self, "v_logo_file") else "",
+            }
+            for p in self.profiles:
+                if p.get("profilname") == choice:
+                    base = {
+                        "profilname": str(p.get("profilname") or ""),
+                        "absenderzeile": str(p.get("absenderzeile") or ""),
+                        "fuss_links": str(p.get("fuss_links") or ""),
+                        "fuss_mitte": str(p.get("fuss_mitte") or ""),
+                        "fuss_rechts": str(p.get("fuss_rechts") or ""),
+                        "logo_dateiname": str(p.get("logo_dateiname") or base["logo_dateiname"]),
+                    }
+                    break
+        if self.temp_profile_override:
+            base.update(self.temp_profile_override)
+        return base
+
+    def _update_profile_preview_label(self) -> None:
+        prof = self._get_active_profile_data()
+        tag = " (temporär angepasst)" if self.temp_profile_override else ""
+        summary = prof.get("absenderzeile") or prof.get("profilname") or "(kein Profil – Standard-Logo aktiv)"
+        self.lbl_profile_preview.configure(text=f"Aktiv{tag}: {summary}")
+
+    def _open_temp_profile_override(self) -> None:
+        prof = self._get_active_profile_data()
+        dlg = tk.Toplevel(self)
+        dlg.title("Absender & Fußzeile temporär anpassen (nur dieser Lauf)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("560x360")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        v_abs = tk.StringVar(value=prof.get("absenderzeile", ""))
+        ttk.Label(frm, text="Absenderzeile:").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_abs).grid(row=0, column=1, sticky="ew", pady=4)
+
+        def make_txt(row_idx: int, label: str, initial: str) -> scrolledtext.ScrolledText:
+            ttk.Label(frm, text=label).grid(row=row_idx, column=0, sticky="nw", pady=4)
+            t = scrolledtext.ScrolledText(frm, height=4, wrap="word")
+            t.insert("1.0", initial)
+            t.grid(row=row_idx, column=1, sticky="ew", pady=4)
+            return t
+
+        t_l = make_txt(1, "Fuß links:", prof.get("fuss_links", ""))
+        t_m = make_txt(2, "Fuß mitte:", prof.get("fuss_mitte", ""))
+        t_r = make_txt(3, "Fuß rechts:", prof.get("fuss_rechts", ""))
+
+        def apply() -> None:
+            self.temp_profile_override = {
+                "absenderzeile": v_abs.get().strip(),
+                "fuss_links": t_l.get("1.0", "end-1c").strip(),
+                "fuss_mitte": t_m.get("1.0", "end-1c").strip(),
+                "fuss_rechts": t_r.get("1.0", "end-1c").strip(),
+            }
+            self._update_profile_preview_label()
+            dlg.destroy()
+
+        btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="Nur für diesen Lauf übernehmen", command=apply).pack(side=tk.RIGHT)
+
+    def _open_personal_address_dialog(self) -> None:
+        prof = self._get_personal_profile_data()
+        dlg = tk.Toplevel(self)
+        dlg.title("Persönliche Absenderzeile & Fußzeilen (me.db)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("560x380")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            frm,
+            text="Wird lokal in me.db gespeichert und im Dropdown als [Privat] angezeigt.",
+            foreground="#555555",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        v_abs = tk.StringVar(value=prof.get("absenderzeile", ""))
+        ttk.Label(frm, text="Absenderzeile:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_abs).grid(row=1, column=1, sticky="ew", pady=4)
+
+        def make_txt(row_idx: int, label: str, initial: str) -> scrolledtext.ScrolledText:
+            ttk.Label(frm, text=label).grid(row=row_idx, column=0, sticky="nw", pady=4)
+            t = scrolledtext.ScrolledText(frm, height=4, wrap="word")
+            t.insert("1.0", initial)
+            t.grid(row=row_idx, column=1, sticky="ew", pady=4)
+            return t
+
+        t_l = make_txt(2, "Fuß links:", prof.get("fuss_links", ""))
+        t_m = make_txt(3, "Fuß mitte:", prof.get("fuss_mitte", ""))
+        t_r = make_txt(4, "Fuß rechts:", prof.get("fuss_rechts", ""))
+
+        def save_personal(set_default: bool = False) -> None:
+            payload = {
+                "personal_absenderzeile": v_abs.get().strip(),
+                "personal_fuss_links": t_l.get("1.0", "end-1c").strip(),
+                "personal_fuss_mitte": t_m.get("1.0", "end-1c").strip(),
+                "personal_fuss_rechts": t_r.get("1.0", "end-1c").strip(),
+            }
+            if set_default:
+                payload["default_profile_name"] = PERSONAL_PROFILE_LABEL
+            self._save_me_settings(payload)
+            self._reload_profiles()
+            self.status_var_set("Persönliche Absenderzeile in me.db gespeichert.")
+            dlg.destroy()
+
+        btns = ttk.Frame(dlg, padding=(12, 0, 12, 12))
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="Speichern", command=lambda: save_personal(False)).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="Speichern & als Standard", command=lambda: save_personal(True)).pack(side=tk.RIGHT)
+
+    def _open_profile_manager(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
+            return
+        if self.data_db_readonly:
+            messagebox.showwarning(
+                "Nur lesend",
+                "data.db ist schreibgeschützt (Read-only). Entsperre sie für diese Sitzung im Tab „Profil, Pfade & Logos“.",
+                parent=self,
+            )
+            return
+
+        init_data_db(self.data_db_path)
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Team-Absenderprofile verwalten (data.db)")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("690x540")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            frm,
+            text="Hinweis: Bitte vor dem Neuanlegen prüfen, ob die Absenderzeile schon existiert (Dubletten werden geprüft).",
+            foreground="#555555",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        lb = tk.Listbox(frm, height=6)
+        lb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+
+        v_name = tk.StringVar()
+        v_abs = tk.StringVar()
+        v_logo = tk.StringVar()
+
+        ttk.Label(frm, text="Profilname:").grid(row=2, column=0, sticky="w", pady=2)
+        ent_name = ttk.Entry(frm, textvariable=v_name)
+        ent_name.grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Label(frm, text="Absenderzeile:").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=v_abs).grid(row=3, column=1, sticky="ew", pady=2)
+        ttk.Label(frm, text="Logo-Dateiname:").grid(row=4, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=v_logo).grid(row=4, column=1, sticky="ew", pady=2)
+
+        def make_t(r: int, lbl: str) -> scrolledtext.ScrolledText:
+            ttk.Label(frm, text=lbl).grid(row=r, column=0, sticky="nw", pady=2)
+            t = scrolledtext.ScrolledText(frm, height=3, wrap="word")
+            t.grid(row=r, column=1, sticky="ew", pady=2)
+            return t
+
+        t_l = make_t(5, "Fuß links:")
+        t_m = make_t(6, "Fuß mitte:")
+        t_r = make_t(7, "Fuß rechts:")
+
+        cache: list[dict[str, Any]] = []
+
+        def clear_fields() -> None:
+            lb.selection_clear(0, tk.END)
+            v_name.set("")
+            v_abs.set("")
+            v_logo.set("")
+            for widget in (t_l, t_m, t_r):
+                widget.delete("1.0", "end")
+            ent_name.focus_set()
+
+        def reload_profs() -> None:
+            cache.clear()
+            lb.delete(0, tk.END)
+            c = connect_sqlite(self.data_db_path, read_only=True)
+            try:
+                for row in c.execute("SELECT * FROM absender_profile ORDER BY profilname").fetchall():
+                    d = dict(row)
+                    cache.append(d)
+                    lb.insert(tk.END, d["profilname"])
+            finally:
+                c.close()
+
+        def on_sel(_e=None) -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            d = cache[sel[0]]
+            v_name.set(str(d.get("profilname") or ""))
+            v_abs.set(str(d.get("absenderzeile") or ""))
+            v_logo.set(str(d.get("logo_dateiname") or ""))
+            for widget, key in ((t_l, "fuss_links"), (t_m, "fuss_mitte"), (t_r, "fuss_rechts")):
+                widget.delete("1.0", "end")
+                widget.insert("1.0", str(d.get(key) or ""))
+
+        lb.bind("<<ListboxSelect>>", on_sel)
+        reload_profs()
+
+        def save_prof() -> None:
+            name = v_name.get().strip()
+            abs_line = v_abs.get().strip()
+            if not name:
+                messagebox.showwarning("Hinweis", "Bitte einen Profilnamen eingeben.", parent=dlg)
+                return
+
+            norm_abs = self._normalize_text_for_dup_check(abs_line)
+            if norm_abs:
+                for existing in cache:
+                    ex_name = str(existing.get("profilname") or "")
+                    if ex_name.lower() == name.lower():
+                        continue
+                    ex_abs = self._normalize_text_for_dup_check(str(existing.get("absenderzeile") or ""))
+                    if ex_abs and ex_abs == norm_abs:
+                        if not messagebox.askyesno(
+                            "Mögliches Duplikat",
+                            f"Diese Absenderzeile existiert bereits im Profil „{ex_name}“.\n"
+                            "Wirklich noch einmal unter neuem Namen speichern?",
+                            parent=dlg,
+                        ):
+                            return
+                        break
+
+            try:
+                c = connect_sqlite(self.data_db_path, read_only=False)
+                try:
+                    with c:
+                        c.execute(
+                            """
+                            INSERT INTO absender_profile(profilname, absenderzeile, fuss_links, fuss_mitte, fuss_rechts, logo_dateiname)
+                            VALUES(?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(profilname) DO UPDATE SET
+                                absenderzeile=excluded.absenderzeile,
+                                fuss_links=excluded.fuss_links,
+                                fuss_mitte=excluded.fuss_mitte,
+                                fuss_rechts=excluded.fuss_rechts,
+                                logo_dateiname=excluded.logo_dateiname,
+                                aktualisiert_am=datetime('now','localtime')
+                            """,
+                            (
+                                name,
+                                abs_line,
+                                t_l.get("1.0", "end-1c").strip(),
+                                t_m.get("1.0", "end-1c").strip(),
+                                t_r.get("1.0", "end-1c").strip(),
+                                v_logo.get().strip(),
+                            ),
+                        )
+                finally:
+                    c.close()
+                reload_profs()
+                self._reload_profiles()
+                self.status_var_set(f"Team-Profil gespeichert: {name}")
+            except Exception as exc:
+                write_log("ERROR", f"Team-Profil konnte nicht gespeichert werden ({name}): {exc}")
+                messagebox.showerror("Speicherfehler", f"data.db konnte nicht beschrieben werden:\n{exc}", parent=dlg)
+
+        def delete_prof() -> None:
+            name = v_name.get().strip()
+            if not name:
+                return
+            try:
+                c = connect_sqlite(self.data_db_path, read_only=False)
+                try:
+                    with c:
+                        c.execute("DELETE FROM absender_profile WHERE profilname=?", (name,))
+                finally:
+                    c.close()
+                clear_fields()
+                reload_profs()
+                self._reload_profiles()
+            except Exception as exc:
+                write_log("ERROR", f"Team-Profil konnte nicht gelöscht werden ({name}): {exc}")
+                messagebox.showerror("Fehler", str(exc), parent=dlg)
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(btns, text="Neu", command=clear_fields).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Speichern", command=save_prof).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Löschen", command=delete_prof).pack(side="left")
+        ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side="right")
+
+    def _resolve_mail_template_path(self) -> Path:
+        custom = self.v_mail_tpl_path.get().strip() if hasattr(self, "v_mail_tpl_path") else ""
+        if custom:
+            return Path(custom)
+        if self.data_db_path:
+            candidate = self.data_db_path.parent / MAIL_TEMPLATE_FILENAME
+            if candidate.exists():
+                return candidate
+        bundled = resource_path(MAIL_TEMPLATE_FILENAME)
+        if bundled.exists():
+            return bundled
+        if self.data_db_path:
+            return self.data_db_path.parent / MAIL_TEMPLATE_FILENAME
+        return self.me_db_path.parent / MAIL_TEMPLATE_FILENAME
+
+    def _resolve_signature_path(self) -> Path | None:
+        rel_sign = self.v_sign_rel.get().strip()
+        if not rel_sign:
+            return None
+        p_rel = Path(rel_sign)
+        if p_rel.is_absolute() and p_rel.exists():
+            return p_rel
+        candidates = [
+            self.images_dir / p_rel.name,
+            self.me_db_path.parent / p_rel,
+            self.me_db_path.parent / "images" / p_rel.name,
+            resource_path(rel_sign),
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
+
+    def _resolve_active_logo_path(self) -> Path | None:
+        prof = self._get_active_profile_data()
+        logo_name = prof.get("logo_dateiname") or self.v_logo_file.get().strip()
+        return resolve_logo_path(logo_name, data_db_path=self.data_db_path, me_db_path=self.me_db_path)
+
+    def _get_logo_height_pt(self) -> float:
+        try:
+            val = float(self.v_logo_height_pt.get())
+        except Exception:
+            val = DEFAULT_LOGO_HEIGHT_PT
+        return max(16.0, min(140.0, val))
+
+    def _refresh_mail_tpl_hint(self) -> None:
+        if hasattr(self, "v_mail_tpl_info"):
+            resolved = self._resolve_mail_template_path()
+            state_txt = "vorhanden" if resolved.exists() else "nicht gefunden"
+            self.v_mail_tpl_info.set(f"Aktive Mailvorlage ({state_txt}): {resolved}")
+
+    def _add_attachment(self) -> None:
+        init_dir = self.v_dir_anhang.get() or str(Path.home())
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            initialdir=init_dir,
+            filetypes=[("Anlagen", "*.pdf *.docx *.doc *.jpg *.jpeg *.png *.bmp"), ("Alle Dateien", "*.*")],
+        )
+        for p in paths:
+            path_obj = Path(p)
+            self.attachments.append(path_obj)
+            self.lst_anhang.insert("end", path_obj.name)
+
+    def _remove_attachment(self) -> None:
+        sel = self.lst_anhang.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        self.lst_anhang.delete(idx)
+        del self.attachments[idx]
+
+    # --------------------------------------- Tab 5: Profil, Pfade, Logos & Backup
+    def _build_tab_cfg(self) -> None:
+        f = self.tab_cfg
+        f.columnconfigure(1, weight=1)
+
+        db_box = ttk.LabelFrame(f, text="Datenbanken (data.db & me.db sauber getrennt)", padding=8)
+        db_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        db_box.columnconfigure(1, weight=1)
+
+        self.db_path_var = tk.StringVar(value=str(self.data_db_path) if self.data_db_path else "")
+        ttk.Label(db_box, text="data.db:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(db_box, textvariable=self.db_path_var, state="readonly").grid(
+            row=0, column=1, sticky="ew", padx=(0, 6)
+        )
+        ttk.Button(db_box, text="data.db wählen…", command=self._choose_data_db).grid(row=0, column=2)
+
+        self.readonly_var = tk.BooleanVar(value=self.data_db_readonly)
+        ttk.Checkbutton(
+            db_box,
+            text="Nur lesend öffnen (Abteilungs-Share – Entsperrung gilt nur für diese Sitzung)",
+            variable=self.readonly_var,
+            command=self._on_readonly_toggle,
+        ).grid(row=1, column=1, sticky="w", pady=(6, 0))
+
+        self.local_link_var = tk.BooleanVar(value=False)
+        self.local_link_chk = ttk.Checkbutton(
+            db_box,
+            text="Im Programmverzeichnis verknüpft",
+            variable=self.local_link_var,
+            command=self._on_local_link_toggle,
+        )
+        self.local_link_chk.grid(row=1, column=2, sticky="w", pady=(6, 0))
+        self.local_link_chk.grid_remove()
+
+        self.me_db_path_var = tk.StringVar(value=str(self.me_db_path))
+        ttk.Label(db_box, text="me.db:").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
+        ttk.Entry(db_box, textvariable=self.me_db_path_var, state="readonly").grid(
+            row=2, column=1, sticky="ew", padx=(0, 6), pady=(8, 0)
+        )
+        ttk.Button(db_box, text="me.db wählen…", command=self._choose_me_db).grid(row=2, column=2, pady=(8, 0))
+
+        ops_box = ttk.Frame(db_box)
+        ops_box.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Button(ops_box, text="Team-Profile (data.db)…", command=self._open_profile_manager).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(ops_box, text="Eigene Absenderzeile (me.db)…", command=self._open_personal_address_dialog).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(ops_box, text="DB-Backup erstellen", command=self._create_db_backup).pack(side="left", padx=(0, 6))
+        ttk.Button(ops_box, text="Backup wiederherstellen…", command=self._restore_db_backup).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(ops_box, text="Umgebung prüfen", command=self._run_env_check).pack(side="left", padx=(0, 6))
+        ttk.Button(ops_box, text="ⓘ Info", command=self._show_info_dialog).pack(side="left", padx=(0, 6))
+
+        self.lbl_paths_info = ttk.Label(
+            ops_box,
+            text="ℹ Pfade",
+            foreground="#0b57d0",
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_paths_info.pack(side="left", padx=(4, 0))
+        _HoverTooltip(self.lbl_paths_info, self._build_paths_status_tooltip)
+
+        self.v_backup_status = tk.StringVar(value="Letztes Backup: noch keins vorhanden")
+        ttk.Label(db_box, textvariable=self.v_backup_status, foreground="#555555").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        )
+
+        self.v_me_name = tk.StringVar()
+        self.v_me_pos = tk.StringVar()
+        self.v_me_abt = tk.StringVar()
+        self.v_me_tel = tk.StringVar()
+        self.v_me_fax = tk.StringVar()
+        self.v_me_mail = tk.StringVar()
+        self.v_dir_import = tk.StringVar()
+        self.v_dir_anhang = tk.StringVar()
+        self.v_tpl_path = tk.StringVar(value=str(self.tpl_path) if self.tpl_path else "")
+        self.v_mail_tpl_path = tk.StringVar()
+        self.v_sign_rel = tk.StringVar()
+        self.v_sign_enabled = tk.BooleanVar(value=True)
+        self.v_logo_file = tk.StringVar()
+        self.v_logo_height_pt = tk.IntVar(value=int(DEFAULT_LOGO_HEIGHT_PT))
+
+        rows = [
+            ("Name (Ansprechpartner):", self.v_me_name),
+            ("Position / Funktion:", self.v_me_pos),
+            ("Abteilung:", self.v_me_abt),
+            ("Telefonnummer:", self.v_me_tel),
+            ("Faxnummer:", self.v_me_fax),
+            ("E-Mail-Adresse:", self.v_me_mail),
+            ("Standardordner CSV/Excel:", self.v_dir_import),
+            ("Standardordner Anlagen:", self.v_dir_anhang),
+            ("Word-Vorlage (vorlage.docm):", self.v_tpl_path),
+            ("Zentrale Mailvorlage (.oft):", self.v_mail_tpl_path),
+        ]
+        for idx, (label, var) in enumerate(rows, start=1):
+            ttk.Label(f, text=label).grid(row=idx, column=0, sticky="w", pady=2, padx=(0, 8))
+            entry = ttk.Entry(f, textvariable=var)
+            entry.grid(row=idx, column=1, sticky="ew", pady=2)
+            entry.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+            if "Standardordner" in label:
+                ttk.Button(f, text="…", width=4, command=lambda v=var: self._browse_dir_into(v)).grid(
+                    row=idx, column=2, padx=(6, 0)
+                )
+            elif "Word-Vorlage" in label:
+                ttk.Button(f, text="…", width=4, command=self._choose_template).grid(row=idx, column=2, padx=(6, 0))
+            elif "Mailvorlage" in label:
+                ttk.Button(f, text="…", width=4, command=self._choose_mail_template).grid(
+                    row=idx, column=2, padx=(6, 0)
+                )
+
+        media_box = ttk.LabelFrame(f, text="Unterschrift & Firmenlogo (company_images/)", padding=8)
+        media_box.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(8, 4))
+        media_box.columnconfigure(1, weight=1)
+
+        ttk.Label(media_box, text="Unterschrift:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(media_box, textvariable=self.v_sign_rel, state="readonly").grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        ttk.Button(media_box, text="Bild hochladen…", command=self._upload_signature).grid(row=0, column=2)
+
+        ttk.Checkbutton(
+            media_box,
+            text="Unterschrift in Brief & Mail einsetzen (wenn Haken aus, wird [bm_Unterschrift] leer entfernt)",
+            variable=self.v_sign_enabled,
+            command=self._mark_dirty,
+        ).grid(row=1, column=1, columnspan=2, sticky="w", pady=(4, 0))
+
+        ttk.Label(media_box, text="Logo-Datei:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        self.cmb_logo = ttk.Combobox(
+            media_box,
+            textvariable=self.v_logo_file,
+            state="readonly",
+            postcommand=self._refresh_logo_choices,
+        )
+        self.cmb_logo.grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=(6, 0))
+        self.cmb_logo.bind("<<ComboboxSelected>>", lambda _e: self._on_logo_combo_changed())
+
+        logo_btns = ttk.Frame(media_box)
+        logo_btns.grid(row=2, column=2, pady=(6, 0))
+        ttk.Button(logo_btns, text="Logo hinzufügen…", command=self._upload_logo).pack(side="left", padx=(0, 4))
+        ttk.Button(logo_btns, text="Leeren", command=self._clear_logo).pack(side="left")
+
+        prev_row = ttk.Frame(media_box)
+        prev_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.sign_preview_lbl = ttk.Label(prev_row, text="(Keine Unterschrift)", relief=tk.GROOVE)
+        self.sign_preview_lbl.pack(side="left", padx=(0, 12), ipadx=8, ipady=6)
+
+        logo_frame = ttk.Frame(prev_row, relief=tk.GROOVE, borderwidth=1, width=220, height=96)
+        logo_frame.pack(side="left", padx=(0, 10))
+        logo_frame.pack_propagate(False)
+        self.logo_preview_lbl = ttk.Label(logo_frame, text="(Kein Logo)", anchor="center")
+        self.logo_preview_lbl.pack(fill=tk.BOTH, expand=True)
+
+        logo_scale_box = ttk.Frame(prev_row)
+        logo_scale_box.pack(side="left", padx=(4, 0), anchor="center")
+        ttk.Label(logo_scale_box, text="Logo-Höhe (pt):").pack(side="left", padx=(0, 4))
+        self.spin_logo_height = ttk.Spinbox(
+            logo_scale_box,
+            from_=16,
+            to=140,
+            increment=2,
+            width=5,
+            textvariable=self.v_logo_height_pt,
+            command=self._on_logo_height_changed,
+        )
+        self.spin_logo_height.pack(side="left")
+        self.spin_logo_height.bind("<KeyRelease>", lambda _e: self._on_logo_height_changed())
+
+        self.v_active_me_info = tk.StringVar(value=f"Aktive me.db: {self.me_db_path}")
+        ttk.Label(f, textvariable=self.v_active_me_info, foreground="#555555").grid(
+            row=13, column=0, columnspan=3, sticky="w", pady=(4, 0)
+        )
+        ttk.Label(f, text=f"Lokales Log (PC): {get_log_path()}", foreground="#555555").grid(
+            row=14, column=0, columnspan=3, sticky="w"
+        )
+
+    def _build_paths_status_tooltip(self) -> str:
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        tpl_path = Path(self.v_tpl_path.get().strip()) if self.v_tpl_path.get().strip() else self.tpl_path
+        oft_path = self._resolve_mail_template_path()
+        log_path = get_log_path()
+
+        def fmt_item(label: str, path: Path | None) -> str:
+            if path is None:
+                return f"• {label}: [nicht gesetzt]"
+            status = "OK (erreichbar)" if path.exists() else "FEHLT"
+            return f"• {label}: [{status}]\n  {path}"
+
+        lines = [
+            fmt_item("me.db", self.me_db_path),
+            fmt_item("data.db", self.data_db_path),
+            fmt_item("Word-Vorlage (.docm)", tpl_path),
+            fmt_item("Outlook-Vorlage (.oft)", oft_path),
+            fmt_item("Logo-Ordner (company_images/)", logo_dir),
+            fmt_item("Log-Datei (pc.log)", log_path),
+        ]
+        return "\n".join(lines)
+
+    def _refresh_backup_status(self) -> None:
+        if not hasattr(self, "v_backup_status"):
+            return
+        candidates: list[Path] = []
+        me_bdir = self.me_db_path.parent / "backups"
+        if me_bdir.exists():
+            candidates.extend(me_bdir.glob("*_backup_*.db"))
+        if self.data_db_path and self.data_db_path.exists():
+            data_bdir = self.data_db_path.parent / "backups"
+            if data_bdir.exists():
+                candidates.extend(data_bdir.glob("*_backup_*.db"))
+        if not candidates:
+            self.v_backup_status.set("Letztes Backup: noch keins vorhanden")
+            return
+        newest = max(candidates, key=lambda p: p.stat().st_mtime)
+        ts = datetime.datetime.fromtimestamp(newest.stat().st_mtime).strftime("%d.%m.%Y %H:%M")
+        self.v_backup_status.set(f"Letztes Backup am {ts} ({newest.name})")
+
+    def _on_logo_height_changed(self) -> None:
+        self._refresh_logo_preview()
+        self._mark_dirty()
+
+    def _refresh_logo_choices(self) -> None:
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        files: list[str] = []
+        if logo_dir.exists():
+            for ext in ("*.png", "*.jpg", "*.jpeg", "*.bmp"):
+                files.extend(p.name for p in logo_dir.glob(ext))
+        files = sorted(set(files))
+        self.cmb_logo["values"] = files
+        cur = self.v_logo_file.get().strip()
+        if cur and cur not in files and files:
+            self.v_logo_file.set(files[0])
+        elif not cur and files:
+            self.v_logo_file.set(files[0])
+        self._refresh_logo_preview()
+
+    def _upload_logo(self) -> None:
+        src = filedialog.askopenfilename(
+            parent=self,
+            title="Firmenlogo wählen",
+            filetypes=[("Bilder", "*.png *.jpg *.jpeg *.bmp"), ("Alle Dateien", "*.*")],
+        )
+        if not src:
+            return
+        src_path = Path(src)
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        try:
+            logo_dir.mkdir(parents=True, exist_ok=True)
+            dest = logo_dir / src_path.name
+            shutil.copy2(src_path, dest)
+            clear_image_cache()
+            self.v_logo_file.set(dest.name)
+            self._refresh_logo_choices()
+            self._mark_dirty()
+            self.status_var_set(f"Logo abgelegt: {dest}")
+        except Exception as exc:
+            messagebox.showerror("Logo-Fehler", f"Logo konnte nicht kopiert werden:\n{exc}", parent=self)
+
+    def _clear_logo(self) -> None:
+        self.v_logo_file.set("")
+        self._refresh_logo_preview()
+        self._mark_dirty()
+
+    def _on_logo_combo_changed(self) -> None:
+        # logo_height_pt bleibt bewusst unangetastet (global in me.db gespeichert)
+        self._refresh_logo_preview()
+        self._mark_dirty()
+
+    def _refresh_logo_preview(self) -> None:
+        logo_path = resolve_logo_path(
+            self.v_logo_file.get().strip(),
+            data_db_path=self.data_db_path,
+            me_db_path=self.me_db_path,
+        )
+        if not logo_path or not logo_path.exists():
+            self.logo_preview_lbl.configure(text="(Kein Logo)", image="")
+            return
+        target_h_px = max(24, min(88, int(round(self._get_logo_height_pt() * 1.1))))
+        max_w_px = 204
+        img = Image.open(logo_path).convert("RGBA")
+        orig_w, orig_h = img.size
+        if orig_h > 0:
+            scale = target_h_px / float(orig_h)
+            new_w = max(1, int(round(orig_w * scale)))
+            new_h = max(1, target_h_px)
+            if new_w > max_w_px:
+                w_scale = max_w_px / float(new_w)
+                new_w = max_w_px
+                new_h = max(1, int(round(new_h * w_scale)))
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        self.logo_preview_img = ImageTk.PhotoImage(img)
+        self.logo_preview_lbl.configure(image=self.logo_preview_img, text="")
+
+    def _create_db_backup(self) -> None:
+        created: list[str] = []
+        try:
+            b_me = backup_sqlite_db(self.me_db_path)
+            created.append(b_me.name)
+            if self.data_db_path and self.data_db_path.exists():
+                b_data = backup_sqlite_db(self.data_db_path)
+                created.append(b_data.name)
+            self._refresh_backup_status()
+            msg = "Backup erstellt: " + ", ".join(created)
+            self.status_var_set(msg)
+            messagebox.showinfo("Backup fertig", msg, parent=self)
+        except Exception as exc:
+            messagebox.showerror("Backup-Fehler", str(exc), parent=self)
+
+    def _restore_db_backup(self) -> None:
+        backup_dir = self.me_db_path.parent / "backups"
+        p = filedialog.askopenfilename(
+            parent=self,
+            title="Backup-Datei (.db) wählen",
+            initialdir=str(backup_dir if backup_dir.exists() else self.me_db_path.parent),
+            filetypes=[("SQLite Backup", "*.db"), ("Alle Dateien", "*.*")],
+        )
+        if not p:
+            return
+        src = Path(p)
+        target = (
+            self.data_db_path
+            if ("data_db_backup" in src.name and self.data_db_path and not self.data_db_readonly)
+            else self.me_db_path
+        )
+        if not messagebox.askyesno("Wiederherstellen", f"„{target.name}“ aus „{src.name}“ überschreiben?", parent=self):
+            return
+        clear_image_cache()
+        shutil.copy2(src, target)
+        self._load_settings_into_ui()
+        self._refresh_printer_choices()
+        self._reload_profiles()
+        self._reload_textbausteine()
+        self._refresh_backup_status()
+        self.stamm_view.reload_data()
+        messagebox.showinfo("Erledigt", f"{target.name} wurde wiederhergestellt.", parent=self)
+
+    @staticmethod
+    def _check_com_app(prog_id: str) -> str:
+        if not HAS_WIN32 or win32com is None or pythoncom is None:
+            return "FEHLT (pywin32 nicht installiert)"
+        initialized = False
+        try:
+            pythoncom.CoInitialize()
+            initialized = True
+            app = win32com.client.DispatchEx(prog_id)
+            version = str(getattr(app, "Version", "") or "").strip()
+            if prog_id == "Word.Application":
+                try:
+                    app.Quit(SaveChanges=0)
+                except Exception:
+                    pass
+            return f"OK ({version})" if version else "OK"
+        except Exception as exc:
+            return f"FEHLER ({exc})"
+        finally:
+            if initialized:
+                try:
+                    pythoncom.CoUninitialize()
                 except Exception:
                     pass
 
-    def generate_letter(
-        self,
-        data: dict,
+    def _run_env_check(self) -> None:
+        logo_dir = resolve_company_images_dir(self.data_db_path)
+        tpl_ok = bool(self.tpl_path and self.tpl_path.exists())
+        oft_ok = self._resolve_mail_template_path().exists()
+        data_ok = bool(self.data_db_path and self.data_db_path.exists())
+        word_status = self._check_com_app("Word.Application")
+        outlook_status = self._check_com_app("Outlook.Application")
+        lines = [
+            f"me.db: {'OK' if self.me_db_path.exists() else 'FEHLT'} ({self.me_db_path})",
+            f"data.db: {'OK' if data_ok else 'NICHT VERBUNDEN'} ({self.data_db_path or '-'})",
+            f"company_images/: {'OK' if logo_dir.exists() else 'FEHLT'} ({logo_dir})",
+            f"Word-Vorlage: {'OK' if tpl_ok else 'FEHLT'} ({self.tpl_path or '-'})",
+            f"Mailvorlage (.oft): {'OK' if oft_ok else 'FEHLT'} ({self._resolve_mail_template_path()})",
+            f"Word-COM: {word_status}",
+            f"Outlook-COM: {outlook_status}",
+        ]
+        messagebox.showinfo("Umgebungs-Check", "\n".join(lines), parent=self)
+
+    def _show_info_dialog(self) -> None:
+        info = (
+            "Trennung der Daten:\n"
+            "• me.db: Persönliche Einstellungen, Standard-Profil, eigene Absenderzeile ([Privat]), Standard-Drucker, eigene Textbausteine.\n"
+            "• data.db: Gemeinsame Kunden, Gruppen, Team-Absenderprofile (mit Dublettenprüfung).\n"
+            "• company_images/: Zentrale Firmenlogos (Word + Outlook inline per cid).\n"
+            "• [bm_Absenderzeile] & [bm_Fuss_Links/Mitte/Rechts]: Leere Blöcke werden sauber entfernt."
+        )
+        messagebox.showinfo("DokuDings – Kurzinfo", info, parent=self)
+
+    def _open_dry_run_preview(self) -> None:
+        is_serie = not self.v_einzel_aktiv.get()
+        if is_serie:
+            chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
+            count = len(chosen)
+            sample = pick_value(chosen[0], "Firma", "Person") if chosen else "-"
+        else:
+            count = 1
+            sample = self.v_firma.get().strip() or self.v_person.get().strip() or "Einzelbrief"
+
+        logo = self._resolve_active_logo_path()
+        sig = self._resolve_signature_path() if self.v_sign_enabled.get() else None
+        sig_label = (
+            sig.name
+            if sig
+            else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
+        )
+        betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
+        printer_lbl = self._get_active_printer_name() or SYSTEM_DEFAULT_PRINTER_LABEL
+        msg = (
+            f"Modus: {'Serienbrief' if is_serie else 'Einzelbrief'}\n"
+            f"Empfänger gesamt: {count}\n"
+            f"Erstes Ziel: {sample}\n"
+            f"Betreff: {betreff}\n"
+            f"Drucker: {printer_lbl}\n"
+            f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
+            f"Logo: {logo.name if logo else '(keins)'} ({self._get_logo_height_pt():.0f} pt)\n"
+            f"Unterschrift: {sig_label}\n"
+            f"Anlagen: {len(self.attachments)}"
+        )
+        messagebox.showinfo("Dry-Run / Vorschau", msg, parent=self)
+
+    def _browse_dir_into(self, var: tk.StringVar) -> None:
+        d = filedialog.askdirectory(parent=self, initialdir=var.get() or str(Path.home()))
+        if d:
+            var.set(d)
+            self._mark_dirty()
+
+    def _choose_template(self) -> None:
+        p = filedialog.askopenfilename(
+            parent=self,
+            title="vorlage.docm auswählen",
+            filetypes=[("Word-Vorlage mit Makros", "*.docm"), ("Word-Dokument", "*.docx")],
+        )
+        if not p:
+            return
+        self.tpl_path = Path(p)
+        self.v_tpl_path.set(p)
+        cfg = load_bootstrap()
+        cfg["vorlage_path"] = p
+        save_bootstrap(cfg)
+        self._mark_dirty()
+        self.status_var_set(f"Word-Vorlage gesetzt: {self.tpl_path.name}")
+
+    def _choose_mail_template(self) -> None:
+        fallback_dir = self.data_db_path.parent if self.data_db_path else self.me_db_path.parent
+        init_dir = (
+            str(Path(self.v_mail_tpl_path.get()).parent)
+            if self.v_mail_tpl_path.get().strip()
+            else str(fallback_dir)
+        )
+        p = filedialog.askopenfilename(
+            parent=self,
+            initialdir=init_dir,
+            title="Zentrale Outlook-Mailvorlage (.oft) wählen",
+            filetypes=[("Outlook-Vorlage", "*.oft"), ("Alle Dateien", "*.*")],
+        )
+        if p:
+            self.v_mail_tpl_path.set(p)
+            self._mark_dirty()
+            self._refresh_mail_tpl_hint()
+
+    def _upload_signature(self) -> None:
+        src = filedialog.askopenfilename(
+            parent=self,
+            title="Unterschriftenbild wählen (PNG oder JPG)",
+            filetypes=[("Bilder", "*.png *.jpg *.jpeg"), ("Alle Dateien", "*.*")],
+        )
+        if not src:
+            return
+        try:
+            out_png = remove_white_background(
+                source_path=src,
+                output_dir=self.images_dir,
+                output_name="unterschrift.png",
+                threshold=240,
+                soft_band=20,
+            )
+            clear_image_cache()
+            rel_path = f"images/{out_png.name}"
+            self.v_sign_rel.set(rel_path)
+            self._show_signature_preview(out_png)
+            self._mark_dirty()
+            self.status_var_set(f"Unterschrift freigestellt & gespeichert: {rel_path}")
+        except Exception as exc:
+            messagebox.showerror("Fehler beim Bild-Upload", str(exc), parent=self)
+
+    def _show_signature_preview(self, img_path: Path) -> None:
+        if not img_path.exists():
+            self.sign_preview_lbl.configure(text="(Keine Unterschrift)", image="")
+            return
+        img = Image.open(img_path).convert("RGBA")
+        img.thumbnail((240, 72))
+        self.sign_preview_img = ImageTk.PhotoImage(img)
+        self.sign_preview_lbl.configure(image=self.sign_preview_img, text="")
+
+    def _update_db_path_ui(self) -> None:
+        self.me_db_path_var.set(str(self.me_db_path))
+        self.v_active_me_info.set(f"Aktive me.db: {self.me_db_path}")
+        self._refresh_mail_tpl_hint()
+        self._refresh_logo_choices()
+        self._refresh_backup_status()
+
+        if self.data_db_path:
+            self.db_path_var.set(str(self.data_db_path))
+            if is_in_app_tree(self.data_db_path):
+                self.local_link_var.set(True)
+                self.local_link_chk.grid()
+            else:
+                self.local_link_var.set(False)
+                self.local_link_chk.grid_remove()
+        else:
+            self.db_path_var.set("(keine data.db verbunden)")
+            self.local_link_var.set(False)
+            self.local_link_chk.grid_remove()
+
+    def _choose_data_db(self) -> None:
+        path_str = filedialog.askopenfilename(
+            parent=self,
+            title="data.db auswählen",
+            initialdir=str(self.data_dir),
+            filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
+        )
+        if not path_str:
+            return
+        chosen = Path(path_str)
+        if not self.data_db_readonly:
+            init_data_db(chosen)
+        self.data_db_path = chosen
+        cfg = load_bootstrap()
+        cfg["data_db_path"] = str(chosen)
+        save_bootstrap(cfg)
+        self._refresh_placeholders()
+        self._update_db_path_ui()
+        self._reload_profiles()
+        self._reload_groups_ui()
+        self._reload_textbausteine()
+        self.stamm_view.reload_data()
+        self.v_source_mode.set("Datenbank (data.db)")
+        self._apply_source_visibility()
+        self._load_records_from_db()
+        self.status_var_set(f"Verbunden mit {chosen.name} | {APP_VERSION}")
+
+    def _choose_me_db(self) -> None:
+        if self.dirty:
+            choice = confirm_unsaved_changes(self, action_label="me.db wechseln")
+            if choice == "cancel":
+                return
+            if choice == "save":
+                self._save_settings_from_ui()
+
+        path_str = filedialog.asksaveasfilename(
+            parent=self,
+            title="me.db auswählen oder neu anlegen",
+            initialdir=str(self.me_db_path.parent),
+            initialfile=self.me_db_path.name,
+            defaultextension=".db",
+            confirmoverwrite=False,
+            filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
+        )
+        if not path_str:
+            return
+
+        chosen = Path(path_str)
+        init_me_db(chosen)
+        self.me_db_path = chosen
+
+        cfg = load_bootstrap()
+        cfg["me_db_path"] = str(chosen)
+        save_bootstrap(cfg)
+
+        self._load_settings_into_ui()
+        self._refresh_printer_choices()
+        self._update_db_path_ui()
+        self._reload_profiles()
+        self._reload_textbausteine()
+        self.dirty = False
+        self.status_var_set(f"me.db gewechselt zu {chosen.name} | {APP_VERSION}")
+        write_log("INFO", f"me.db gewechselt zu {chosen}")
+
+    def _on_readonly_toggle(self) -> None:
+        locked = bool(self.readonly_var.get())
+        self.data_db_readonly = locked
+        if not locked and self.data_db_path and self.data_db_path.exists():
+            try:
+                init_data_db(self.data_db_path)
+            except Exception as exc:
+                write_log("ERROR", f"init_data_db beim Entsperren fehlgeschlagen: {exc}")
+                messagebox.showerror(
+                    "Schreibzugriff fehlgeschlagen",
+                    f"data.db konnte nicht zum Schreiben geöffnet werden:\n{exc}",
+                    parent=self,
+                )
+                self.data_db_readonly = True
+                self.readonly_var.set(True)
+        self.stamm_view.reload_data()
+        if self.data_db_readonly:
+            boot = load_bootstrap()
+            boot["data_db_readonly"] = True
+            save_bootstrap(boot)
+            self.status_var_set("data.db wieder auf READ-ONLY gesperrt.")
+        else:
+            self.status_var_set("data.db nur für diese Sitzung entsperrt (nicht dauerhaft gespeichert).")
+        self._mark_dirty()
+
+    def _on_local_link_toggle(self) -> None:
+        if not self.local_link_var.get() and self.data_db_path:
+            if confirm_disconnect_db(self, self.data_db_path.name):
+                self.data_db_path = None
+                cfg = load_bootstrap()
+                cfg.pop("data_db_path", None)
+                save_bootstrap(cfg)
+                self._refresh_placeholders()
+                self._update_db_path_ui()
+                self._reload_profiles()
+                self._reload_groups_ui()
+                self.stamm_view.reload_data()
+                if self.v_source_mode.get() == "Datenbank (data.db)":
+                    self.v_source_mode.set("CSV / Excel-Datei")
+                    self._apply_source_visibility()
+                self.status_var_set(f"data.db getrennt | {APP_VERSION}")
+            else:
+                self.local_link_var.set(True)
+
+    def _mark_dirty(self) -> None:
+        self.dirty = True
+
+    def _load_settings_into_ui(self) -> None:
+        cfg = self._get_me_settings()
+        self.v_me_name.set(cfg.get("me_name", ""))
+        self.v_me_pos.set(cfg.get("me_pos", ""))
+        self.v_me_abt.set(cfg.get("me_abt", ""))
+        self.v_me_tel.set(cfg.get("me_tel", ""))
+        self.v_me_fax.set(cfg.get("me_fax", "--"))
+        self.v_me_mail.set(cfg.get("me_mail", ""))
+        self.v_dir_import.set(cfg.get("dir_import", ""))
+        self.v_dir_anhang.set(cfg.get("dir_anhang", ""))
+        self.v_pdf_dir.set(cfg.get("dir_pdf", ""))
+        self.v_mail_tpl_path.set(cfg.get("mail_template_path", ""))
+        self.v_logo_file.set(cfg.get("default_logo_file", ""))
+        try:
+            self.v_logo_height_pt.set(int(float(cfg.get("logo_height_pt", DEFAULT_LOGO_HEIGHT_PT))))
+        except Exception:
+            self.v_logo_height_pt.set(int(DEFAULT_LOGO_HEIGHT_PT))
+        self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
+        self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
+        self.readonly_var.set(self.data_db_readonly)
+
+        self.v_sign_enabled.set(cfg.get("unterschrift_aktiv", "1") == "1")
+        rel_sign = cfg.get("unterschrift_relpath", "")
+        self.v_sign_rel.set(rel_sign)
+        resolved_sign = self._resolve_signature_path()
+        if resolved_sign:
+            self._show_signature_preview(resolved_sign)
+        else:
+            self.sign_preview_lbl.configure(text="(Keine Unterschrift)", image="")
+
+        self._refresh_logo_choices()
+        self._refresh_backup_status()
+
+        last_imp = cfg.get("last_import_file", "")
+        if last_imp:
+            self.v_import_file.set(last_imp)
+            if self.v_source_mode.get() == "CSV / Excel-Datei":
+                imp_path = Path(last_imp)
+                if imp_path.exists():
+                    try:
+                        self._load_records_from_path(imp_path, activate_serie=True)
+                    except Exception as exc:
+                        write_log("WARN", f"Letzte Tabelle konnte nicht automatisch geladen werden ({imp_path}): {exc}")
+
+        self._refresh_mail_tpl_hint()
+
+    def _save_settings_from_ui(self) -> None:
+        printer_choice = self.v_printer_choice.get().strip() if hasattr(self, "v_printer_choice") else ""
+        printer_val = "" if (not printer_choice or printer_choice == SYSTEM_DEFAULT_PRINTER_LABEL) else printer_choice
+        self._save_me_settings(
+            {
+                "me_name": self.v_me_name.get().strip(),
+                "me_pos": self.v_me_pos.get().strip(),
+                "me_abt": self.v_me_abt.get().strip(),
+                "me_tel": self.v_me_tel.get().strip(),
+                "me_fax": self.v_me_fax.get().strip() or "--",
+                "me_mail": self.v_me_mail.get().strip(),
+                "dir_import": self.v_dir_import.get().strip(),
+                "dir_anhang": self.v_dir_anhang.get().strip(),
+                "dir_pdf": self.v_pdf_dir.get().strip(),
+                "mail_template_path": self.v_mail_tpl_path.get().strip(),
+                "default_logo_file": self.v_logo_file.get().strip(),
+                "logo_height_pt": str(int(round(self._get_logo_height_pt()))),
+                "default_printer_name": printer_val,
+                "num_anhang": "1" if self.v_num_anhang.get() else "0",
+                "center_anhang": "1" if self.v_center_anhang.get() else "0",
+                "last_import_file": self.v_import_file.get().strip(),
+                "unterschrift_relpath": self.v_sign_rel.get().strip(),
+                "unterschrift_aktiv": "1" if self.v_sign_enabled.get() else "0",
+            }
+        )
+
+        self.data_db_readonly = bool(self.readonly_var.get())
+        boot = load_bootstrap()
+        if self.data_db_readonly:
+            boot["data_db_readonly"] = True
+        if self.v_tpl_path.get().strip():
+            self.tpl_path = Path(self.v_tpl_path.get().strip())
+            boot["vorlage_path"] = str(self.tpl_path)
+        save_bootstrap(boot)
+
+        if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
+            init_data_db(self.data_db_path)
+
+        self._update_db_path_ui()
+        self.stamm_view.reload_data()
+        self.dirty = False
+        ro_txt = "READ-ONLY" if self.data_db_readonly else "Schreibzugriff (nur Sitzung)"
+        self.status_var_set(f"Einstellungen gespeichert ({ro_txt}).")
+        write_log("INFO", f"Persönliche Einstellungen in me.db gespeichert | data.db read_only={self.data_db_readonly}")
+
+    def _prompt_missing_betreff(self) -> bool:
+        if self.v_betreff.get().strip():
+            return True
+        dlg = tk.Toplevel(self)
+        dlg.title("Betreff fehlt")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("460x140")
+        dlg.resizable(False, False)
+
+        result = {"ok": False}
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+
+        ttk.Label(frm, text="Bitte Betreff für den Versand/Export eingeben:").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        v_sub = tk.StringVar()
+        ent = ttk.Entry(frm, textvariable=v_sub)
+        ent.grid(row=1, column=0, sticky="ew")
+        ent.focus_set()
+
+        def accept(_e=None) -> None:
+            val = v_sub.get().strip()
+            if not val:
+                messagebox.showwarning("Hinweis", "Bitte einen Betreff eingeben oder Abbrechen wählen.", parent=dlg)
+                return
+            self.v_betreff.set(val)
+            result["ok"] = True
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Übernehmen & starten", command=accept).pack(side="right")
+
+        dlg.bind("<Return>", accept)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.wait_window()
+        return result["ok"]
+
+    def _set_running(self, running: bool) -> None:
+        self._is_running = running
+        state = tk.DISABLED if running else tk.NORMAL
+        self.btn_save.configure(state=state)
+        self.btn_stop.configure(state=tk.NORMAL if running else tk.DISABLED)
+        self._sync_footer_actions()
+
+    def _request_stop(self) -> None:
+        if self._is_running:
+            self._stop_event.set()
+            self.btn_stop.configure(state=tk.DISABLED)
+            self.status_var_set("Stopp angefordert – breche nach aktuellem Durchlauf ab…")
+            write_log("INFO", "Abbruch durch Benutzer angefordert.")
+
+    def _run_generation(self) -> None:
+        if self._is_running:
+            return
+
+        need_word = self.v_out_pdf.get() or self.v_out_print.get()
+        need_mail = self.v_out_mail.get()
+        if not need_word and not need_mail:
+            messagebox.showwarning("Keine Ausgabe", "Bitte PDF, Druck oder Outlook-Versand auswählen.", parent=self)
+            return
+
+        if not self._prompt_missing_betreff():
+            return
+
+        if need_word and (not self.tpl_path or not self.tpl_path.exists()):
+            messagebox.showwarning(
+                "Vorlage fehlt",
+                "Bitte im Tab „Profil, Pfade & Logos“ eine gültige vorlage.docm wählen.",
+                parent=self,
+            )
+            return
+
+        pdf_dir = Path(self.v_pdf_dir.get().strip()) if self.v_pdf_dir.get().strip() else None
+        if self.v_out_pdf.get() and pdf_dir is None:
+            messagebox.showwarning("Kein Zielordner", "Bitte einen PDF-Exportordner auswählen.", parent=self)
+            return
+
+        mail_tpl_path = self._resolve_mail_template_path()
+        if need_mail and not mail_tpl_path.exists():
+            messagebox.showwarning(
+                "Mailvorlage fehlt",
+                f"Die Mailvorlage wurde nicht gefunden:\n{mail_tpl_path}",
+                parent=self,
+            )
+            return
+
+        self._save_settings_from_ui()
+        signature_path = self._resolve_signature_path() if self.v_sign_enabled.get() else None
+        logo_path = self._resolve_active_logo_path()
+        logo_height_pt = self._get_logo_height_pt()
+        printer_name = self._get_active_printer_name() if self.v_out_print.get() else None
+        prof = self._get_active_profile_data()
+
+        body_text = self.txt_body.get("1.0", "end-1c").strip()
+        betreff = self.v_betreff.get().strip()
+        datum = self.v_datum.get().strip()
+        anlage_names = ", ".join(p.stem for p in self.attachments)
+
+        base_data = {
+            "bm_Bearbeiter": self.v_me_name.get().strip(),
+            "bm_GrussName": self.v_me_name.get().strip(),
+            "bm_Position": self.v_me_pos.get().strip(),
+            "bm_Abteilung": self.v_me_abt.get().strip(),
+            "bm_Telefon": self.v_me_tel.get().strip(),
+            "bm_Fax": self.v_me_fax.get().strip() or "--",
+            "bm_EMail": self.v_me_mail.get().strip(),
+            "bm_Datum": datum,
+            "bm_Betreff": betreff,
+            "bm_Text": body_text,
+            "bm_Anlage": f"Anlage: {anlage_names}" if anlage_names else "",
+            "bm_Anlagen": f"Anlage: {anlage_names}" if anlage_names else "",
+            "bm_Absenderzeile": prof.get("absenderzeile", ""),
+            "bm_Fuss_Links": prof.get("fuss_links", ""),
+            "bm_Fuss_Mitte": prof.get("fuss_mitte", ""),
+            "bm_Fuss_Rechts": prof.get("fuss_rechts", ""),
+            "bm_neuerPreis": "",
+            "bm_AlterPreis": "",
+            "bm_Steigerung_Prozent": "",
+        }
+
+        jobs: list[tuple[str, dict[str, str], str]] = []
+        is_serie = not self.v_einzel_aktiv.get()
+
+        if is_serie:
+            if not self.records:
+                messagebox.showwarning(
+                    "Keine Daten", "Bitte zuerst Daten laden (data.db oder CSV/Excel).", parent=self
+                )
+                return
+            chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
+            if not chosen:
+                messagebox.showwarning("Keine Auswahl", "Bitte mindestens einen Datensatz ankreuzen (☑).", parent=self)
+                return
+            for rec in chosen:
+                d = dict(base_data)
+                d["bm_Anschrift"] = build_address_block(rec)
+                d["bm_Anrede"] = build_salutation(rec)
+                d["bm_neuerPreis"] = format_eur(pick_value(rec, "NeuerPreis", "Neuer Preis", "bm_neuerPreis"))
+                d["bm_AlterPreis"] = format_eur(pick_value(rec, "AlterPreis", "Alter Preis", "bm_AlterPreis"))
+                d["bm_Steigerung_Prozent"] = format_percent(
+                    pick_value(rec, "Steigerung_Prozent", "Steigerung", "Erhoehung", "bm_Steigerung_Prozent")
+                )
+                label = pick_value(rec, "Firma", "Person", "Name", "Nachname", "Vorname") or "Empfaenger"
+                mail_to = pick_value(rec, "Mail", "EMail", "E-Mail")
+                d["bm_Mail"] = mail_to
+                jobs.append((label, d, mail_to))
+        else:
+            d = dict(base_data)
+            lines = [
+                self.v_firma.get().strip(),
+                self.v_person.get().strip(),
+                self.v_abteilung_e.get().strip(),
+                self.v_strasse.get().strip(),
+                self.v_plz_ort.get().strip(),
+            ]
+            d["bm_Anschrift"] = "\r".join([ln for ln in lines if ln])
+            d["bm_Anrede"] = self.v_anrede.get().strip()
+            mail_to = self.v_mail_to.get().strip()
+            d["bm_Mail"] = mail_to
+            label = self.v_firma.get().strip() or self.v_person.get().strip() or "Einzelbrief"
+            jobs.append((label, d, mail_to))
+
+        self._stop_event.clear()
+        self.progress.configure(maximum=len(jobs), value=0)
+        self._set_running(True)
+
+        worker = threading.Thread(
+            target=self._generation_worker,
+            args=(
+                jobs,
+                self.tpl_path,
+                pdf_dir,
+                self.v_out_pdf.get(),
+                self.v_out_print.get(),
+                printer_name,
+                need_mail,
+                mail_tpl_path,
+                list(self.attachments),
+                self.v_num_anhang.get(),
+                self.v_center_anhang.get(),
+                is_serie and len(jobs) > 1,
+                betreff,
+                datum,
+                signature_path,
+                logo_path,
+                logo_height_pt,
+                self._stop_event,
+                self._job_queue,
+            ),
+            daemon=True,
+        )
+        worker.start()
+
+    @staticmethod
+    def _generation_worker(
+        jobs: list[tuple[str, dict[str, str], str]],
+        tpl_path: Path | None,
+        pdf_dir: Path | None,
+        out_pdf: bool,
+        out_print: bool,
+        printer_name: str | None,
+        need_mail: bool,
+        mail_tpl_path: Path,
         attachments: list[Path],
         number_attachments: bool,
-        center_attachments: bool = False,
-        pdf_output: Path | None = None,
-        print_job: bool = False,
-        printer_name: str | None = None,
-        signature_path: Path | None = None,
-        logo_path: Path | None = None,
-        logo_height_pt: float = DEFAULT_LOGO_HEIGHT_PT,
-        logo_max_width_pt: float = DEFAULT_LOGO_MAX_WIDTH_PT,
+        center_attachments: bool,
+        use_prefix: bool,
+        betreff: str,
+        datum: str,
+        signature_path: Path | None,
+        logo_path: Path | None,
+        logo_height_pt: float,
+        stop_evt: threading.Event,
+        out_q: queue.Queue[tuple[str, Any]],
     ) -> None:
-        if self.word is None:
-            raise RuntimeError("WordEngine ist nicht initialisiert.")
-
-        source_tpl = (
-            self._working_template
-            if (self._working_template and self._working_template.exists())
-            else self.template_path
-        )
-        doc = _com_retry(self.word.Documents.Add, Template=str(source_tpl))
-        deferred_pdfs: list[Path] = []
+        done_count = 0
         try:
-            ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
-            for key in ordered_keys:
-                self._set_placeholder(doc, key, data[key])
-
-            logo_h = max(12.0, min(160.0, float(logo_height_pt)))
-            logo_w = max(40.0, min(480.0, float(logo_max_width_pt)))
-            self._replace_image_marker(
-                doc,
-                LOGO_MARKER,
-                LOGO_BOOKMARK,
-                logo_path,
-                max_height_pt=logo_h,
-                max_width_pt=logo_w,
-                fit_to_height=True,
-            )
-            self._replace_image_marker(
-                doc,
-                SIGNATURE_MARKER,
-                SIGNATURE_BOOKMARK,
-                signature_path,
-                max_height_pt=DEFAULT_SIGNATURE_HEIGHT_PT,
-                max_width_pt=DEFAULT_SIGNATURE_MAX_WIDTH_PT,
-                fit_to_height=False,
-            )
-
-            if attachments:
-                deferred_pdfs = self._attach_files(
-                    doc,
-                    attachments,
-                    number_attachments,
-                    center_vertical=center_attachments,
-                )
-
-            if pdf_output is not None:
-                pdf_output.parent.mkdir(parents=True, exist_ok=True)
-                _com_retry(
-                    doc.ExportAsFixedFormat,
-                    OutputFileName=str(pdf_output),
-                    ExportFormat=17,
-                    OpenAfterExport=False,
-                    OptimizeFor=0,
-                )
-                if deferred_pdfs:
-                    _merge_pdf_attachments(pdf_output, deferred_pdfs)
-            elif deferred_pdfs:
-                write_log(
-                    "WARN",
-                    f"{len(deferred_pdfs)} PDF-Anhang/Anhänge übersprungen, da kein pdf_output gesetzt wurde.",
-                )
-
-            if print_job:
-                self._print_with_fallback(doc, printer_name)
-        finally:
+            need_word = out_pdf or out_print
+            word_ctx = WordEngine(tpl_path) if (need_word and tpl_path) else None
+            if word_ctx is not None:
+                word_ctx.__enter__()
             try:
-                doc.Close(SaveChanges=0)
-            except Exception:
-                pass
-            del doc
-            gc.collect()
+                for idx, (label, d, mail_to) in enumerate(jobs, start=1):
+                    if stop_evt.is_set():
+                        out_q.put(("stopped", (done_count, len(jobs))))
+                        return
+
+                    out_q.put(("status", f"Verarbeite {idx}/{len(jobs)}: {label} …"))
+                    prefix = f"{idx:03d}_" if use_prefix else ""
+                    fname = sanitize_filename(f"{prefix}{betreff}_{label}_{datum}") + ".pdf"
+                    pdf_path = (pdf_dir / fname) if (pdf_dir and out_pdf) else None
+
+                    if word_ctx is not None:
+                        word_ctx.generate_letter(
+                            data=d,
+                            attachments=attachments,
+                            number_attachments=number_attachments,
+                            center_attachments=center_attachments,
+                            pdf_output=pdf_path,
+                            print_job=out_print,
+                            printer_name=printer_name,
+                            signature_path=signature_path,
+                            logo_path=logo_path,
+                            logo_height_pt=logo_height_pt,
+                        )
+
+                    if need_mail:
+                        send_outlook_template_mail(
+                            template_oft=mail_tpl_path,
+                            mail_to=mail_to,
+                            subject=betreff,
+                            placeholders=d,
+                            attachments=attachments,
+                            signature_path=signature_path,
+                            logo_path=logo_path,
+                            logo_height_pt=logo_height_pt,
+                        )
+
+                    done_count += 1
+                    out_q.put(("progress", done_count))
+                    write_log(
+                        "INFO",
+                        f"Verarbeitet ({idx}/{len(jobs)}): {pdf_path or label} | Druck={printer_name or 'System'} | Mail={need_mail}",
+                    )
+            finally:
+                if word_ctx is not None:
+                    word_ctx.__exit__(None, None, None)
+
+            out_q.put(("done", done_count))
+        except Exception as exc:
+            write_log("ERROR", f"Ausführung fehlgeschlagen: {exc}")
+            out_q.put(("error", str(exc)))
+
+    def _poll_job_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self._job_queue.get_nowait()
+                if kind == "status":
+                    self.status_var_set(payload)
+                elif kind == "progress":
+                    self.progress.configure(value=payload)
+                elif kind == "stopped":
+                    done_n, total_n = payload
+                    self._set_running(False)
+                    self.status_var_set(f"Gestoppt: {done_n} von {total_n} erledigt.")
+                    messagebox.showinfo("Gestoppt", f"Vorgang gestoppt ({done_n} von {total_n} erledigt).", parent=self)
+                elif kind == "done":
+                    self._set_running(False)
+                    self.status_var_set(f"Fertig: {payload} Eintrag/Einträge verarbeitet.")
+                    messagebox.showinfo("Fertig", f"{payload} Eintrag/Einträge erfolgreich verarbeitet.", parent=self)
+                elif kind == "error":
+                    self._set_running(False)
+                    self.status_var_set("Fehler aufgetreten (Details in pc.log).")
+                    messagebox.showerror("Fehler", payload, parent=self)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_job_queue)
+
+    def _on_exit(self) -> None:
+        if self._is_running:
+            self._stop_event.set()
+        if self.dirty:
+            choice = confirm_unsaved_changes(self, action_label="Beenden")
+            if choice == "cancel":
+                return
+            if choice == "save":
+                self._save_settings_from_ui()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    try:
+        app = DokuDingsApp()
+        app.mainloop()
+    except Exception as exc:
+        log_file = get_log_path()
+        tb = traceback.format_exc()
+        write_log("FATAL", f"{exc}\n{tb}", log_path=log_file)
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Startfehler", f"{exc}\n\nDetails in:\n{log_file}")
+            root.destroy()
+        except Exception:
+            pass
