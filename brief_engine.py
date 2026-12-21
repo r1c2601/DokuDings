@@ -29,13 +29,6 @@ except ImportError:
     win32com = None
     HAS_WIN32 = False
 
-try:
-    import win32api  # type: ignore
-    HAS_WIN32API = True
-except ImportError:
-    win32api = None
-    HAS_WIN32API = False
-
 APP_NAME = "DokuDings"
 DEFAULT_LOG_PATH = get_log_path()
 ICO_ICON_FILENAME = "piepmatz_button.ico"
@@ -1119,83 +1112,34 @@ class WordEngine:
                 except Exception:
                     pass
 
-    @staticmethod
-    def _find_sumatra_pdf() -> Path | None:
-        candidates = [
-            Path(os.environ.get("LOCALAPPDATA", "")) / "SumatraPDF" / "SumatraPDF.exe",
-            Path(os.environ.get("ProgramFiles", "")) / "SumatraPDF" / "SumatraPDF.exe",
-            Path(os.environ.get("ProgramFiles(x86)", "")) / "SumatraPDF" / "SumatraPDF.exe",
-        ]
-        for c in candidates:
-            if c.exists():
-                return c
-        found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
-        return Path(found) if found else None
-
-    @staticmethod
-    def _find_pdf24_doctool() -> Path | None:
-        candidates = [
-            Path(os.environ.get("ProgramFiles", "")) / "PDF24" / "pdf24-DocTool.exe",
-            Path(os.environ.get("ProgramFiles(x86)", "")) / "PDF24" / "pdf24-DocTool.exe",
-        ]
-        for c in candidates:
-            if c.exists():
-                return c
-        found = shutil.which("pdf24-DocTool.exe")
-        return Path(found) if found else None
-
-    def _print_pdf_silent(self, pdf_path: Path, printer_name: str | None) -> bool:
-        """Druckt ein PDF strikt dialogfrei (PDF24-DocTool / SumatraPDF / printto mit Drucker)."""
-        if not pdf_path or not pdf_path.exists():
+    def _print_pdf_via_word(self, pdf_path: Path, printer_name: str | None) -> bool:
+        """Öffnet ein PDF lautlos in Word und druckt es ohne Dialog auf den gewählten Drucker."""
+        if self.word is None or not pdf_path or not pdf_path.exists():
             return False
-
-        pdf24 = self._find_pdf24_doctool()
-        if pdf24 is not None:
-            try:
-                cmd = [str(pdf24), "-print", str(pdf_path)]
-                if printer_name:
-                    cmd += ["-printer", printer_name]
-                subprocess.run(
-                    cmd,
-                    timeout=45,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                write_log("INFO", f"PDF dialogfrei gedruckt (PDF24): {pdf_path.name} -> {printer_name or 'System'}")
-                return True
-            except Exception as exc:
-                write_log("WARN", f"PDF24-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
-
-        sumatra = self._find_sumatra_pdf()
-        if sumatra is not None:
-            try:
-                cmd = (
-                    [str(sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
-                    if printer_name
-                    else [str(sumatra), "-print-to-default", "-silent", str(pdf_path)]
-                )
-                subprocess.run(
-                    cmd,
-                    timeout=45,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                write_log("INFO", f"PDF dialogfrei gedruckt (SumatraPDF): {pdf_path.name} -> {printer_name or 'System'}")
-                return True
-            except Exception as exc:
-                write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}): {exc}")
-
-        if sys.platform == "win32" and HAS_WIN32API and win32api is not None and printer_name:
-            try:
-                rc = win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', ".", 0)
-                if rc > 32:
-                    write_log("INFO", f"PDF gedruckt (printto): {pdf_path.name} -> {printer_name}")
-                    return True
-                write_log("WARN", f"printto für {pdf_path.name} lieferte Code {rc} – kein Dialog-Fallback.")
-            except Exception as exc:
-                write_log("WARN", f"printto für {pdf_path.name} fehlgeschlagen: {exc}")
-
-        return False
+        pdf_doc = None
+        try:
+            pdf_doc = _com_retry(
+                self.word.Documents.Open,
+                FileName=str(pdf_path),
+                ConfirmConversions=False,
+                ReadOnly=True,
+                AddToRecentFiles=False,
+                NoEncodingDialog=True,
+            )
+            self._print_with_fallback(pdf_doc, printer_name)
+            write_log("INFO", f"PDF lautlos über Word gedruckt: {pdf_path.name} -> {printer_name or 'System'}")
+            return True
+        except Exception as exc:
+            write_log("WARN", f"PDF-Druck über Word fehlgeschlagen ({pdf_path.name}): {exc}")
+            return False
+        finally:
+            if pdf_doc is not None:
+                try:
+                    pdf_doc.Close(SaveChanges=0)
+                except Exception:
+                    pass
+                del pdf_doc
+                gc.collect()
 
     def generate_letter(
         self,
@@ -1287,10 +1231,10 @@ class WordEngine:
             if print_job:
                 merged_target = pdf_output if (pdf_output is not None and merged_pdf_ready) else temp_merged_pdf
                 if print_attachments and deferred_pdfs and merged_target is not None and merged_target.exists():
-                    if not self._print_pdf_silent(merged_target, printer_name):
+                    if not self._print_pdf_via_word(merged_target, printer_name):
                         write_log(
                             "WARN",
-                            "Kein dialogfreier PDF-Drucker verfügbar – drucke nur Hauptdokument über Word.",
+                            "PDF-Druck über Word fehlgeschlagen – drucke nur Hauptdokument.",
                         )
                         self._print_with_fallback(doc, printer_name)
                 else:
