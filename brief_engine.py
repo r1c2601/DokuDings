@@ -1113,7 +1113,7 @@ class WordEngine:
                     pass
 
     def _print_pdf_via_word(self, pdf_path: Path, printer_name: str | None) -> bool:
-        """Öffnet ein PDF lautlos in Word und druckt es ohne Dialog auf den gewählten Drucker."""
+        """Öffnet ein PDF lautlos in Word, passt die Orientierung an und druckt es ohne Dialog."""
         if self.word is None or not pdf_path or not pdf_path.exists():
             return False
         pdf_doc = None
@@ -1126,6 +1126,16 @@ class WordEngine:
                 AddToRecentFiles=False,
                 NoEncodingDialog=True,
             )
+            try:
+                for s_idx in range(1, pdf_doc.Sections.Count + 1):
+                    ps = pdf_doc.Sections(s_idx).PageSetup
+                    if ps.PageWidth > ps.PageHeight:
+                        ps.Orientation = 1  # wdOrientLandscape
+                    else:
+                        ps.Orientation = 0  # wdOrientPortrait
+            except Exception:
+                pass
+
             self._print_with_fallback(pdf_doc, printer_name)
             write_log("INFO", f"PDF lautlos über Word gedruckt: {pdf_path.name} -> {printer_name or 'System'}")
             return True
@@ -1166,8 +1176,6 @@ class WordEngine:
         )
         doc = _com_retry(self.word.Documents.Add, Template=str(source_tpl))
         deferred_pdfs: list[Path] = []
-        merged_pdf_ready = False
-        temp_merged_pdf: Path | None = None
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
             for key in ordered_keys:
@@ -1202,49 +1210,36 @@ class WordEngine:
                     center_vertical=center_attachments,
                 )
 
-            need_merged_pdf = bool(
-                pdf_output is not None or (print_job and print_attachments and deferred_pdfs)
-            )
-            if need_merged_pdf:
-                target_pdf = pdf_output
-                if target_pdf is None and self._temp_dir is not None:
-                    target_pdf = self._temp_dir / f"{uuid.uuid4().hex}_print_merged.pdf"
-                    temp_merged_pdf = target_pdf
-                if target_pdf is not None:
-                    target_pdf.parent.mkdir(parents=True, exist_ok=True)
-                    _com_retry(
-                        doc.ExportAsFixedFormat,
-                        OutputFileName=str(target_pdf),
-                        ExportFormat=17,
-                        OpenAfterExport=False,
-                        OptimizeFor=0,
-                    )
-                    if deferred_pdfs:
-                        _merge_pdf_attachments(target_pdf, deferred_pdfs)
-                    merged_pdf_ready = True
-            elif deferred_pdfs:
+            if pdf_output is not None:
+                pdf_output.parent.mkdir(parents=True, exist_ok=True)
+                _com_retry(
+                    doc.ExportAsFixedFormat,
+                    OutputFileName=str(pdf_output),
+                    ExportFormat=17,
+                    OpenAfterExport=False,
+                    OptimizeFor=0,
+                )
+                if deferred_pdfs:
+                    _merge_pdf_attachments(pdf_output, deferred_pdfs)
+            elif deferred_pdfs and not (print_job and print_attachments):
                 write_log(
                     "WARN",
                     f"{len(deferred_pdfs)} PDF-Anhang/Anhänge übersprungen, da kein pdf_output gesetzt wurde.",
                 )
 
             if print_job:
-                merged_target = pdf_output if (pdf_output is not None and merged_pdf_ready) else temp_merged_pdf
-                if print_attachments and deferred_pdfs and merged_target is not None and merged_target.exists():
-                    if not self._print_pdf_via_word(merged_target, printer_name):
-                        write_log(
-                            "WARN",
-                            "PDF-Druck über Word fehlgeschlagen – drucke nur Hauptdokument.",
-                        )
-                        self._print_with_fallback(doc, printer_name)
-                else:
-                    self._print_with_fallback(doc, printer_name)
+                self._print_with_fallback(doc, printer_name)
+                if print_attachments and deferred_pdfs:
+                    for att_pdf in deferred_pdfs:
+                        if not self._print_pdf_via_word(att_pdf, printer_name):
+                            write_log(
+                                "WARN",
+                                f"PDF-Anhang konnte nicht über Word gedruckt werden: {att_pdf.name}",
+                            )
         finally:
             try:
                 doc.Close(SaveChanges=0)
             except Exception:
                 pass
             del doc
-            if temp_merged_pdf is not None:
-                temp_merged_pdf.unlink(missing_ok=True)
             gc.collect()
