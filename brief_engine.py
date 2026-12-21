@@ -6,11 +6,13 @@ import datetime
 import gc
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -63,6 +65,8 @@ VIRTUAL_PRINTER_KEYWORDS = (
     "send to",
 )
 
+COM_CALL_REJECTED_CODES = {-2147418111, 0x80010001}
+
 # Einfacher RAM-Cache für Logos/Signaturen (Schlüssel: (resolved_path, mtime_ns))
 _IMAGE_BYTES_CACHE: dict[tuple[str, int], bytes] = {}
 
@@ -83,13 +87,50 @@ def _read_image_cached(path: Path) -> bytes:
     return data
 
 
+def _extract_com_hresult(exc: BaseException) -> int | None:
+    args = getattr(exc, "args", None)
+    if isinstance(args, (list, tuple)) and args:
+        first = args[0]
+        if isinstance(first, int):
+            return first
+    hresult = getattr(exc, "hresult", None)
+    if isinstance(hresult, int):
+        return hresult
+    return None
+
+
+def _com_retry(func, *args, retries: int = 5, base_delay: float = 0.25, **kwargs):
+    last_exc: BaseException | None = None
+    for attempt in range(retries):
+        try:
+            return func(*args, **kwargs)
+        except Exception as exc:
+            last_exc = exc
+            hr = _extract_com_hresult(exc)
+            if hr not in COM_CALL_REJECTED_CODES or attempt >= retries - 1:
+                raise
+            delay = base_delay * (attempt + 1)
+            write_log(
+                "WARN",
+                f"Word-COM busy (RPC_E_CALL_REJECTED), Retry {attempt + 1}/{retries - 1} in {delay:.2f}s",
+            )
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+    return None
+
+
+def _create_temp_pdf_path(target_pdf: Path) -> Path:
+    fd, tmp_name = tempfile.mkstemp(prefix=".dokudings_merge_", suffix=".pdf", dir=str(target_pdf.parent))
+    os.close(fd)
+    return Path(tmp_name)
+
+
 def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
-    """Hängt PDF-Anlagen verlustfrei an main_pdf an (pypdf/PyPDF2 oder fitz)."""
+    """Hängt PDF-Anlagen verlustfrei und atomar an main_pdf an (pypdf/PyPDF2 oder fitz)."""
     valid_pdfs = [p for p in pdf_attachments if p and p.exists() and p.suffix.lower() == ".pdf"]
     if not valid_pdfs:
         return
-
-    tmp_out = main_pdf.with_suffix(".merged.tmp.pdf")
 
     # 1. Versuch: pypdf / PyPDF2
     writer = None
@@ -110,6 +151,7 @@ def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
             reader_cls = None
 
     if writer is not None and reader_cls is not None:
+        tmp_out = _create_temp_pdf_path(main_pdf)
         try:
             main_reader = reader_cls(str(main_pdf))
             for page in main_reader.pages:
@@ -123,38 +165,42 @@ def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
                     write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
             with tmp_out.open("wb") as f:
                 writer.write(f)
-            shutil.move(str(tmp_out), str(main_pdf))
+            os.replace(str(tmp_out), str(main_pdf))
             return
         except Exception as exc:
             write_log("WARN", f"pypdf/PyPDF2 PDF-Merge fehlgeschlagen, versuche PyMuPDF: {exc}")
-            if tmp_out.exists():
-                tmp_out.unlink(missing_ok=True)
+            tmp_out.unlink(missing_ok=True)
 
     # 2. Versuch: PyMuPDF (fitz)
+    tmp_out = _create_temp_pdf_path(main_pdf)
     try:
         import fitz  # type: ignore
 
         doc = fitz.open(str(main_pdf))
-        for att_pdf in valid_pdfs:
-            try:
-                src = fitz.open(str(att_pdf))
-                doc.insert_pdf(src)
-                src.close()
-            except Exception as exc:
-                write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
-        doc.save(str(tmp_out))
-        doc.close()
-        shutil.move(str(tmp_out), str(main_pdf))
+        try:
+            for att_pdf in valid_pdfs:
+                try:
+                    src = fitz.open(str(att_pdf))
+                    try:
+                        doc.insert_pdf(src)
+                    finally:
+                        src.close()
+                except Exception as exc:
+                    write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
+            doc.save(str(tmp_out))
+        finally:
+            doc.close()
+        os.replace(str(tmp_out), str(main_pdf))
         return
     except ImportError:
+        tmp_out.unlink(missing_ok=True)
         write_log(
             "WARN",
             "Kein PDF-Merge-Paket (pypdf/PyPDF2/fitz) installiert – PDF-Anhänge wurden nicht an das PDF angehängt.",
         )
     except Exception as exc:
+        tmp_out.unlink(missing_ok=True)
         write_log("WARN", f"PyMuPDF PDF-Merge fehlgeschlagen: {exc}")
-        if tmp_out.exists():
-            tmp_out.unlink(missing_ok=True)
 
 
 def list_physical_printers() -> list[str]:
@@ -683,7 +729,7 @@ class WordEngine:
         shutil.copy2(self.template_path, self._working_template)
 
         try:
-            self.word = win32com.client.DispatchEx("Word.Application")
+            self.word = _com_retry(win32com.client.DispatchEx, "Word.Application")
             self.word.Visible = False
             self.word.ScreenUpdating = False
             self.word.DisplayAlerts = 0
@@ -742,7 +788,7 @@ class WordEngine:
             f.Wrap = 0
             f.MatchCase = False
             f.MatchWildcards = False
-            if f.Execute():
+            if _com_retry(f.Execute):
                 r_find.Text = replacement
                 replaced = True
                 search_start = r_find.End
@@ -761,7 +807,8 @@ class WordEngine:
     ) -> None:
         _read_image_cached(picture_path)
         target_range.Text = ""
-        shp = target_range.InlineShapes.AddPicture(
+        shp = _com_retry(
+            target_range.InlineShapes.AddPicture,
             FileName=str(picture_path),
             LinkToFile=False,
             SaveWithDocument=True,
@@ -812,7 +859,7 @@ class WordEngine:
                     f.Wrap = 0
                     f.MatchCase = False
                     f.MatchWildcards = False
-                    if f.Execute():
+                    if _com_retry(f.Execute):
                         if has_img and picture_path is not None:
                             self._insert_picture_at_range(
                                 r_find,
@@ -843,7 +890,7 @@ class WordEngine:
                         f.Wrap = 0
                         f.MatchCase = False
                         f.MatchWildcards = False
-                        while f.Execute():
+                        while _com_retry(f.Execute):
                             if has_img and picture_path is not None:
                                 self._insert_picture_at_range(
                                     r_hf,
@@ -990,7 +1037,7 @@ class WordEngine:
 
             rng = doc.Content
             rng.Collapse(0)
-            rng.InsertBreak(2)  # wdSectionBreakNextPage
+            _com_retry(rng.InsertBreak, 2)  # wdSectionBreakNextPage
 
             att_sec = doc.Sections(doc.Sections.Count)
             if not number_attachments:
@@ -1009,7 +1056,8 @@ class WordEngine:
                 r_img.Collapse(0)
                 if center_vertical:
                     r_img.ParagraphFormat.Alignment = 1
-                shp = r_img.InlineShapes.AddPicture(
+                shp = _com_retry(
+                    r_img.InlineShapes.AddPicture,
                     FileName=str(att),
                     LinkToFile=False,
                     SaveWithDocument=True,
@@ -1024,7 +1072,8 @@ class WordEngine:
                 try:
                     r_doc = att_sec.Range
                     r_doc.Collapse(0)
-                    r_doc.InsertFile(
+                    _com_retry(
+                        r_doc.InsertFile,
                         FileName=str(att),
                         ConfirmConversions=False,
                         Link=False,
@@ -1055,7 +1104,7 @@ class WordEngine:
                 )
                 switched = False
         try:
-            doc.PrintOut(Background=False)
+            _com_retry(doc.PrintOut, Background=False)
         finally:
             if switched and prev_printer:
                 try:
@@ -1085,7 +1134,7 @@ class WordEngine:
             if (self._working_template and self._working_template.exists())
             else self.template_path
         )
-        doc = self.word.Documents.Add(Template=str(source_tpl))
+        doc = _com_retry(self.word.Documents.Add, Template=str(source_tpl))
         deferred_pdfs: list[Path] = []
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
@@ -1123,7 +1172,8 @@ class WordEngine:
 
             if pdf_output is not None:
                 pdf_output.parent.mkdir(parents=True, exist_ok=True)
-                doc.ExportAsFixedFormat(
+                _com_retry(
+                    doc.ExportAsFixedFormat,
                     OutputFileName=str(pdf_output),
                     ExportFormat=17,
                     OpenAfterExport=False,
