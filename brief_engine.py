@@ -12,11 +12,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from typing import Callable
 
 from db_core import get_log_path, resolve_company_images_dir
 
@@ -321,6 +323,118 @@ def write_log(level: str, message: str, log_path: Path | None = None) -> None:
             f.write(f"[{ts}] [{level}] {message}\n")
     except OSError:
         pass
+
+
+def find_sumatra_pdf() -> Path | None:
+    base_dirs: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        base_dirs.extend([exe_dir, exe_dir / "tools"])
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mp = Path(meipass)
+        base_dirs.extend([mp, mp / "tools", mp.parent / "tools"])
+    here = Path(__file__).resolve().parent
+    base_dirs.extend([here, here / "tools"])
+
+    seen: set[str] = set()
+    for d in base_dirs:
+        try:
+            key = str(d.resolve())
+        except Exception:
+            key = str(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        for name in ("SumatraPDF.exe", "SumatraPDF-prerelease.exe"):
+            candidate = d / name
+            if candidate.exists() and candidate.is_file():
+                return candidate
+
+    install_candidates = [
+        Path(os.environ.get("LOCALAPPDATA", "")) / "SumatraPDF" / "SumatraPDF.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "SumatraPDF" / "SumatraPDF.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "SumatraPDF" / "SumatraPDF.exe",
+    ]
+    for c in install_candidates:
+        if c.exists() and c.is_file():
+            return c
+
+    found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
+    return Path(found) if found else None
+
+
+def print_existing_pdfs_in_batches(
+    pdf_paths: list[Path],
+    printer_name: str | None,
+    sumatra_path: Path | None = None,
+    batch_size: int = 5,
+    stop_evt: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> None:
+    """Druckt bereits erzeugte, fertige PDFs in Blöcken (ohne Word oder PDF-Merge)."""
+    valid = [p for p in pdf_paths if p and p.exists()]
+    if not valid:
+        return
+
+    resolved_sumatra = sumatra_path if (sumatra_path and sumatra_path.exists()) else find_sumatra_pdf()
+    if resolved_sumatra is None:
+        write_log("WARN", "SumatraPDF.exe nicht gefunden – Blockdruck übersprungen.")
+        return
+
+    size = max(1, int(batch_size))
+    total_batches = (len(valid) + size - 1) // size
+
+    for b_idx in range(total_batches):
+        if stop_evt is not None and stop_evt.is_set():
+            write_log("INFO", f"Druckblock nach {b_idx}/{total_batches} Blöcken abgebrochen.")
+            return
+
+        chunk = valid[b_idx * size : (b_idx + 1) * size]
+        if on_status:
+            on_status(f"Drucke Block {b_idx + 1}/{total_batches} ({len(chunk)} fertige PDFs) …")
+
+        start_ns = time.perf_counter_ns()
+        ok_count = 0
+        for pdf_path in chunk:
+            if stop_evt is not None and stop_evt.is_set():
+                break
+            cmd = (
+                [str(resolved_sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
+                if printer_name
+                else [str(resolved_sumatra), "-print-to-default", "-silent", str(pdf_path)]
+            )
+            p_start_ns = time.perf_counter_ns()
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                p_ms = int((time.perf_counter_ns() - p_start_ns) / 1_000_000)
+                if proc.returncode == 0:
+                    ok_count += 1
+                    write_log(
+                        "INFO",
+                        f"PDF gedruckt (SumatraPDF, {p_ms} ms): {pdf_path.name} -> {printer_name or 'System'}",
+                    )
+                else:
+                    write_log(
+                        "WARN",
+                        f"SumatraPDF ExitCode={proc.returncode} ({p_ms} ms) bei '{pdf_path.name}': {(proc.stderr or '').strip()}",
+                    )
+            except Exception as exc:
+                p_ms = int((time.perf_counter_ns() - p_start_ns) / 1_000_000)
+                write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}, {p_ms} ms): {exc}")
+
+        duration_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
+        write_log(
+            "INFO",
+            f"Druckblock {b_idx + 1}/{total_batches} fertig: {ok_count}/{len(chunk)} PDFs in {duration_ms} ms.",
+        )
 
 
 def read_text_from_file(file_path: Path) -> str:
@@ -714,8 +828,6 @@ class WordEngine:
         self._com_initialized = False
         self._temp_dir: Path | None = None
         self._working_template: Path | None = None
-        self._sumatra_cache: Path | None = None
-        self._sumatra_checked: bool = False
 
     def __enter__(self):
         if not HAS_WIN32 or win32com is None or pythoncom is None:
@@ -1090,122 +1202,6 @@ class WordEngine:
 
         return deferred_pdfs
 
-    def _print_with_fallback(self, doc, printer_name: str | None) -> None:
-        prev_printer = None
-        switched = False
-        if printer_name:
-            try:
-                prev_printer = self.word.ActivePrinter
-                if prev_printer != printer_name:
-                    self.word.ActivePrinter = printer_name
-                    switched = True
-            except Exception as exc:
-                write_log(
-                    "WARN",
-                    f"Drucker '{printer_name}' nicht verfügbar – Fallback auf Systemstandarddrucker: {exc}",
-                )
-                switched = False
-        try:
-            _com_retry(doc.PrintOut, Background=False)
-        finally:
-            if switched and prev_printer:
-                try:
-                    self.word.ActivePrinter = prev_printer
-                except Exception:
-                    pass
-
-    @staticmethod
-    def _find_sumatra_pdf() -> Path | None:
-        base_dirs: list[Path] = []
-        if getattr(sys, "frozen", False):
-            exe_dir = Path(sys.executable).resolve().parent
-            base_dirs.append(exe_dir)
-            base_dirs.append(exe_dir / "tools")
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            mp = Path(meipass)
-            base_dirs.append(mp)
-            base_dirs.append(mp / "tools")
-            base_dirs.append(mp.parent / "tools")
-        here = Path(__file__).resolve().parent
-        base_dirs.extend([here, here / "tools"])
-
-        seen: set[str] = set()
-        for d in base_dirs:
-            try:
-                key = str(d.resolve())
-            except Exception:
-                key = str(d)
-            if key in seen:
-                continue
-            seen.add(key)
-            for name in ("SumatraPDF.exe", "SumatraPDF-prerelease.exe"):
-                candidate = d / name
-                if candidate.exists() and candidate.is_file():
-                    return candidate
-
-        install_candidates = [
-            Path(os.environ.get("LOCALAPPDATA", "")) / "SumatraPDF" / "SumatraPDF.exe",
-            Path(os.environ.get("ProgramFiles", "")) / "SumatraPDF" / "SumatraPDF.exe",
-            Path(os.environ.get("ProgramFiles(x86)", "")) / "SumatraPDF" / "SumatraPDF.exe",
-        ]
-        for c in install_candidates:
-            if c.exists() and c.is_file():
-                return c
-
-        found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
-        return Path(found) if found else None
-
-    def _get_sumatra_pdf_cached(self) -> Path | None:
-        if not self._sumatra_checked:
-            self._sumatra_cache = self._find_sumatra_pdf()
-            self._sumatra_checked = True
-        return self._sumatra_cache
-
-    def _print_pdf_via_sumatra(self, pdf_path: Path, printer_name: str | None) -> bool:
-        """Druckt eine bereits erzeugte PDF-Datei layouttreu und lautlos über SumatraPDF."""
-        if not pdf_path or not pdf_path.exists():
-            return False
-        sumatra = self._get_sumatra_pdf_cached()
-        if sumatra is None:
-            write_log(
-                "WARN",
-                f"SumatraPDF.exe nicht gefunden – PDF '{pdf_path.name}' wurde nicht gedruckt.",
-            )
-            return False
-
-        cmd = (
-            [str(sumatra), "-print-to", printer_name, "-silent", str(pdf_path)]
-            if printer_name
-            else [str(sumatra), "-print-to-default", "-silent", str(pdf_path)]
-        )
-        start_ns = time.perf_counter_ns()
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            duration_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
-            if proc.returncode != 0:
-                write_log(
-                    "WARN",
-                    f"SumatraPDF ExitCode={proc.returncode} ({duration_ms} ms) bei '{pdf_path.name}': {(proc.stderr or '').strip()}",
-                )
-                return False
-            write_log(
-                "INFO",
-                f"Erzeugte PDF gedruckt (SumatraPDF, {duration_ms} ms): {pdf_path.name} -> {printer_name or 'System'}",
-            )
-            return True
-        except Exception as exc:
-            duration_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
-            write_log("WARN", f"SumatraPDF-Druck fehlgeschlagen ({pdf_path.name}, {duration_ms} ms): {exc}")
-            return False
-
     def generate_letter(
         self,
         data: dict,
@@ -1213,16 +1209,11 @@ class WordEngine:
         number_attachments: bool,
         center_attachments: bool = False,
         pdf_output: Path | None = None,
-        print_job: bool = False,
-        print_attachments: bool = False,
-        print_after_pdf: bool = False,
-        printer_name: str | None = None,
         signature_path: Path | None = None,
         logo_path: Path | None = None,
         logo_height_pt: float = DEFAULT_LOGO_HEIGHT_PT,
         logo_max_width_pt: float = DEFAULT_LOGO_MAX_WIDTH_PT,
     ) -> None:
-        _ = print_attachments  # Entfallen: „Anhang mit drucken“ ist nicht mehr aktiv.
         if self.word is None:
             raise RuntimeError("WordEngine ist nicht initialisiert.")
 
@@ -1233,7 +1224,6 @@ class WordEngine:
         )
         doc = _com_retry(self.word.Documents.Add, Template=str(source_tpl))
         deferred_pdfs: list[Path] = []
-        want_print_after_pdf = bool(print_after_pdf or print_job)
 
         try:
             ordered_keys = ["bm_Text"] + [k for k in data if k != "bm_Text"]
@@ -1285,20 +1275,6 @@ class WordEngine:
                     "WARN",
                     f"{len(deferred_pdfs)} PDF-Anhang/Anhänge übersprungen, da 'Als PDF speichern' nicht aktiv war.",
                 )
-
-            if want_print_after_pdf:
-                if pdf_output is not None and pdf_output.exists():
-                    printed_ok = self._print_pdf_via_sumatra(pdf_output, printer_name)
-                    if not printed_ok:
-                        write_log(
-                            "WARN",
-                            f"'Druck im Anschluss' für '{pdf_output.name}' fehlgeschlagen (SumatraPDF nicht verfügbar oder Fehler).",
-                        )
-                else:
-                    write_log(
-                        "WARN",
-                        "'Druck im Anschluss' aktiv, aber es wurde keine erzeugte PDF gefunden – bitte 'Als PDF speichern' aktivieren.",
-                    )
         finally:
             try:
                 doc.Close(SaveChanges=0)
