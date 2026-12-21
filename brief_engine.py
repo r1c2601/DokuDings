@@ -129,8 +129,16 @@ def _create_temp_pdf_path(target_pdf: Path) -> Path:
     return Path(tmp_name)
 
 
-def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
-    """Hängt PDF-Anlagen verlustfrei und atomar an main_pdf an (pypdf/PyPDF2 oder fitz)."""
+def _merge_pdf_attachments(
+    main_pdf: Path,
+    pdf_attachments: list[Path],
+    rotate_landscape_deg: int = -90,
+) -> None:
+    """
+    Hängt PDF-Anlagen verlustfrei und atomar an main_pdf an (pypdf/PyPDF2 oder fitz).
+    Seiten von PDF-Anhängen, die im effektiven Format breiter als hoch sind,
+    werden vor dem Einfügen gedreht.
+    """
     valid_pdfs = [p for p in pdf_attachments if p and p.exists() and p.suffix.lower() == ".pdf"]
     if not valid_pdfs:
         return
@@ -162,6 +170,13 @@ def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
                 try:
                     att_reader = reader_cls(str(att_pdf))
                     for page in att_reader.pages:
+                        box = page.mediabox
+                        w = float(box.width)
+                        h = float(box.height)
+                        rot = int(page.get("/Rotate") or 0) % 360
+                        eff_w, eff_h = (h, w) if rot in (90, 270) else (w, h)
+                        if eff_w > eff_h and rotate_landscape_deg:
+                            page.rotate(rotate_landscape_deg)
                         writer.add_page(page)
                 except Exception as exc:
                     write_log("WARN", f"PDF-Anhang konnte nicht gemerged werden ({att_pdf.name}): {exc}")
@@ -183,6 +198,10 @@ def _merge_pdf_attachments(main_pdf: Path, pdf_attachments: list[Path]) -> None:
                 try:
                     src = fitz.open(str(att_pdf))
                     try:
+                        for page in src:
+                            rect = page.rect
+                            if rect.width > rect.height and rotate_landscape_deg:
+                                page.set_rotation((page.rotation + rotate_landscape_deg) % 360)
                         doc.insert_pdf(src)
                     finally:
                         src.close()
