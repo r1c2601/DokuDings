@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import csv
+import os
 import sqlite3
 import tkinter as tk
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -68,7 +71,6 @@ class PriceRecalcDialog(tk.Toplevel):
 
         self.title("Neuberechnung Preise !!!Achtung!!!")
         self.transient(parent)
-        self.grab_set()
         self.geometry("1040x640")
         self.minsize(820, 480)
 
@@ -76,11 +78,23 @@ class PriceRecalcDialog(tk.Toplevel):
         self.pass_vars: dict[int, tk.BooleanVar] = {}
         self.tiers_cache: list[QualityTier] = []
 
-        self._ensure_schema_ready()
         self._build_ui()
-        self._load_tiers()
-        self._load_customers()
-        self._recalc_preview()
+        self.update_idletasks()
+
+        try:
+            self._ensure_schema_ready()
+            self._load_tiers()
+            self._load_customers()
+            self._recalc_preview()
+        except Exception as exc:
+            self.status_var.set(f"Fehler beim Initialisieren: {exc}")
+            messagebox.showerror(
+                "Fehler beim Öffnen",
+                f"Neuberechnung konnte nicht vollständig geladen werden:\n{exc}",
+                parent=self,
+            )
+
+        self.grab_set()
 
     def _open_db(self, read_only: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -161,7 +175,7 @@ class PriceRecalcDialog(tk.Toplevel):
         ctrl.pack(fill=tk.X)
 
         ttk.Label(ctrl, text="Zieljahr:").pack(side=tk.LEFT)
-        self.v_year = tk.StringVar(value="2027")
+        self.v_year = tk.StringVar(value=str(datetime.now().year + 1))
         ttk.Entry(ctrl, textvariable=self.v_year, width=8).pack(side=tk.LEFT, padx=(4, 12))
 
         ttk.Label(ctrl, text="Tarif (%):").pack(side=tk.LEFT)
@@ -390,17 +404,20 @@ class PriceRecalcDialog(tk.Toplevel):
             codes = [t.code for t in self.tiers_cache]
             idx = codes.index(row.tier_code) if row.tier_code in codes else -1
             next_code = codes[(idx + 1) % len(codes)]
-            conn = self._open_db(read_only=False)
             try:
-                with conn:
-                    conn.execute(
-                        "UPDATE kunden SET qualitaet_code=? WHERE id=?",
-                        (next_code, row.kunde_id),
-                    )
-            finally:
-                conn.close()
-            row.tier_code = next_code
-            self._recalc_preview()
+                conn = self._open_db(read_only=False)
+                try:
+                    with conn:
+                        conn.execute(
+                            "UPDATE kunden SET qualitaet_code=? WHERE id=?",
+                            (next_code, row.kunde_id),
+                        )
+                finally:
+                    conn.close()
+                row.tier_code = next_code
+                self._recalc_preview()
+            except Exception as exc:
+                messagebox.showerror("Schreibfehler", f"Stufe konnte nicht gespeichert werden:\n{exc}", parent=self)
             return
         self._open_customer_prices_dialog()
 
@@ -408,7 +425,6 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title("Qualitäts-Kompass")
         dlg.transient(self)
-        dlg.grab_set()
         dlg.geometry("760x360")
 
         frm = ttk.Frame(dlg, padding=10)
@@ -472,28 +488,32 @@ class PriceRecalcDialog(tk.Toplevel):
             label = v_label.get().strip() or code
             mode = DE_TO_MODE.get(v_mode_de.get(), "inherit")
             raw = v_raw.get().strip()
-            conn = self._open_db(read_only=False)
             try:
-                with conn:
-                    conn.execute(
-                        """
-                        INSERT INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
-                        VALUES(?, ?, ?, ?, 50)
-                        ON CONFLICT(code) DO UPDATE SET
-                            label=excluded.label,
-                            mode=excluded.mode,
-                            value_raw=excluded.value_raw
-                        """,
-                        (code, label, mode, raw),
-                    )
-            finally:
-                conn.close()
-            self._load_tiers()
-            dlg.destroy()
-            self._recalc_preview()
+                conn = self._open_db(read_only=False)
+                try:
+                    with conn:
+                        conn.execute(
+                            """
+                            INSERT INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
+                            VALUES(?, ?, ?, ?, 50)
+                            ON CONFLICT(code) DO UPDATE SET
+                                label=excluded.label,
+                                mode=excluded.mode,
+                                value_raw=excluded.value_raw
+                            """,
+                            (code, label, mode, raw),
+                        )
+                finally:
+                    conn.close()
+                self._load_tiers()
+                dlg.destroy()
+                self._recalc_preview()
+            except Exception as exc:
+                messagebox.showerror("Schreibfehler", f"Stufe konnte nicht gespeichert werden:\n{exc}", parent=dlg)
 
         ttk.Button(edit_frm, text="Speichern", command=save_tier).pack(side=tk.RIGHT)
         ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        dlg.grab_set()
 
     def _open_customer_prices_dialog(self) -> None:
         row = self._selected_row()
@@ -519,7 +539,6 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title(f"Bestandspreise (1–40+) – {row.firma or row.extern_key}")
         dlg.transient(self)
-        dlg.grab_set()
         dlg.geometry("860x440")
         dlg.minsize(760, 360)
 
@@ -643,17 +662,21 @@ class PriceRecalcDialog(tk.Toplevel):
             refresh_tree()
 
         def save_all() -> None:
-            save_customer_prices(self.db_path, row.kunde_id, items)
-            dlg.destroy()
-            self._recalc_preview()
-            if self.on_completed:
-                self.on_completed()
+            try:
+                save_customer_prices(self.db_path, row.kunde_id, items)
+                dlg.destroy()
+                self._recalc_preview()
+                if self.on_completed:
+                    self.on_completed()
+            except Exception as exc:
+                messagebox.showerror("Schreibfehler", f"Positionen konnten nicht gespeichert werden:\n{exc}", parent=dlg)
 
         ttk.Button(btns, text="+ Hinzufügen", command=add_pos).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(btns, text="Aktualisieren", command=update_pos).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(btns, text="- Entfernen", command=del_pos).pack(side=tk.LEFT)
         ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(btns, text="Speichern", command=save_all).pack(side=tk.RIGHT)
+        dlg.grab_set()
 
     def _run_four_phase(self) -> None:
         selected = [r for r in self.rows_data if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get()]
@@ -661,14 +684,10 @@ class PriceRecalcDialog(tk.Toplevel):
             messagebox.showinfo("Hinweis", "Bitte mindestens einen Kunden auf „Ja“ setzen.", parent=self)
             return
 
-        # Phase 1: Admin-Guard (TTMMJJ)
-        from datetime import datetime
-
         expected_pin = datetime.now().strftime("%d%m%y")
         pin_dlg = tk.Toplevel(self)
         pin_dlg.title("Admin-Guard (TTMMJJ)")
         pin_dlg.transient(self)
-        pin_dlg.grab_set()
         pin_dlg.resizable(False, False)
 
         frm = ttk.Frame(pin_dlg, padding=14)
@@ -691,14 +710,11 @@ class PriceRecalcDialog(tk.Toplevel):
         ttk.Button(frm, text="Bestätigen", command=check_pin).pack(side=tk.RIGHT)
         ttk.Button(frm, text="Abbrechen", command=pin_dlg.destroy).pack(side=tk.RIGHT, padx=(0, 6))
         ent.bind("<Return>", lambda _e: check_pin())
+        pin_dlg.grab_set()
         pin_dlg.wait_window()
 
         if not approved["ok"]:
             return
-
-        # Phase 2: Minimal-CSV-Backup
-        import csv
-        import os
 
         backup_dir = Path(os.environ.get("TEMP", ".")) / "DokuDings" / "precalc_backup"
         backup_dir.mkdir(parents=True, exist_ok=True)
@@ -715,7 +731,6 @@ class PriceRecalcDialog(tk.Toplevel):
             messagebox.showerror("Backup fehlgeschlagen", f"Konnte Backup nicht schreiben:\n{exc}", parent=self)
             return
 
-        # Phase 3 & 4: Buchen + Historie
         try:
             jahr = int(self.v_year.get().strip())
         except ValueError:
