@@ -1095,9 +1095,9 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(right_tools, text="Textbaustein:").pack(side="left", padx=(0, 4))
         self.v_baustein = tk.StringVar()
         self.ent_baustein = ttk.Entry(right_tools, textvariable=self.v_baustein, width=22)
-        self.ent_baustein.pack(side="left")
-        self.btn_baustein_popup = ttk.Button(
-            right_tools, text="▾", width=3, command=self._toggle_baustein_popup
+        self.ent_baustein.pack(side="left", padx=(0, 2))
+        self.btn_baustein_popup = self._make_btn(
+            right_tools, "▼", self._toggle_baustein_popup, palette="blue", width=32, height=28
         )
         self.btn_baustein_popup.pack(side="left", padx=(0, 6))
         self._make_btn(
@@ -1182,17 +1182,39 @@ class DokuDingsApp(tk.Tk):
     def _toggle_baustein_popup(self) -> None:
         if self._baustein_popup is not None and self._baustein_popup.winfo_exists():
             self._close_baustein_popup()
+            write_log("INFO", "Textbaustein-Popup geschlossen.")
             return
+
         self._reload_textbausteine()
+        self.update_idletasks()
+
         pop = tk.Toplevel(self)
         pop.wm_overrideredirect(True)
-        pop.transient(self)
-        pop.configure(bg="#cbd5e1", padx=1, pady=1)
+        pop.configure(bg="#94a3b8", padx=1, pady=1)
 
         x = self.ent_baustein.winfo_rootx()
         y = self.btn_baustein_popup.winfo_rooty() + self.btn_baustein_popup.winfo_height() + 2
-        w = max(320, self.ent_baustein.winfo_width() + self.btn_baustein_popup.winfo_width() + 24)
-        pop.wm_geometry(f"{w}x260+{x}+{y}")
+        w = max(340, (self.btn_baustein_popup.winfo_rootx() + self.btn_baustein_popup.winfo_width()) - x)
+        pop.wm_geometry(f"{w}x280+{x}+{y}")
+
+        top_hdr = tk.Frame(pop, bg="#e2e8f0", padx=6, pady=3)
+        top_hdr.pack(fill=tk.X)
+        tk.Label(
+            top_hdr,
+            text="Textbausteine (Klick = Einfügen · ✎ = Umbenennen · × = Löschen)",
+            bg="#e2e8f0",
+            fg="#0f172a",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            top_hdr,
+            text="×",
+            relief=tk.FLAT,
+            bg="#e2e8f0",
+            fg="#334155",
+            font=("Segoe UI", 9, "bold"),
+            command=self._close_baustein_popup,
+        ).pack(side=tk.RIGHT)
 
         inner = tk.Frame(pop, bg="#ffffff")
         inner.pack(fill=tk.BOTH, expand=True)
@@ -1213,8 +1235,14 @@ class DokuDingsApp(tk.Tk):
         self._baustein_rows_frame = rows_frame
         self._rebuild_baustein_popup_rows()
 
+        pop.lift()
+        try:
+            pop.attributes("-topmost", True)
+            pop.after(120, lambda: pop.winfo_exists() and pop.attributes("-topmost", False))
+        except Exception:
+            pass
         pop.bind("<Escape>", lambda _e: self._close_baustein_popup())
-        pop.focus_set()
+        write_log("INFO", f"Textbaustein-Popup geöffnet ({len(self._baustein_items)} Einträge).")
 
     def _rebuild_baustein_popup_rows(self) -> None:
         if not hasattr(self, "_baustein_rows_frame") or not self._baustein_rows_frame.winfo_exists():
