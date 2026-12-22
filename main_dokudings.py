@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import queue
 import shutil
 import tempfile
@@ -9,6 +10,7 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import uuid
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Callable
@@ -2996,25 +2998,102 @@ class DokuDingsApp(tk.Tk):
         )
         messagebox.showinfo("DokuDings – Kurzinfo", info, parent=self)
 
-    def _open_dry_run_preview(self) -> None:
+    def _build_base_and_sample_job(self) -> tuple[str, dict[str, str], str, int, bool] | None:
+        logo_height_pt = self._get_logo_height_pt()
+        prof = self._get_active_profile_data()
+        body_text = self.txt_body.get("1.0", "end-1c").strip()
+        betreff = self.v_betreff.get().strip() or "Muster-Vorschau"
+        datum = self.v_datum.get().strip()
+        anlage_names = ", ".join(p.stem for p in self.attachments)
+
+        base_data = {
+            "bm_Bearbeiter": self.v_me_name.get().strip(),
+            "bm_GrussName": self.v_me_name.get().strip(),
+            "bm_Position": self.v_me_pos.get().strip(),
+            "bm_Abteilung": self.v_me_abt.get().strip(),
+            "bm_Telefon": self.v_me_tel.get().strip(),
+            "bm_Fax": self.v_me_fax.get().strip() or "--",
+            "bm_EMail": self.v_me_mail.get().strip(),
+            "bm_Datum": datum,
+            "bm_Betreff": betreff,
+            "bm_Text": body_text,
+            "bm_Anlage": f"Anlage: {anlage_names}" if anlage_names else "",
+            "bm_Anlagen": f"Anlage: {anlage_names}" if anlage_names else "",
+            "bm_Absenderzeile": prof.get("absenderzeile", ""),
+            "bm_Fuss_Links": prof.get("fuss_links", ""),
+            "bm_Fuss_Mitte": prof.get("fuss_mitte", ""),
+            "bm_Fuss_Rechts": prof.get("fuss_rechts", ""),
+            "bm_neuerPreis": "",
+            "bm_AlterPreis": "",
+            "bm_Steigerung_Prozent": "",
+        }
+
         is_serie = not self.v_einzel_aktiv.get()
         if is_serie:
+            self._sync_selected_indices_from_keys()
             chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
-            count = len(chosen)
-            sample = pick_value(chosen[0], "Firma", "Person") if chosen else "-"
+            if not chosen:
+                return None
+            rec = chosen[0]
+            d = dict(base_data)
+            d["bm_Anschrift"] = build_address_block(rec)
+            d["bm_Anrede"] = build_salutation(rec)
+            d["bm_neuerPreis"] = format_eur(pick_value(rec, "NeuerPreis", "Neuer Preis", "bm_neuerPreis"))
+            d["bm_AlterPreis"] = format_eur(pick_value(rec, "AlterPreis", "Alter Preis", "bm_AlterPreis"))
+            d["bm_Steigerung_Prozent"] = format_percent(
+                pick_value(rec, "Steigerung_Prozent", "Steigerung", "Erhoehung", "bm_Steigerung_Prozent")
+            )
+            label = pick_value(rec, "Firma", "Person", "Name", "Nachname", "Vorname") or "Empfaenger"
+            mail_to = pick_value(rec, "Mail", "EMail", "E-Mail")
+            d["bm_Mail"] = mail_to
+            return label, d, mail_to, len(chosen), True
+
+        d = dict(base_data)
+        lines = [
+            self.v_firma.get().strip(),
+            self.v_person.get().strip(),
+            self.v_abteilung_e.get().strip(),
+            self.v_strasse.get().strip(),
+            self.v_plz_ort.get().strip(),
+        ]
+        d["bm_Anschrift"] = "\r".join([ln for ln in lines if ln])
+        d["bm_Anrede"] = self.v_anrede.get().strip()
+        mail_to = self.v_mail_to.get().strip()
+        d["bm_Mail"] = mail_to
+        label = self.v_firma.get().strip() or self.v_person.get().strip() or "Einzelbrief"
+        _ = logo_height_pt
+        return label, d, mail_to, 1, False
+
+    def _open_dry_run_preview(self) -> None:
+        sample_info = self._build_base_and_sample_job()
+        if sample_info is None:
+            count = 0
+            sample_label = "-"
+            sample_data: dict[str, str] = {}
+            is_serie = not self.v_einzel_aktiv.get()
         else:
-            count = 1
-            sample = self.v_firma.get().strip() or self.v_person.get().strip() or "Einzelbrief"
+            sample_label, sample_data, _mail_to, count, is_serie = sample_info
 
         logo = self._resolve_active_logo_path()
         sig = self._resolve_signature_path() if self.v_sign_enabled.get() else None
         sig_label = sig.name if sig else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
         betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
         printer_lbl = self._get_active_printer_name() or SYSTEM_DEFAULT_PRINTER_LABEL
-        msg = (
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Vorschau / Dry-Run")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("620x400")
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+
+        summary = (
             f"Modus: {'Serienbrief' if is_serie else 'Einzelbrief'}\n"
             f"Empfänger gesamt: {count}\n"
-            f"Erstes Ziel: {sample}\n"
+            f"Muster-Ziel: {sample_label}\n"
             f"Betreff: {betreff}\n"
             f"Als PDF speichern: {'ja' if self.v_out_pdf.get() else 'nein'}\n"
             f"Druck im Anschluss: {'ja' if self.v_out_print.get() else 'nein'} (Blockgröße {PRINT_BATCH_SIZE})\n"
@@ -3023,9 +3102,94 @@ class DokuDingsApp(tk.Tk):
             f"Logo: {logo.name if logo else '(keins)'} ({self._get_logo_height_pt():.0f} pt)\n"
             f"Unterschrift: {sig_label}\n"
             f"Anlagen: {len(self.attachments)}\n"
-            f"Preview-Ordner: {get_preview_dir()}"
+            f"Preview-Ordner (24h TTL): {get_preview_dir()}"
         )
-        messagebox.showinfo("Dry-Run / Vorschau", msg, parent=self)
+        ttk.Label(frm, text=summary, justify=tk.LEFT).grid(row=0, column=0, sticky="w")
+
+        preview_state: dict[str, Path | None] = {"pdf": None}
+        lbl_pdf = ttk.Label(frm, text="Muster-PDF: noch nicht erzeugt", foreground="#486581")
+        lbl_pdf.grid(row=1, column=0, sticky="w", pady=(12, 0))
+
+        def generate_and_open_preview() -> None:
+            if sample_info is None:
+                messagebox.showwarning(
+                    "Kein Muster",
+                    "Bitte mindestens einen Datensatz ankreuzen (☑) oder den Einzelbrief aktivieren.",
+                    parent=dlg,
+                )
+                return
+            if not self.tpl_path or not self.tpl_path.exists():
+                messagebox.showwarning(
+                    "Vorlage fehlt",
+                    "Bitte im Tab „Profil, Pfade & Logos“ eine gültige vorlage.docm wählen.",
+                    parent=dlg,
+                )
+                return
+
+            prev_dir = get_preview_dir()
+            fname = sanitize_filename(f"preview_{sample_label}_{uuid.uuid4().hex[:8]}") + ".pdf"
+            out_pdf = prev_dir / fname
+
+            dlg.configure(cursor="watch")
+            dlg.update_idletasks()
+            try:
+                with WordEngine(self.tpl_path) as engine:
+                    engine.generate_letter(
+                        data=sample_data,
+                        attachments=list(self.attachments),
+                        number_attachments=bool(self.v_num_anhang.get()),
+                        center_attachments=bool(self.v_center_anhang.get()),
+                        pdf_output=out_pdf,
+                        signature_path=sig,
+                        logo_path=logo,
+                        logo_height_pt=self._get_logo_height_pt(),
+                    )
+                preview_state["pdf"] = out_pdf
+                lbl_pdf.configure(text=f"Muster-PDF: {out_pdf.name}")
+                write_log("INFO", f"Muster-Vorschau erzeugt: {out_pdf}")
+
+                if os.name == "nt" and hasattr(os, "startfile"):
+                    os.startfile(str(out_pdf))
+                else:
+                    messagebox.showinfo("Vorschau erzeugt", f"Datei abgelegt unter:\n{out_pdf}", parent=dlg)
+            except Exception as exc:
+                write_log("ERROR", f"Muster-Vorschau fehlgeschlagen: {exc}")
+                messagebox.showerror("Vorschau-Fehler", str(exc), parent=dlg)
+            finally:
+                dlg.configure(cursor="")
+
+        def discard_preview() -> None:
+            pdf_path = preview_state.get("pdf")
+            if pdf_path and pdf_path.exists():
+                try:
+                    pdf_path.unlink()
+                    preview_state["pdf"] = None
+                    lbl_pdf.configure(text="Muster-PDF: verworfen")
+                    write_log("INFO", f"Muster-Vorschau verworfen: {pdf_path}")
+                except OSError as exc:
+                    messagebox.showinfo(
+                        "Datei noch in Benutzung",
+                        f"Die Vorschau wird gerade vom Browser/Viewer gesperrt und später per 24h-Cleanup entfernt.\n({exc})",
+                        parent=dlg,
+                    )
+            dlg.destroy()
+
+        def start_run_from_preview() -> None:
+            dlg.destroy()
+            self._run_generation()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, sticky="ew", pady=(18, 0))
+        self._make_btn(
+            btns, "Muster-PDF im Browser", generate_and_open_preview, palette="blue", width=185, height=32
+        ).pack(side="left")
+        self._make_btn(btns, "Verwerfen", discard_preview, palette="red", width=110, height=32).pack(
+            side="right", padx=(6, 0)
+        )
+        run_state = tk.NORMAL if (self.v_out_pdf.get() or self.v_out_print.get() or self.v_out_mail.get()) else tk.DISABLED
+        self._make_btn(
+            btns, "Serienlauf starten", start_run_from_preview, palette="primary", width=165, height=32, state=run_state
+        ).pack(side="right")
 
     def _browse_dir_into(self, var: tk.StringVar) -> None:
         d = filedialog.askdirectory(parent=self, initialdir=var.get() or str(Path.home()))
