@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import locale
 import os
 import queue
 import shutil
@@ -81,6 +82,34 @@ PRINT_BATCH_SIZE = 5
 
 PREVIEW_DIR = Path(tempfile.gettempdir()) / "DokuDings_Preview"
 PREVIEW_MAX_AGE_HOURS = 24.0
+
+GERMAN_MONTHS = {
+    1: "Januar",
+    2: "Februar",
+    3: "März",
+    4: "April",
+    5: "Mai",
+    6: "Juni",
+    7: "Juli",
+    8: "August",
+    9: "September",
+    10: "Oktober",
+    11: "November",
+    12: "Dezember",
+}
+
+
+def format_german_date(d: datetime.date | None = None) -> str:
+    target = d or datetime.date.today()
+    for loc in ("de_DE.UTF-8", "de_DE", "German_Germany.1252", "deu_deu"):
+        try:
+            locale.setlocale(locale.LC_TIME, loc)
+            formatted = target.strftime("%d. %B %Y")
+            if GERMAN_MONTHS[target.month].lower() in formatted.lower():
+                return formatted
+        except locale.Error:
+            continue
+    return f"{target.day:02d}. {GERMAN_MONTHS[target.month]} {target.year}"
 
 
 def get_preview_dir() -> Path:
@@ -994,7 +1023,7 @@ class DokuDingsApp(tk.Tk):
         self.v_strasse = tk.StringVar()
         self.v_plz_ort = tk.StringVar()
         self.v_anrede = tk.StringVar(value="Sehr geehrte Damen und Herren,")
-        self.v_datum = tk.StringVar(value=datetime.date.today().strftime("%d. %B %Y"))
+        self.v_datum = tk.StringVar(value=format_german_date())
         self.v_betreff = tk.StringVar()
         self.v_mail_to = tk.StringVar()
 
@@ -3019,7 +3048,7 @@ class DokuDingsApp(tk.Tk):
         prof = self._get_active_profile_data()
         body_text = self.txt_body.get("1.0", "end-1c").strip()
         betreff = self.v_betreff.get().strip() or "Muster-Vorschau"
-        datum = self.v_datum.get().strip()
+        datum = self.v_datum.get().strip() or format_german_date()
         anlage_names = ", ".join(p.stem for p in self.attachments)
 
         base_data = {
@@ -3736,7 +3765,7 @@ class DokuDingsApp(tk.Tk):
 
         body_text = self.txt_body.get("1.0", "end-1c").strip()
         betreff = self.v_betreff.get().strip()
-        datum = self.v_datum.get().strip()
+        datum = self.v_datum.get().strip() or format_german_date()
         anlage_names = ", ".join(p.stem for p in self.attachments)
 
         base_data = {
