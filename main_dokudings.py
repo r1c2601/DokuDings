@@ -3080,6 +3080,37 @@ class DokuDingsApp(tk.Tk):
         _ = logo_height_pt
         return label, d, mail_to, 1, False
 
+    @staticmethod
+    def _preview_worker(
+        tpl_path: Path,
+        out_pdf: Path,
+        sample_data: dict[str, str],
+        attachments: list[Path],
+        number_attachments: bool,
+        center_attachments: bool,
+        signature_path: Path | None,
+        logo_path: Path | None,
+        logo_height_pt: float,
+        out_q: queue.Queue[tuple[str, Any]],
+    ) -> None:
+        try:
+            with WordEngine(tpl_path) as engine:
+                engine.generate_letter(
+                    data=sample_data,
+                    attachments=attachments,
+                    number_attachments=number_attachments,
+                    center_attachments=center_attachments,
+                    pdf_output=out_pdf,
+                    signature_path=signature_path,
+                    logo_path=logo_path,
+                    logo_height_pt=logo_height_pt,
+                )
+            if not out_pdf.exists():
+                raise FileNotFoundError(f"Muster-PDF wurde nicht erstellt: {out_pdf}")
+            out_q.put(("preview_ready", out_pdf))
+        except Exception as exc:
+            out_q.put(("preview_error", str(exc)))
+
     def _open_dry_run_preview(self) -> None:
         sample_info = self._build_base_and_sample_job()
         if sample_info is None:
@@ -3124,7 +3155,7 @@ class DokuDingsApp(tk.Tk):
         )
         ttk.Label(frm, text=summary, justify=tk.LEFT).grid(row=0, column=0, sticky="w")
 
-        preview_state: dict[str, Any] = {"pdf": None, "opened": False}
+        preview_state: dict[str, Any] = {"pdf": None, "opened": False, "busy": False, "poll_id": None}
         lbl_pdf = ttk.Label(
             frm,
             text=f"Muster-PDF: noch nicht erzeugt (Startlauf wird nach Öffnen in {viewer_label} freigegeben)",
@@ -3133,20 +3164,73 @@ class DokuDingsApp(tk.Tk):
         )
         lbl_pdf.grid(row=1, column=0, sticky="w", pady=(12, 0))
 
+        preview_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
         btns = ttk.Frame(frm)
         btns.grid(row=2, column=0, sticky="ew", pady=(18, 0))
 
         btn_start_run = self._make_btn(
             btns,
             "Serienlauf starten",
-            lambda: (dlg.destroy(), self._run_generation()),
+            lambda: (close_dlg(), self._run_generation()),
             palette="primary",
             width=165,
             height=32,
             state=tk.DISABLED,
         )
 
+        btn_open_preview = self._make_btn(
+            btns,
+            "Muster-PDF öffnen",
+            lambda: generate_and_open_preview(),
+            palette="blue",
+            width=165,
+            height=32,
+        )
+
+        def poll_preview_queue() -> None:
+            if not dlg.winfo_exists():
+                return
+            try:
+                while True:
+                    kind, payload = preview_q.get_nowait()
+                    if kind == "preview_ready":
+                        out_pdf = Path(payload)
+                        preview_state["pdf"] = out_pdf
+                        preview_state["busy"] = False
+                        btn_open_preview.configure(state=tk.NORMAL)
+                        dlg.configure(cursor="")
+                        write_log("INFO", f"Muster-Vorschau vor os.startfile: {out_pdf}")
+                        try:
+                            if os.name == "nt" and hasattr(os, "startfile"):
+                                os.startfile(str(out_pdf))
+                            write_log("INFO", f"Muster-Vorschau nach os.startfile: OK ({out_pdf})")
+                            preview_state["opened"] = True
+                            btn_start_run.configure(state=tk.NORMAL)
+                            lbl_pdf.configure(
+                                text=f"Geöffnet in {viewer_label}: {out_pdf.name} – Serienlauf jetzt freigegeben.",
+                                foreground="#166534",
+                            )
+                        except Exception as exc:
+                            write_log("ERROR", f"Muster-Vorschau nach os.startfile: FEHLER ({exc})")
+                            lbl_pdf.configure(text=f"Viewer-Fehler: {exc}", foreground="#991b1b")
+                            messagebox.showerror("Viewer-Fehler", str(exc), parent=dlg)
+                    elif kind == "preview_error":
+                        preview_state["busy"] = False
+                        btn_open_preview.configure(state=tk.NORMAL)
+                        btn_start_run.configure(state=tk.DISABLED)
+                        dlg.configure(cursor="")
+                        lbl_pdf.configure(text=f"Fehler bei Muster-PDF: {payload}", foreground="#991b1b")
+                        write_log("ERROR", f"Muster-Vorschau fehlgeschlagen: {payload}")
+                        messagebox.showerror("Vorschau-Fehler", str(payload), parent=dlg)
+            except queue.Empty:
+                pass
+            if dlg.winfo_exists():
+                preview_state["poll_id"] = dlg.after(100, poll_preview_queue)
+
         def generate_and_open_preview() -> None:
+            if preview_state["busy"]:
+                return
             if sample_info is None:
                 messagebox.showwarning(
                     "Kein Muster",
@@ -3166,48 +3250,38 @@ class DokuDingsApp(tk.Tk):
             fname = sanitize_filename(f"preview_{sample_label}_{uuid.uuid4().hex[:8]}") + ".pdf"
             out_pdf = prev_dir / fname
 
-            lbl_pdf.configure(text="Erzeuge Muster-PDF über Word…", foreground="#0f2942")
+            preview_state["busy"] = True
+            btn_open_preview.configure(state=tk.DISABLED)
+            btn_start_run.configure(state=tk.DISABLED)
+            lbl_pdf.configure(text="Erzeuge Muster-PDF im Hintergrund über Word…", foreground="#0f2942")
             dlg.configure(cursor="watch")
-            dlg.update_idletasks()
-            try:
-                with WordEngine(self.tpl_path) as engine:
-                    engine.generate_letter(
-                        data=sample_data,
-                        attachments=list(self.attachments),
-                        number_attachments=bool(self.v_num_anhang.get()),
-                        center_attachments=bool(self.v_center_anhang.get()),
-                        pdf_output=out_pdf,
-                        signature_path=sig,
-                        logo_path=logo,
-                        logo_height_pt=self._get_logo_height_pt(),
-                    )
-                if not out_pdf.exists():
-                    raise FileNotFoundError(f"Muster-PDF wurde nicht erstellt: {out_pdf}")
 
-                preview_state["pdf"] = out_pdf
-                write_log("INFO", f"Muster-Vorschau erzeugt: {out_pdf}")
+            threading.Thread(
+                target=self._preview_worker,
+                args=(
+                    self.tpl_path,
+                    out_pdf,
+                    sample_data,
+                    list(self.attachments),
+                    bool(self.v_num_anhang.get()),
+                    bool(self.v_center_anhang.get()),
+                    sig,
+                    logo,
+                    self._get_logo_height_pt(),
+                    preview_q,
+                ),
+                daemon=True,
+            ).start()
 
-                if os.name == "nt" and hasattr(os, "startfile"):
-                    os.startfile(str(out_pdf))
-                    preview_state["opened"] = True
-                    btn_start_run.configure(state=tk.NORMAL)
-                    lbl_pdf.configure(
-                        text=f"Geöffnet in {viewer_label}: {out_pdf.name} – Serienlauf jetzt freigegeben.",
-                        foreground="#166534",
-                    )
-                else:
-                    preview_state["opened"] = True
-                    btn_start_run.configure(state=tk.NORMAL)
-                    lbl_pdf.configure(text=f"Muster-PDF bereit: {out_pdf}", foreground="#166534")
-                    messagebox.showinfo("Vorschau erzeugt", f"Datei abgelegt unter:\n{out_pdf}", parent=dlg)
-            except Exception as exc:
-                preview_state["opened"] = False
-                btn_start_run.configure(state=tk.DISABLED)
-                lbl_pdf.configure(text=f"Fehler bei Muster-PDF: {exc}", foreground="#991b1b")
-                write_log("ERROR", f"Muster-Vorschau fehlgeschlagen: {exc}")
-                messagebox.showerror("Vorschau-Fehler", str(exc), parent=dlg)
-            finally:
-                dlg.configure(cursor="")
+        def close_dlg() -> None:
+            pid = preview_state.get("poll_id")
+            if pid is not None and dlg.winfo_exists():
+                try:
+                    dlg.after_cancel(pid)
+                except Exception:
+                    pass
+            if dlg.winfo_exists():
+                dlg.destroy()
 
         def discard_preview() -> None:
             pdf_path = preview_state.get("pdf")
@@ -3223,15 +3297,16 @@ class DokuDingsApp(tk.Tk):
                         f"Die Vorschau wird gerade vom Betrachter gesperrt und später per 24h-Cleanup entfernt.\n({exc})",
                         parent=dlg,
                     )
-            dlg.destroy()
+            close_dlg()
 
-        self._make_btn(
-            btns, "Muster-PDF öffnen", generate_and_open_preview, palette="blue", width=165, height=32
-        ).pack(side="left")
+        btn_open_preview.pack(side="left")
         self._make_btn(btns, "Verwerfen", discard_preview, palette="red", width=110, height=32).pack(
             side="right", padx=(6, 0)
         )
         btn_start_run.pack(side="right")
+
+        dlg.protocol("WM_DELETE_WINDOW", close_dlg)
+        preview_state["poll_id"] = dlg.after(100, poll_preview_queue)
 
     def _browse_dir_into(self, var: tk.StringVar) -> None:
         d = filedialog.askdirectory(parent=self, initialdir=var.get() or str(Path.home()))
