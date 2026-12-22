@@ -3084,7 +3084,7 @@ class DokuDingsApp(tk.Tk):
         dlg.title("Vorschau / Dry-Run")
         dlg.transient(self)
         dlg.grab_set()
-        dlg.geometry("620x400")
+        dlg.geometry("640x430")
 
         frm = ttk.Frame(dlg, padding=12)
         frm.pack(fill=tk.BOTH, expand=True)
@@ -3107,7 +3107,7 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(frm, text=summary, justify=tk.LEFT).grid(row=0, column=0, sticky="w")
 
         preview_state: dict[str, Path | None] = {"pdf": None}
-        lbl_pdf = ttk.Label(frm, text="Muster-PDF: noch nicht erzeugt", foreground="#486581")
+        lbl_pdf = ttk.Label(frm, text="Muster-PDF: noch nicht erzeugt", foreground="#486581", wraplength=600)
         lbl_pdf.grid(row=1, column=0, sticky="w", pady=(12, 0))
 
         def generate_and_open_preview() -> None:
@@ -3130,6 +3130,7 @@ class DokuDingsApp(tk.Tk):
             fname = sanitize_filename(f"preview_{sample_label}_{uuid.uuid4().hex[:8]}") + ".pdf"
             out_pdf = prev_dir / fname
 
+            lbl_pdf.configure(text="Erzeuge Muster-PDF über Word…", foreground="#0f2942")
             dlg.configure(cursor="watch")
             dlg.update_idletasks()
             try:
@@ -3144,8 +3145,14 @@ class DokuDingsApp(tk.Tk):
                         logo_path=logo,
                         logo_height_pt=self._get_logo_height_pt(),
                     )
+                if not out_pdf.exists():
+                    raise FileNotFoundError(f"Muster-PDF wurde nicht erstellt: {out_pdf}")
+
                 preview_state["pdf"] = out_pdf
-                lbl_pdf.configure(text=f"Muster-PDF: {out_pdf.name}")
+                lbl_pdf.configure(
+                    text=f"Muster-PDF bereit: {out_pdf} (falls im Hintergrund, Taskleiste/Browser prüfen)",
+                    foreground="#166534",
+                )
                 write_log("INFO", f"Muster-Vorschau erzeugt: {out_pdf}")
 
                 if os.name == "nt" and hasattr(os, "startfile"):
@@ -3153,6 +3160,7 @@ class DokuDingsApp(tk.Tk):
                 else:
                     messagebox.showinfo("Vorschau erzeugt", f"Datei abgelegt unter:\n{out_pdf}", parent=dlg)
             except Exception as exc:
+                lbl_pdf.configure(text=f"Fehler bei Muster-PDF: {exc}", foreground="#991b1b")
                 write_log("ERROR", f"Muster-Vorschau fehlgeschlagen: {exc}")
                 messagebox.showerror("Vorschau-Fehler", str(exc), parent=dlg)
             finally:
