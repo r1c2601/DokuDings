@@ -683,7 +683,7 @@ def execute_four_phase_precalc(
                     INSERT INTO preis_historie(
                         kunde_id, jahr, klasse_code, basis_preis, neuer_preis, prozent_angewendet, quelle
                     )
-                    SELECT id, ?, klasse_code, ?, ?, ?, 'precalc_popup_mult价格'
+                    SELECT id, ?, klasse_code, ?, ?, ?, 'precalc_popup_multi'
                     FROM kunden WHERE id = ?
                     """,
                     (target_year, float(old_total), float(new_total), float(avg_pct), row.kunde_id),
