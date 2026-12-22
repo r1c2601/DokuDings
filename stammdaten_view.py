@@ -9,6 +9,7 @@ from typing import Callable, Optional
 
 from brief_engine import read_records, write_log
 from db_core import connect_sqlite, init_data_db
+from price_recalc_dialog import PriceRecalcDialog
 
 KUNDEN_EXTRA_COLUMNS: dict[str, str] = {
     "extern_key": "TEXT",
@@ -161,6 +162,10 @@ class StammdatenView(ttk.Frame):
         btn_hike.pack(side=tk.LEFT, padx=2)
         self.write_widgets.append(btn_hike)
 
+        btn_precalc = ttk.Button(top, text="Neuberechnung…", command=self._open_precalc_dialog)
+        btn_precalc.pack(side=tk.LEFT, padx=2)
+        self.write_widgets.append(btn_precalc)
+
         cols = (
             "id",
             "extern_key",
@@ -253,6 +258,12 @@ class StammdatenView(ttk.Frame):
             )
             return None
         return db_path
+
+    def _open_precalc_dialog(self) -> None:
+        db_path = self._ensure_write_allowed()
+        if not db_path:
+            return
+        PriceRecalcDialog(self, db_path=db_path, on_completed=self.reload_data)
 
     def reload_data(self) -> None:
         self._update_readonly_state()
@@ -600,7 +611,6 @@ class StammdatenView(ttk.Frame):
         root.columnconfigure(1, weight=1)
         root.rowconfigure(0, weight=1)
 
-        # ---- Links: Kontakt-Pool (Nachname + kleine kursive Firma darunter) ----
         left_box = ttk.LabelFrame(root, text="Ansprechpartner (nach Nachnamen sortiert)", padding=8)
         left_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         left_box.columnconfigure(0, weight=1)
@@ -629,7 +639,6 @@ class StammdatenView(ttk.Frame):
         left_canvas.grid(row=1, column=0, sticky="nsew")
         left_sb.grid(row=1, column=1, sticky="ns")
 
-        # ---- Rechts: Aufklappbarer Gruppenbaum (▸/▾, grünes +, rotes -) ----
         right_box = ttk.LabelFrame(root, text="Gruppen & Mitglieder (unabhängig vom Stammdaten-Lock)", padding=8)
         right_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         right_box.columnconfigure(0, weight=1)
@@ -656,7 +665,6 @@ class StammdatenView(ttk.Frame):
             row=1, column=0, columnspan=2, sticky="w", pady=(8, 0)
         )
 
-        # ---- State ----
         selected_contact_ids: set[int] = set()
         expanded_group_ids: set[int] = set()
         contacts_by_id: dict[int, dict] = {}
