@@ -6,6 +6,7 @@ import locale
 import os
 import queue
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -13,7 +14,7 @@ import tkinter as tk
 import traceback
 import uuid
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageTk
@@ -522,6 +523,7 @@ class DokuDingsApp(tk.Tk):
 
         self.profiles: list[dict[str, Any]] = []
         self.temp_profile_override: dict[str, str] | None = None
+        self._baustein_popup: tk.Toplevel | None = None
 
         self.dirty = False
         self.sign_preview_img: ImageTk.PhotoImage | None = None
@@ -969,6 +971,7 @@ class DokuDingsApp(tk.Tk):
             self._load_records_from_db(preserve_selection=True)
 
     def _on_tab_changed(self) -> None:
+        self._close_baustein_popup()
         self._sync_footer_actions()
         current_tab = self.notebook.select()
         if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
@@ -1091,9 +1094,12 @@ class DokuDingsApp(tk.Tk):
 
         ttk.Label(right_tools, text="Textbaustein:").pack(side="left", padx=(0, 4))
         self.v_baustein = tk.StringVar()
-        self.cmb_baustein = ttk.Combobox(right_tools, textvariable=self.v_baustein, width=24)
-        self.cmb_baustein.pack(side="left", padx=(0, 6))
-        self.cmb_baustein.bind("<<ComboboxSelected>>", lambda _e: self._insert_selected_baustein())
+        self.ent_baustein = ttk.Entry(right_tools, textvariable=self.v_baustein, width=22)
+        self.ent_baustein.pack(side="left")
+        self.btn_baustein_popup = ttk.Button(
+            right_tools, text="▾", width=3, command=self._toggle_baustein_popup
+        )
+        self.btn_baustein_popup.pack(side="left", padx=(0, 6))
         self._make_btn(
             right_tools, "Als Textbaustein speichern", self._save_baustein, palette="blue", width=182, height=28
         ).pack(side="left", padx=(0, 6))
@@ -1133,26 +1139,228 @@ class DokuDingsApp(tk.Tk):
         self.txt_body.insert("1.0", clip)
         self.status_var_set("Inhalt aus Zwischenablage eingefügt.")
 
-    def _reload_textbausteine(self) -> None:
-        names: list[str] = []
+    def _collect_textbausteine(self) -> list[tuple[str, str, bool]]:
+        """Liefert Liste aus (anzeige_label, realer_name, ist_team)."""
+        items: list[tuple[str, str, bool]] = []
         conn = connect_sqlite(self.me_db_path, read_only=False)
         try:
-            names.extend(r["name"] for r in conn.execute("SELECT name FROM textbausteine ORDER BY name").fetchall())
+            for r in conn.execute("SELECT name FROM textbausteine ORDER BY name COLLATE NOCASE").fetchall():
+                name = str(r["name"])
+                items.append((name, name, False))
         finally:
             conn.close()
         if self.data_db_path and self.data_db_path.exists():
             try:
                 conn_d = connect_sqlite(self.data_db_path, read_only=True)
                 try:
-                    for r in conn_d.execute("SELECT name FROM textbausteine ORDER BY name").fetchall():
-                        lbl = f"[Team] {r['name']}"
-                        if lbl not in names:
-                            names.append(lbl)
+                    existing_names = {real for _, real, is_t in items if not is_t}
+                    for r in conn_d.execute("SELECT name FROM textbausteine ORDER BY name COLLATE NOCASE").fetchall():
+                        name = str(r["name"])
+                        lbl = f"[Team] {name}"
+                        if name not in existing_names:
+                            items.append((lbl, name, True))
                 finally:
                     conn_d.close()
             except Exception:
                 pass
-        self.cmb_baustein["values"] = names
+        return items
+
+    def _reload_textbausteine(self) -> None:
+        self._baustein_items = self._collect_textbausteine()
+        if self._baustein_popup is not None and self._baustein_popup.winfo_exists():
+            self._rebuild_baustein_popup_rows()
+
+    def _close_baustein_popup(self) -> None:
+        if self._baustein_popup is not None:
+            try:
+                if self._baustein_popup.winfo_exists():
+                    self._baustein_popup.destroy()
+            except Exception:
+                pass
+            self._baustein_popup = None
+
+    def _toggle_baustein_popup(self) -> None:
+        if self._baustein_popup is not None and self._baustein_popup.winfo_exists():
+            self._close_baustein_popup()
+            return
+        self._reload_textbausteine()
+        pop = tk.Toplevel(self)
+        pop.wm_overrideredirect(True)
+        pop.transient(self)
+        pop.configure(bg="#cbd5e1", padx=1, pady=1)
+
+        x = self.ent_baustein.winfo_rootx()
+        y = self.btn_baustein_popup.winfo_rooty() + self.btn_baustein_popup.winfo_height() + 2
+        w = max(320, self.ent_baustein.winfo_width() + self.btn_baustein_popup.winfo_width() + 24)
+        pop.wm_geometry(f"{w}x260+{x}+{y}")
+
+        inner = tk.Frame(pop, bg="#ffffff")
+        inner.pack(fill=tk.BOTH, expand=True)
+        inner.columnconfigure(0, weight=1)
+        inner.rowconfigure(0, weight=1)
+
+        canvas = tk.Canvas(inner, bg="#ffffff", highlightthickness=0)
+        sb = ttk.Scrollbar(inner, orient=tk.VERTICAL, command=canvas.yview)
+        rows_frame = tk.Frame(canvas, bg="#ffffff")
+        rows_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+
+        self._baustein_popup = pop
+        self._baustein_rows_frame = rows_frame
+        self._rebuild_baustein_popup_rows()
+
+        pop.bind("<Escape>", lambda _e: self._close_baustein_popup())
+        pop.focus_set()
+
+    def _rebuild_baustein_popup_rows(self) -> None:
+        if not hasattr(self, "_baustein_rows_frame") or not self._baustein_rows_frame.winfo_exists():
+            return
+        for w in self._baustein_rows_frame.winfo_children():
+            w.destroy()
+
+        items = getattr(self, "_baustein_items", [])
+        if not items:
+            tk.Label(
+                self._baustein_rows_frame,
+                text="(Keine Textbausteine vorhanden)",
+                bg="#ffffff",
+                fg="#64748b",
+                pady=10,
+            ).pack(fill=tk.X)
+            return
+
+        for display_lbl, real_name, is_team in items:
+            row = tk.Frame(self._baustein_rows_frame, bg="#ffffff", padx=6, pady=2)
+            row.pack(fill=tk.X)
+
+            btn_insert = tk.Button(
+                row,
+                text=display_lbl,
+                anchor="w",
+                relief=tk.FLAT,
+                bg="#ffffff",
+                activebackground="#e0f2fe",
+                fg="#0f172a",
+                font=("Segoe UI", 9),
+                command=lambda lbl=display_lbl: self._insert_baustein_by_label(lbl),
+            )
+            btn_insert.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            can_edit = (not is_team) or (
+                self.data_db_path is not None and self.data_db_path.exists() and not self.data_db_readonly
+            )
+
+            btn_rename = tk.Button(
+                row,
+                text="✎",
+                width=2,
+                relief=tk.FLAT,
+                bg="#f1f5f9" if can_edit else "#f8fafc",
+                fg="#0f172a" if can_edit else "#94a3b8",
+                activebackground="#e2e8f0",
+                state=tk.NORMAL if can_edit else tk.DISABLED,
+                command=lambda rn=real_name, tm=is_team: self._rename_baustein(rn, tm),
+            )
+            btn_rename.pack(side=tk.RIGHT, padx=(2, 0))
+
+            btn_del = tk.Button(
+                row,
+                text="×",
+                width=2,
+                relief=tk.FLAT,
+                bg="#fee2e2" if can_edit else "#f8fafc",
+                fg="#991b1b" if can_edit else "#94a3b8",
+                activebackground="#fecaca",
+                font=("Segoe UI", 9, "bold"),
+                state=tk.NORMAL if can_edit else tk.DISABLED,
+                command=lambda rn=real_name, tm=is_team: self._delete_baustein(rn, tm),
+            )
+            btn_del.pack(side=tk.RIGHT, padx=(2, 0))
+
+            tk.Frame(self._baustein_rows_frame, bg="#f1f5f9", height=1).pack(fill=tk.X)
+
+    def _insert_baustein_by_label(self, choice: str) -> None:
+        self.v_baustein.set(choice)
+        self._close_baustein_popup()
+        self._insert_selected_baustein()
+
+    def _rename_baustein(self, real_name: str, is_team: bool) -> None:
+        parent_win = self._baustein_popup if (self._baustein_popup and self._baustein_popup.winfo_exists()) else self
+        if is_team:
+            if not self.data_db_path or not self.data_db_path.exists():
+                messagebox.showwarning("Keine data.db", "Keine Team-Datenbank verbunden.", parent=parent_win)
+                return
+            if self.data_db_readonly:
+                messagebox.showwarning("Nur lesend", "Team-Bausteine sind im Read-Only-Modus gesperrt.", parent=parent_win)
+                return
+            target_db = self.data_db_path
+        else:
+            target_db = self.me_db_path
+
+        new_name = simpledialog.askstring(
+            "Textbaustein umbenennen",
+            f"Neuer Name für „{real_name}“:",
+            initialvalue=real_name,
+            parent=parent_win,
+        )
+        if not new_name:
+            return
+        cleaned = new_name.strip()
+        if not cleaned or cleaned == real_name:
+            return
+
+        conn = connect_sqlite(target_db, read_only=False)
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE textbausteine SET name=?, aktualisiert_am=datetime('now','localtime') WHERE name=?",
+                    (cleaned, real_name),
+                )
+        except sqlite3.IntegrityError:
+            messagebox.showwarning("Name vergeben", f"Ein Textbaustein namens „{cleaned}“ existiert bereits.", parent=parent_win)
+            return
+        finally:
+            conn.close()
+
+        display_new = f"[Team] {cleaned}" if is_team else cleaned
+        if self.v_baustein.get().strip() in (real_name, f"[Team] {real_name}"):
+            self.v_baustein.set(display_new)
+        self._reload_textbausteine()
+        self.status_var_set(f"Textbaustein umbenannt: {real_name} → {cleaned}")
+
+    def _delete_baustein(self, real_name: str, is_team: bool) -> None:
+        parent_win = self._baustein_popup if (self._baustein_popup and self._baustein_popup.winfo_exists()) else self
+        if is_team:
+            if not self.data_db_path or not self.data_db_path.exists():
+                messagebox.showwarning("Keine data.db", "Keine Team-Datenbank verbunden.", parent=parent_win)
+                return
+            if self.data_db_readonly:
+                messagebox.showwarning("Nur lesend", "Team-Bausteine sind im Read-Only-Modus gesperrt.", parent=parent_win)
+                return
+            target_db = self.data_db_path
+            label = f"[Team] {real_name}"
+        else:
+            target_db = self.me_db_path
+            label = real_name
+
+        if not messagebox.askyesno("Textbaustein löschen", f"„{label}“ wirklich unwiderruflich löschen?", parent=parent_win):
+            return
+
+        conn = connect_sqlite(target_db, read_only=False)
+        try:
+            with conn:
+                conn.execute("DELETE FROM textbausteine WHERE name=?", (real_name,))
+        finally:
+            conn.close()
+
+        if self.v_baustein.get().strip() == label:
+            self.v_baustein.set("")
+        self._reload_textbausteine()
+        self.status_var_set(f"Textbaustein gelöscht: {label}")
 
     def _insert_selected_baustein(self) -> None:
         choice = self.v_baustein.get().strip()
@@ -4009,6 +4217,7 @@ class DokuDingsApp(tk.Tk):
         self.after(100, self._poll_job_queue)
 
     def _on_exit(self) -> None:
+        self._close_baustein_popup()
         if self._is_running:
             self._stop_event.set()
         if self.dirty:
