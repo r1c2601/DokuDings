@@ -4,7 +4,9 @@ import datetime
 import json
 import queue
 import shutil
+import tempfile
 import threading
+import time
 import tkinter as tk
 import traceback
 from pathlib import Path
@@ -41,14 +43,22 @@ from brief_engine import (
 )
 from db_core import (
     APP_VERSION,
+    DEFAULT_LOCK_HEARTBEAT_SECONDS,
+    DEFAULT_LOCK_TTL_SECONDS,
+    DatabaseLockConflictError,
+    acquire_write_lock,
     backup_sqlite_db,
     connect_sqlite,
     get_log_path,
+    get_write_lock_status,
     init_data_db,
     init_me_db,
     is_in_app_tree,
     load_bootstrap,
     needs_first_run,
+    read_write_lock_audit,
+    release_write_lock,
+    renew_write_lock,
     resolve_company_images_dir,
     resolve_default_dirs,
     resolve_me_db_path,
@@ -66,6 +76,37 @@ from ui_dialogs import (
 SYSTEM_DEFAULT_PRINTER_LABEL = "(Systemstandarddrucker)"
 PERSONAL_PROFILE_LABEL = "[Privat] Eigene Absenderzeile"
 PRINT_BATCH_SIZE = 5
+
+PREVIEW_DIR = Path(tempfile.gettempdir()) / "DokuDings_Preview"
+PREVIEW_MAX_AGE_HOURS = 24.0
+
+
+def get_preview_dir() -> Path:
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    return PREVIEW_DIR
+
+
+def cleanup_preview_dir(max_age_hours: float = PREVIEW_MAX_AGE_HOURS) -> tuple[int, int]:
+    if not PREVIEW_DIR.exists():
+        return (0, 0)
+    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    removed = 0
+    locked = 0
+    for entry in PREVIEW_DIR.iterdir():
+        try:
+            if max_age_hours > 0 and entry.stat().st_mtime > cutoff:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+        except PermissionError:
+            locked += 1
+        except OSError:
+            locked += 1
+    return (removed, locked)
+
 
 DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
     ("[bm_Anschrift]", "Anschrift"),
@@ -388,6 +429,10 @@ class DokuDingsApp(tk.Tk):
         self.geometry("1280x900")
         self.minsize(1060, 760)
 
+        removed_prev, locked_prev = cleanup_preview_dir(max_age_hours=PREVIEW_MAX_AGE_HOURS)
+        if removed_prev or locked_prev:
+            write_log("INFO", f"Preview-Cleanup beim Start: {removed_prev} gelöscht, {locked_prev} gesperrt.")
+
         self.ico_file = resource_path(ICO_ICON_FILENAME)
         if self.ico_file.exists():
             try:
@@ -422,6 +467,11 @@ class DokuDingsApp(tk.Tk):
             save_bootstrap(cfg)
         if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
             init_data_db(self.data_db_path)
+
+        self._lock_token: str | None = None
+        self._lock_db_path: Path | None = None
+        self._lock_stop_evt = threading.Event()
+        self._lock_thread: threading.Thread | None = None
 
         saved_tpl = cfg.get("vorlage_path")
         self.tpl_path: Path | None = Path(saved_tpl) if saved_tpl else None
@@ -469,6 +519,131 @@ class DokuDingsApp(tk.Tk):
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
 
+    # ------------------------------------------------------ DB-Lock & Heartbeat
+    def _start_lock_heartbeat(self, db_path: Path, token: str) -> None:
+        self._stop_lock_heartbeat()
+        self._lock_stop_evt.clear()
+
+        def _loop() -> None:
+            while not self._lock_stop_evt.wait(DEFAULT_LOCK_HEARTBEAT_SECONDS):
+                ok = renew_write_lock(db_path, token, ttl_seconds=DEFAULT_LOCK_TTL_SECONDS)
+                if not ok:
+                    write_log("WARN", f"Schreibsperre für {db_path} konnte nicht erneuert werden.")
+                    self._job_queue.put(("lock_lost", str(db_path)))
+                    break
+
+        self._lock_thread = threading.Thread(target=_loop, daemon=True)
+        self._lock_thread.start()
+
+    def _stop_lock_heartbeat(self) -> None:
+        self._lock_stop_evt.set()
+        if self._lock_thread and self._lock_thread.is_alive():
+            self._lock_thread.join(timeout=1.5)
+        self._lock_thread = None
+
+    def _acquire_data_db_lock(self, force_override: bool = False) -> bool:
+        if not self.data_db_path or not self.data_db_path.exists():
+            return False
+        try:
+            token, _info = acquire_write_lock(
+                self.data_db_path,
+                ttl_seconds=DEFAULT_LOCK_TTL_SECONDS,
+                reason="session_write",
+                force_override=force_override,
+            )
+            self._lock_token = token
+            self._lock_db_path = self.data_db_path
+            self._start_lock_heartbeat(self.data_db_path, token)
+            return True
+        except DatabaseLockConflictError as exc:
+            holder = exc.holder or {}
+            holder_txt = (
+                f"Benutzer: {holder.get('holder_user', '?')}\n"
+                f"Rechner: {holder.get('holder_host', '?')}\n"
+                f"Seit: {holder.get('acquired_at', '?')}\n"
+                f"Letzter Heartbeat: {holder.get('heartbeat_at', '?')}"
+            )
+            override = messagebox.askyesno(
+                "data.db ist gesperrt",
+                f"{exc}\n\n{holder_txt}\n\nSperre im Notfall übernehmen (wird im Sperr-Log protokolliert)?",
+                parent=self,
+            )
+            if override:
+                return self._acquire_data_db_lock(force_override=True)
+            return False
+
+    def _release_data_db_lock(self) -> None:
+        self._stop_lock_heartbeat()
+        if self._lock_db_path and self._lock_token:
+            release_write_lock(self._lock_db_path, self._lock_token)
+        self._lock_token = None
+        self._lock_db_path = None
+
+    def _open_lock_audit_dialog(self) -> None:
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showinfo("Sperr-Log", "Keine data.db verbunden.", parent=self)
+            return
+        status = get_write_lock_status(self.data_db_path)
+        entries = read_write_lock_audit(self.data_db_path, limit=40)
+
+        dlg = tk.Toplevel(self)
+        dlg.title("DB-Schreibsperre & Sperr-Log")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("760x420")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(1, weight=1)
+
+        if status:
+            state_lbl = "ABGELAUFEN (übernehmbar)" if status.get("expired") else "AKTIV"
+            hdr_txt = (
+                f"Aktuelle Sperre ({state_lbl}): {status.get('holder_user')} auf {status.get('holder_host')} "
+                f"(PID {status.get('holder_pid')}) | seit {status.get('acquired_at')} | "
+                f"Heartbeat {status.get('heartbeat_at')}"
+            )
+        else:
+            hdr_txt = "Aktuelle Sperre: keine aktive Schreibsperre"
+
+        ttk.Label(frm, text=hdr_txt, font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        tree = ttk.Treeview(
+            frm,
+            columns=("time", "event", "user", "host", "pid", "reason"),
+            show="headings",
+            height=14,
+        )
+        for col, title, w in (
+            ("time", "Zeitpunkt", 145),
+            ("event", "Aktion", 95),
+            ("user", "Benutzer", 130),
+            ("host", "Rechner", 150),
+            ("pid", "PID", 65),
+            ("reason", "Grund", 135),
+        ):
+            tree.heading(col, text=title)
+            tree.column(col, width=w, anchor="w")
+        tree.grid(row=1, column=0, sticky="nsew")
+
+        for r in entries:
+            tree.insert(
+                "",
+                tk.END,
+                values=(
+                    r.get("created_at", ""),
+                    r.get("event_type", ""),
+                    r.get("holder_user", ""),
+                    r.get("holder_host", ""),
+                    r.get("holder_pid", ""),
+                    r.get("reason", ""),
+                ),
+            )
+
+        ttk.Button(frm, text="Schließen", command=dlg.destroy).grid(row=2, column=0, sticky="e", pady=(8, 0))
+
+    # ------------------------------------------------------ Styles & UI
     def _setup_styles(self) -> None:
         style = ttk.Style(self)
         if "clam" in style.theme_names():
@@ -2462,6 +2637,9 @@ class DokuDingsApp(tk.Tk):
         self._make_btn(
             ops_box, "Eigene Absenderzeile (me.db)…", self._open_personal_address_dialog, palette="blue", width=205, height=28
         ).pack(side="left", padx=(0, 6))
+        self._make_btn(ops_box, "Sperr-Log…", self._open_lock_audit_dialog, palette="blue", width=102, height=28).pack(
+            side="left", padx=(0, 6)
+        )
         self._make_btn(ops_box, "DB-Backup erstellen", self._create_db_backup, palette="blue", width=142, height=28).pack(
             side="left", padx=(0, 6)
         )
@@ -2621,6 +2799,7 @@ class DokuDingsApp(tk.Tk):
             fmt_item("Word-Vorlage (.docm)", tpl_path),
             fmt_item("Outlook-Vorlage (.oft)", oft_path),
             fmt_item("Logo-Ordner (company_images/)", logo_dir),
+            fmt_item("Preview-Ordner (24h TTL)", PREVIEW_DIR),
             fmt_item("Log-Datei (pc.log)", log_path),
         ]
         return "\n".join(lines)
@@ -2798,6 +2977,7 @@ class DokuDingsApp(tk.Tk):
             f"me.db: {'OK' if self.me_db_path.exists() else 'FEHLT'} ({self.me_db_path})",
             f"data.db: {'OK' if data_ok else 'NICHT VERBUNDEN'} ({self.data_db_path or '-'})",
             f"company_images/: {'OK' if logo_dir.exists() else 'FEHLT'} ({logo_dir})",
+            f"Preview-Ordner: {PREVIEW_DIR} (TTL {PREVIEW_MAX_AGE_HOURS:.0f}h)",
             f"Word-Vorlage: {'OK' if tpl_ok else 'FEHLT'} ({self.tpl_path or '-'})",
             f"Mailvorlage (.oft): {'OK' if oft_ok else 'FEHLT'} ({self._resolve_mail_template_path()})",
             f"PDF-Druckzuordnung: {'OK' if pdf_assoc_ok else 'FEHLT'} ({pdf_assoc_info})",
@@ -2810,7 +2990,7 @@ class DokuDingsApp(tk.Tk):
         info = (
             "Trennung der Daten:\n"
             "• me.db: Persönliche Einstellungen, Standard-Profil, eigene Absenderzeile ([Privat]), Standard-Drucker, eigene Textbausteine.\n"
-            "• data.db: Gemeinsame Kunden, Gruppen, Team-Absenderprofile (mit Dublettenprüfung).\n"
+            "• data.db: Gemeinsame Kunden, Gruppen, Team-Absenderprofile (mit Dublettenprüfung & Lease-Schreibsperre).\n"
             "• company_images/: Zentrale Firmenlogos (Word + Outlook inline per cid).\n"
             "• [bm_Absenderzeile] & [bm_Fuss_Links/Mitte/Rechts]: Leere Blöcke werden sauber entfernt."
         )
@@ -2842,7 +3022,8 @@ class DokuDingsApp(tk.Tk):
             f"Vorlage (.docm): {self.tpl_path or '(nicht gesetzt)'}\n"
             f"Logo: {logo.name if logo else '(keins)'} ({self._get_logo_height_pt():.0f} pt)\n"
             f"Unterschrift: {sig_label}\n"
-            f"Anlagen: {len(self.attachments)}"
+            f"Anlagen: {len(self.attachments)}\n"
+            f"Preview-Ordner: {get_preview_dir()}"
         )
         messagebox.showinfo("Dry-Run / Vorschau", msg, parent=self)
 
@@ -2949,12 +3130,15 @@ class DokuDingsApp(tk.Tk):
         )
         if not path_str:
             return
+        self._release_data_db_lock()
+        self.data_db_readonly = True
+        self.readonly_var.set(True)
+
         chosen = Path(path_str)
-        if not self.data_db_readonly:
-            init_data_db(chosen)
         self.data_db_path = chosen
         cfg = load_bootstrap()
         cfg["data_db_path"] = str(chosen)
+        cfg["data_db_readonly"] = True
         save_bootstrap(cfg)
         self._refresh_placeholders()
         self._update_db_path_ui()
@@ -3006,32 +3190,46 @@ class DokuDingsApp(tk.Tk):
 
     def _on_readonly_toggle(self) -> None:
         locked = bool(self.readonly_var.get())
-        self.data_db_readonly = locked
-        if not locked and self.data_db_path and self.data_db_path.exists():
-            try:
-                init_data_db(self.data_db_path)
-            except Exception as exc:
-                write_log("ERROR", f"init_data_db beim Entsperren fehlgeschlagen: {exc}")
-                messagebox.showerror(
-                    "Schreibzugriff fehlgeschlagen",
-                    f"data.db konnte nicht zum Schreiben geöffnet werden:\n{exc}",
-                    parent=self,
-                )
+        if not locked:
+            if not self._acquire_data_db_lock():
                 self.data_db_readonly = True
                 self.readonly_var.set(True)
-        self.stamm_view.reload_data()
-        if self.data_db_readonly:
+                self.stamm_view.reload_data()
+                return
+            self.data_db_readonly = False
+            if self.data_db_path and self.data_db_path.exists():
+                try:
+                    init_data_db(self.data_db_path)
+                except Exception as exc:
+                    write_log("ERROR", f"init_data_db beim Entsperren fehlgeschlagen: {exc}")
+                    messagebox.showerror(
+                        "Schreibzugriff fehlgeschlagen",
+                        f"data.db konnte nicht zum Schreiben geöffnet werden:\n{exc}",
+                        parent=self,
+                    )
+                    self._release_data_db_lock()
+                    self.data_db_readonly = True
+                    self.readonly_var.set(True)
+                    self.stamm_view.reload_data()
+                    return
+            self.status_var_set("data.db für diese Sitzung gesperrt & entsperrt (Lease aktiv).")
+        else:
+            self._release_data_db_lock()
+            self.data_db_readonly = True
             boot = load_bootstrap()
             boot["data_db_readonly"] = True
             save_bootstrap(boot)
             self.status_var_set("data.db wieder auf READ-ONLY gesperrt.")
-        else:
-            self.status_var_set("data.db nur für diese Sitzung entsperrt (nicht dauerhaft gespeichert).")
+
+        self.stamm_view.reload_data()
         self._mark_dirty()
 
     def _on_local_link_toggle(self) -> None:
         if not self.local_link_var.get() and self.data_db_path:
             if confirm_disconnect_db(self, self.data_db_path.name):
+                self._release_data_db_lock()
+                self.data_db_readonly = True
+                self.readonly_var.set(True)
                 self.data_db_path = None
                 cfg = load_bootstrap()
                 cfg.pop("data_db_path", None)
@@ -3470,6 +3668,19 @@ class DokuDingsApp(tk.Tk):
                     self.status_var_set(payload)
                 elif kind == "progress":
                     self.progress.configure(value=payload)
+                elif kind == "lock_lost":
+                    self.data_db_readonly = True
+                    self.readonly_var.set(True)
+                    self._lock_token = None
+                    self._lock_db_path = None
+                    self.stamm_view.reload_data()
+                    self.status_var_set("Schreibsperre verloren – data.db zurück auf READ-ONLY.")
+                    messagebox.showwarning(
+                        "Schreibsperre verloren",
+                        f"Die Schreibsperre für {payload} konnte nicht erneuert werden.\n"
+                        "data.db wurde aus Sicherheitsgründen auf READ-ONLY gesetzt.",
+                        parent=self,
+                    )
                 elif kind == "stopped":
                     done_n, total_n = payload
                     self._set_running(False)
@@ -3496,6 +3707,10 @@ class DokuDingsApp(tk.Tk):
                 return
             if choice == "save":
                 self._save_settings_from_ui()
+        self._release_data_db_lock()
+        removed_prev, locked_prev = cleanup_preview_dir(max_age_hours=PREVIEW_MAX_AGE_HOURS)
+        if removed_prev or locked_prev:
+            write_log("INFO", f"Preview-Cleanup beim Beenden: {removed_prev} gelöscht, {locked_prev} gesperrt.")
         self.destroy()
 
 
