@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import datetime
+import getpass
 import json
 import os
+import socket
 import sqlite3
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
 APP_NAME = "DokuDings"
-APP_VERSION = "v2.0"
+APP_VERSION = "v2.1"
 DEFAULT_DB_NAME = "me.db"
 DEFAULT_DATA_DB_NAME = "data.db"
 PORTABLE_MARKER = "portable.txt"
 DEFAULT_BACKUP_KEEP = 15
+
+DEFAULT_LOCK_TTL_SECONDS = 90
+DEFAULT_LOCK_HEARTBEAT_SECONDS = 25
 
 KUNDEN_EXTRA_COLUMNS: dict[str, str] = {
     "extern_key": "TEXT UNIQUE",
@@ -36,6 +42,14 @@ KUNDEN_EXTRA_COLUMNS: dict[str, str] = {
     "differenz": "REAL DEFAULT 0",
     "hinweis": "TEXT DEFAULT ''",
 }
+
+
+class DatabaseLockConflictError(RuntimeError):
+    """Wird geworfen, wenn data.db bereits durch eine andere Sitzung gesperrt ist."""
+
+    def __init__(self, message: str, holder: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.holder = holder or {}
 
 
 def get_app_root() -> Path:
@@ -199,7 +213,6 @@ def connect_sqlite(db_path: str | Path, read_only: bool = False) -> sqlite3.Conn
         except Exception:
             pass
     else:
-        # WAL nur lokal; auf SMB-Shares lieber DELETE (verhindert Lock-/Corrupt-Probleme)
         journal = "DELETE" if is_network_path(path) else "WAL"
         try:
             conn.execute(f"PRAGMA journal_mode = {journal};")
@@ -229,7 +242,6 @@ def backup_sqlite_db(
         dst_conn.close()
         src_conn.close()
 
-    # Rotation: nur die letzten keep_last Backups dieser DB behalten
     backups = sorted(
         target_dir.glob(f"{source_db.stem}_backup_*.db"),
         key=lambda p: p.stat().st_mtime,
@@ -295,6 +307,37 @@ def init_me_db(db_path: str | Path) -> None:
         conn.close()
 
 
+def init_data_db_locks(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS write_lock (
+            lock_name TEXT PRIMARY KEY,
+            holder_token TEXT NOT NULL,
+            holder_user TEXT NOT NULL,
+            holder_host TEXT NOT NULL,
+            holder_pid INTEGER NOT NULL,
+            acquired_at TEXT NOT NULL,
+            heartbeat_at TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            reason TEXT DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS write_lock_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            holder_user TEXT NOT NULL,
+            holder_host TEXT NOT NULL,
+            holder_pid INTEGER NOT NULL,
+            reason TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
+
+
 def init_data_db(db_path: str | Path) -> None:
     conn = connect_sqlite(db_path, read_only=False)
     try:
@@ -329,7 +372,6 @@ def init_data_db(db_path: str | Path) -> None:
                 )
                 """
             )
-            # Fehlende Spalten bei älteren DBs sicher nachziehen
             existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
             for col, col_def in KUNDEN_EXTRA_COLUMNS.items():
                 if col not in existing:
@@ -370,7 +412,6 @@ def init_data_db(db_path: str | Path) -> None:
                 """
             )
 
-            # Dynamische Empfänger-Gruppen (n:m mit CASCADE)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS groups (
@@ -392,7 +433,6 @@ def init_data_db(db_path: str | Path) -> None:
                 """
             )
 
-            # Absender- / Fußzeilen-Profile (Punkt 13)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS absender_profile (
@@ -408,7 +448,6 @@ def init_data_db(db_path: str | Path) -> None:
                 """
             )
 
-            # Team-Textbausteine (Punkt 11)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS textbausteine (
@@ -420,7 +459,6 @@ def init_data_db(db_path: str | Path) -> None:
                 """
             )
 
-            # Dynamische Platzhalter (Punkt 1)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS placeholders (
@@ -431,10 +469,217 @@ def init_data_db(db_path: str | Path) -> None:
                 """
             )
 
-            # Indizes für schnelle Filter/Suche (Punkt 12)
+            init_data_db_locks(conn)
+
             conn.execute("CREATE INDEX IF NOT EXISTS idx_kunden_firma ON kunden(firma)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_kunden_mail ON kunden(mail)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_contact_groups_contact ON contact_groups(contact_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_groups_name ON groups(name)")
+    finally:
+        conn.close()
+
+
+def get_lock_identity() -> tuple[str, str, int]:
+    user = (os.environ.get("USERNAME") or os.environ.get("USER") or getpass.getuser() or "unknown").strip()
+    host = (socket.gethostname() or "unknown").strip()
+    pid = os.getpid()
+    return user, host, pid
+
+
+def get_write_lock_status(db_path: str | Path, lock_name: str = "data_db_write") -> dict[str, Any] | None:
+    path = Path(db_path)
+    if not path.exists():
+        return None
+    conn = connect_sqlite(path, read_only=True)
+    try:
+        tables = {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "write_lock" not in tables:
+            return None
+        row = conn.execute("SELECT * FROM write_lock WHERE lock_name = ?", (lock_name,)).fetchone()
+        if not row:
+            return None
+        info = dict(row)
+        now_ts = datetime.datetime.now().timestamp()
+        info["expired"] = float(info.get("expires_at") or 0.0) <= now_ts
+        return info
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def acquire_write_lock(
+    db_path: str | Path,
+    ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS,
+    reason: str = "write_session",
+    lock_name: str = "data_db_write",
+    force_override: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    path = Path(db_path)
+    conn = connect_sqlite(path, read_only=False)
+    user, host, pid = get_lock_identity()
+    now = datetime.datetime.now()
+    now_iso = now.strftime("%Y-%m-%d %H:%M:%S")
+    expires_ts = now.timestamp() + max(15, int(ttl_seconds))
+    token = uuid.uuid4().hex
+
+    try:
+        conn.isolation_level = "EXCLUSIVE"
+        conn.execute("BEGIN EXCLUSIVE")
+        init_data_db_locks(conn)
+
+        cur = conn.execute("SELECT * FROM write_lock WHERE lock_name = ?", (lock_name,)).fetchone()
+        if cur is not None:
+            existing = dict(cur)
+            is_expired = float(existing.get("expires_at") or 0.0) <= now.timestamp()
+            same_owner = (
+                existing.get("holder_user") == user
+                and existing.get("holder_host") == host
+                and int(existing.get("holder_pid") or -1) == pid
+            )
+            if not is_expired and not same_owner and not force_override:
+                conn.rollback()
+                holder_msg = (
+                    f"{existing.get('holder_user')} auf {existing.get('holder_host')} "
+                    f"(seit {existing.get('acquired_at')})"
+                )
+                raise DatabaseLockConflictError(
+                    f"data.db ist bereits für Schreibzugriff gesperrt durch: {holder_msg}",
+                    holder=existing,
+                )
+            if force_override and not is_expired and not same_owner:
+                conn.execute(
+                    """
+                    INSERT INTO write_lock_audit(event_type, holder_user, holder_host, holder_pid, reason)
+                    VALUES('OVERRIDE', ?, ?, ?, ?)
+                    """,
+                    (
+                        existing.get("holder_user", ""),
+                        existing.get("holder_host", ""),
+                        int(existing.get("holder_pid") or 0),
+                        f"Override durch {user}@{host} ({reason})",
+                    ),
+                )
+
+        conn.execute(
+            """
+            INSERT INTO write_lock(
+                lock_name, holder_token, holder_user, holder_host, holder_pid,
+                acquired_at, heartbeat_at, expires_at, reason
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(lock_name) DO UPDATE SET
+                holder_token=excluded.holder_token,
+                holder_user=excluded.holder_user,
+                holder_host=excluded.holder_host,
+                holder_pid=excluded.holder_pid,
+                acquired_at=excluded.acquired_at,
+                heartbeat_at=excluded.heartbeat_at,
+                expires_at=excluded.expires_at,
+                reason=excluded.reason
+            """,
+            (lock_name, token, user, host, pid, now_iso, now_iso, expires_ts, reason),
+        )
+        conn.execute(
+            """
+            INSERT INTO write_lock_audit(event_type, holder_user, holder_host, holder_pid, reason)
+            VALUES('ACQUIRE', ?, ?, ?, ?)
+            """,
+            (user, host, pid, reason),
+        )
+        conn.commit()
+        return token, {
+            "holder_user": user,
+            "holder_host": host,
+            "holder_pid": pid,
+            "acquired_at": now_iso,
+            "heartbeat_at": now_iso,
+            "expires_at": expires_ts,
+        }
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def renew_write_lock(
+    db_path: str | Path,
+    token: str,
+    ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS,
+    lock_name: str = "data_db_write",
+) -> bool:
+    path = Path(db_path)
+    if not path.exists() or not token:
+        return False
+    conn = connect_sqlite(path, read_only=False)
+    now = datetime.datetime.now()
+    now_iso = now.strftime("%Y-%m-%d %H:%M:%S")
+    expires_ts = now.timestamp() + max(15, int(ttl_seconds))
+    try:
+        with conn:
+            cur = conn.execute(
+                """
+                UPDATE write_lock
+                SET heartbeat_at = ?, expires_at = ?
+                WHERE lock_name = ? AND holder_token = ?
+                """,
+                (now_iso, expires_ts, lock_name, token),
+            )
+            return cur.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def release_write_lock(
+    db_path: str | Path,
+    token: str | None,
+    lock_name: str = "data_db_write",
+) -> None:
+    path = Path(db_path)
+    if not path.exists() or not token:
+        return
+    user, host, pid = get_lock_identity()
+    conn = connect_sqlite(path, read_only=False)
+    try:
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM write_lock WHERE lock_name = ? AND holder_token = ?",
+                (lock_name, token),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    """
+                    INSERT INTO write_lock_audit(event_type, holder_user, holder_host, holder_pid, reason)
+                    VALUES('RELEASE', ?, ?, ?, 'clean_release')
+                    """,
+                    (user, host, pid),
+                )
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def read_write_lock_audit(db_path: str | Path, limit: int = 25) -> list[dict[str, Any]]:
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    conn = connect_sqlite(path, read_only=True)
+    try:
+        tables = {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "write_lock_audit" not in tables:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM write_lock_audit ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
     finally:
         conn.close()
