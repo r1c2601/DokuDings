@@ -1,61 +1,61 @@
 from __future__ import annotations
 
-import os
-import threading
+import sqlite3
 import tkinter as tk
-from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import messagebox, ttk
 from typing import Callable, Optional
 
 from price_calc_engine import (
-    CalcPreviewRow,
     CustomerPriceItem,
     QualityTier,
-    apply_global_price_override,
-    build_preview_rows,
     compute_item_effective_pct,
-    delete_quality_tier,
-    execute_four_phase_precalc,
     load_customer_prices,
-    load_quality_tiers,
-    parse_mode_value,
-    restore_from_minimal_csv,
     save_customer_prices,
-    set_customer_quality_tier,
     to_decimal,
-    upsert_quality_tier,
 )
 
-BANNER_BG = "#d97706"      # deutlich mattes Orange
-BANNER_BORDER = "#b45309"
-BANNER_FG = "#ffffff"      # glanzweißer Warn-Schriftzug
+BANNER_BG = "#d97706"
+BANNER_FG = "#ffffff"
+
+MODE_TO_DE = {
+    "inherit": "Stufen-Standard",
+    "pct": "Fester %",
+    "ratio": "Anteil / Bruch",
+}
+DE_TO_MODE = {v: k for k, v in MODE_TO_DE.items()}
 
 
-def confirm_admin_date_guard(parent: tk.Misc, action_label: str) -> bool:
-    expected = date.today().strftime("%d%m%y")
-    entered = simpledialog.askstring(
-        "Admin-Freigabe (TTMMJJ)",
-        f"Aktion: {action_label}\n\n"
-        f"Zur bewussten Freigabe bitte das heutige Datum im Format TTMMJJ eingeben (z. B. {expected}):",
-        parent=parent,
-    )
-    if entered is None:
-        return False
-    if entered.strip() != expected:
-        messagebox.showwarning(
-            "Freigabe verweigert",
-            "Die Eingabe stimmt nicht mit dem heutigen Datum (TTMMJJ) überein.",
-            parent=parent,
-        )
-        return False
-    return True
+class _CustomerPreviewRow:
+    def __init__(
+        self,
+        kunde_id: int,
+        extern_key: str,
+        firma: str,
+        person: str,
+        ort: str,
+        klasse_code: int,
+        tier_code: str,
+        alter_preis: Decimal,
+        neuer_preis: Decimal,
+        differenz: Decimal,
+        sendung_aktiv: int,
+    ) -> None:
+        self.kunde_id = kunde_id
+        self.extern_key = extern_key
+        self.firma = firma
+        self.person = person
+        self.ort = ort
+        self.klasse_code = klasse_code
+        self.tier_code = tier_code
+        self.alter_preis = alter_preis
+        self.neuer_preis = neuer_preis
+        self.differenz = differenz
+        self.sendung_aktiv = sendung_aktiv
 
 
 class PriceRecalcDialog(tk.Toplevel):
-    """Normales Toplevel mit Titelleiste, mattem Orange-Banner, Multi-Preis-Editor & 4-Phasen-Lauf."""
-
     def __init__(
         self,
         parent: tk.Misc,
@@ -63,218 +63,437 @@ class PriceRecalcDialog(tk.Toplevel):
         on_completed: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
-        self.db_path = db_path
+        self.db_path = Path(db_path)
         self.on_completed = on_completed
 
         self.title("Neuberechnung Preise !!!Achtung!!!")
         self.transient(parent)
         self.grab_set()
-        self.geometry("1120x700")
-        self.minsize(900, 560)
+        self.geometry("1040x640")
+        self.minsize(820, 480)
 
-        self.tiers: list[QualityTier] = load_quality_tiers(self.db_path)
-        self.preview_rows: list[CalcPreviewRow] = []
-        self._running = False
+        self.rows_data: list[_CustomerPreviewRow] = []
+        self.pass_vars: dict[int, tk.BooleanVar] = {}
+        self.tiers_cache: list[QualityTier] = []
 
-        self._build_banner()
-        self._build_controls()
-        self._build_table()
-        self._build_footer()
+        self._ensure_schema_ready()
+        self._build_ui()
+        self._load_tiers()
+        self._load_customers()
         self._recalc_preview()
 
-    def _build_banner(self) -> None:
-        frame = tk.Frame(
-            self,
-            bg=BANNER_BG,
-            highlightbackground=BANNER_BORDER,
-            highlightthickness=2,
-            padx=14,
-            pady=8,
-        )
-        frame.pack(fill=tk.X)
+    def _open_db(self, read_only: bool = False) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        if read_only:
+            try:
+                conn.execute("PRAGMA query_only = ON")
+            except Exception:
+                pass
+        return conn
+
+    def _ensure_schema_ready(self) -> None:
+        conn = self._open_db(read_only=False)
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS qualitaets_stufen (
+                        code TEXT PRIMARY KEY,
+                        label TEXT NOT NULL,
+                        mode TEXT NOT NULL DEFAULT 'inherit',
+                        value_raw TEXT NOT NULL DEFAULT '',
+                        sort_order INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS kunden_preise (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kunde_id INTEGER NOT NULL,
+                        position_label TEXT NOT NULL,
+                        base_price REAL NOT NULL DEFAULT 0,
+                        override_mode TEXT NOT NULL DEFAULT 'inherit',
+                        override_raw TEXT NOT NULL DEFAULT '',
+                        sort_order INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(kunden)").fetchall()
+                }
+                if "qualitaet_code" not in cols:
+                    conn.execute(
+                        "ALTER TABLE kunden ADD COLUMN qualitaet_code TEXT DEFAULT 'PREMIUM'"
+                    )
+
+                defaults = [
+                    ("PREMIUM", "Premium-Kunde", "pct", "0", 10),
+                    ("STANDARD", "Standard-Kunde", "inherit", "", 20),
+                    ("VOLL", "Volle Weitergabe", "pct", "100", 30),
+                ]
+                for code, label, mode, raw, order in defaults:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
+                        VALUES(?, ?, ?, ?, ?)
+                        """,
+                        (code, label, mode, raw, order),
+                    )
+        finally:
+            conn.close()
+
+    def _build_ui(self) -> None:
+        banner = tk.Frame(self, bg=BANNER_BG, padx=12, pady=8)
+        banner.pack(fill=tk.X)
         tk.Label(
-            frame,
-            text="Neuberechnung Preise !!!Achtung!!!",
+            banner,
+            text="ACHTUNG: Neuberechnung & Buchung – bitte vor dem 4-Phasen-Lauf Vorschau und Backup prüfen.",
             bg=BANNER_BG,
             fg=BANNER_FG,
-            font=("Segoe UI", 13, "bold"),
+            font=("Segoe UI", 10, "bold"),
             anchor="w",
-        ).pack(side=tk.LEFT)
-        tk.Label(
-            frame,
-            text="Standard: Nein · Multi-Preis (1–40+ Pos.) · Backup %TEMP%\\DokuDings\\precalc_backup\\ · TTMMJJ",
-            bg=BANNER_BG,
-            fg="#fff7ed",
-            font=("Segoe UI", 9),
-            anchor="e",
-        ).pack(side=tk.RIGHT)
+        ).pack(fill=tk.X)
 
-    def _build_controls(self) -> None:
-        top = ttk.Frame(self, padding=(10, 8, 10, 4))
-        top.pack(fill=tk.X)
+        ctrl = ttk.Frame(self, padding=(10, 8, 10, 6))
+        ctrl.pack(fill=tk.X)
 
-        ttk.Label(top, text="Zieljahr:").pack(side=tk.LEFT)
-        self.v_year = tk.StringVar(value=str(date.today().year + 1))
-        ttk.Entry(top, textvariable=self.v_year, width=7).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(ctrl, text="Zieljahr:").pack(side=tk.LEFT)
+        self.v_year = tk.StringVar(value="2027")
+        ttk.Entry(ctrl, textvariable=self.v_year, width=8).pack(side=tk.LEFT, padx=(4, 12))
 
-        ttk.Label(top, text="Tarif (%):").pack(side=tk.LEFT)
-        self.v_tariff = tk.StringVar(value="6.0")
-        ttk.Entry(top, textvariable=self.v_tariff, width=7).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(ctrl, text="Tarif (%):").pack(side=tk.LEFT)
+        self.v_tariff = tk.StringVar(value="5.0")
+        ttk.Entry(ctrl, textvariable=self.v_tariff, width=8).pack(side=tk.LEFT, padx=(4, 12))
 
-        ttk.Button(top, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=2)
-        ttk.Button(top, text="Richtungstausch", command=self._toggle_all_pass_through).pack(side=tk.LEFT, padx=2)
-        ttk.Button(top, text="Preise / % Kunde…", command=self._open_customer_prices_dialog).pack(
-            side=tk.LEFT, padx=(8, 2)
+        ttk.Button(ctrl, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ctrl, text="Kompass…", command=self._open_compass_dialog).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ctrl, text="Preise / % Kunde…", command=self._open_customer_prices_dialog).pack(
+            side=tk.LEFT, padx=2
         )
-        ttk.Button(top, text="Alle Preise %…", command=self._open_global_override_dialog).pack(side=tk.LEFT, padx=2)
-        ttk.Button(top, text="Kompass…", command=self._open_compass_editor).pack(side=tk.LEFT, padx=(8, 2))
-        ttk.Button(top, text="CSV Restore…", command=self._restore_csv).pack(side=tk.LEFT, padx=2)
 
-    def _build_table(self) -> None:
-        wrap = ttk.Frame(self, padding=(10, 4, 10, 4))
+        ttk.Button(ctrl, text="Alle Ja", command=lambda: self._set_all_pass(True)).pack(
+            side=tk.LEFT, padx=(12, 2)
+        )
+        ttk.Button(ctrl, text="Alle Nein", command=lambda: self._set_all_pass(False)).pack(
+            side=tk.LEFT, padx=2
+        )
+
+        ttk.Button(ctrl, text="4-Phasen-Lauf starten", command=self._run_four_phase).pack(
+            side=tk.RIGHT, padx=(8, 0)
+        )
+        ttk.Button(ctrl, text="Schließen", command=self.destroy).pack(side=tk.RIGHT)
+
+        wrap = ttk.Frame(self, padding=(10, 0, 10, 6))
         wrap.pack(fill=tk.BOTH, expand=True)
         wrap.columnconfigure(0, weight=1)
         wrap.rowconfigure(0, weight=1)
 
-        cols = ("id", "firma", "person", "tier", "rules", "old", "new", "diff", "pass")
+        cols = ("id", "firma", "person", "ort", "klasse", "stufe", "alt", "neu", "diff", "aktiv", "weiter")
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
-        headings = {
+        headers = {
             "id": "ID",
             "firma": "Firma",
             "person": "Person",
-            "tier": "Stufe",
-            "rules": "Positionen & % / Quote",
-            "old": "Summe Alt (€)",
-            "new": "Summe Neu (€)",
+            "ort": "Ort",
+            "klasse": "Kl.",
+            "stufe": "Stufe",
+            "alt": "Alt (€)",
+            "neu": "Neu (€)",
             "diff": "Diff (€)",
-            "pass": "Weiterreichen",
+            "aktiv": "Aktiv",
+            "weiter": "Weiterreichen",
         }
         widths = {
             "id": 55,
-            "firma": 200,
+            "firma": 210,
             "person": 140,
-            "tier": 135,
-            "rules": 255,
-            "old": 95,
-            "new": 95,
-            "diff": 85,
-            "pass": 100,
+            "ort": 120,
+            "klasse": 45,
+            "stufe": 140,
+            "alt": 85,
+            "neu": 85,
+            "diff": 80,
+            "aktiv": 60,
+            "weiter": 95,
         }
         for c in cols:
-            self.tree.heading(c, text=headings[c])
-            anchor = tk.E if c in ("old", "new", "diff") else tk.W
+            self.tree.heading(c, text=headers[c])
+            anchor = tk.E if c in ("alt", "neu", "diff") else tk.W
             self.tree.column(c, width=widths[c], anchor=anchor, stretch=False)
 
         self.tree.grid(row=0, column=0, sticky="nsew")
-        self.tree.bind("<Double-1>", self._on_row_double_click)
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
 
         ysb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=ysb.set)
+        xsb = ttk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
 
-    def _build_footer(self) -> None:
-        foot = ttk.Frame(self, padding=(10, 4, 10, 10))
-        foot.pack(fill=tk.X)
-
-        self.v_status = tk.StringVar(
-            value="Doppelklick: Ja/Nein · Spalte Stufe: Stufe wechseln · „Preise / % Kunde…“: 1–40+ Preise pflegen."
+        self.status_var = tk.StringVar(value="Bereit.")
+        ttk.Label(self, textvariable=self.status_var, padding=(10, 2, 10, 8), foreground="#444444").pack(
+            anchor=tk.W
         )
-        ttk.Label(foot, textvariable=self.v_status, foreground="#334155").pack(anchor=tk.W)
-
-        self.progress = ttk.Progressbar(foot, maximum=4, value=0)
-        self.progress.pack(fill=tk.X, pady=(4, 8))
-
-        btns = ttk.Frame(foot)
-        btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Schließen", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
-        self.btn_exec = ttk.Button(btns, text="4-Phasen-Lauf starten", command=self._start_four_phase_run)
-        self.btn_exec.pack(side=tk.RIGHT)
 
     def _tiers_map(self) -> dict[str, QualityTier]:
-        return {t.code: t for t in self.tiers}
+        return {t.code: t for t in self.tiers_cache}
 
-    def _recalc_preview(self) -> None:
-        tariff = to_decimal(self.v_tariff.get(), "0")
-        tmap = self._tiers_map()
-        prev_pass = {r.kunde_id: r.pass_through for r in self.preview_rows}
-        self.preview_rows = build_preview_rows(self.db_path, tariff, tmap)
-        for r in self.preview_rows:
-            if r.kunde_id in prev_pass:
-                r.pass_through = prev_pass[r.kunde_id]
-        self._render_table(tariff)
+    def _load_tiers(self) -> None:
+        conn = self._open_db(read_only=True)
+        try:
+            rows = conn.execute(
+                "SELECT code, label, mode, value_raw, sort_order FROM qualitaets_stufen ORDER BY sort_order, code"
+            ).fetchall()
+            self.tiers_cache = [
+                QualityTier(
+                    code=str(r["code"]),
+                    label=str(r["label"]),
+                    mode=str(r["mode"] or "inherit"),
+                    value_raw=str(r["value_raw"] or ""),
+                    sort_order=int(r["sort_order"] or 0),
+                )
+                for r in rows
+            ]
+        finally:
+            conn.close()
 
-    def _render_table(self, tariff: Decimal) -> None:
-        self.tree.delete(*self.tree.get_children())
-        tmap = self._tiers_map()
-        approved = 0
-        for row in self.preview_rows:
-            if row.pass_through:
-                approved += 1
-            tier = tmap.get(row.tier_code)
-            self.tree.insert(
-                "",
-                tk.END,
-                iid=str(row.kunde_id),
-                values=(
-                    row.kunde_id,
-                    row.firma,
-                    row.person,
-                    tier.label if tier else row.tier_code,
-                    row.rule_summary,
-                    f"{row.old_total:.2f}",
-                    f"{row.new_total:.2f}",
-                    f"{row.diff_eur:+.2f}",
-                    "Ja" if row.pass_through else "Nein",
-                ),
+    def _load_customers(self) -> None:
+        conn = self._open_db(read_only=True)
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, extern_key, firma, person, ort, klasse_code, qualitaet_code,
+                       alter_preis, neuer_preis, differenz, sendung_aktiv
+                FROM kunden
+                ORDER BY firma COLLATE NOCASE, id
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+        self.rows_data.clear()
+        self.pass_vars.clear()
+        for r in rows:
+            kid = int(r["id"])
+            row = _CustomerPreviewRow(
+                kunde_id=kid,
+                extern_key=str(r["extern_key"] or ""),
+                firma=str(r["firma"] or ""),
+                person=str(r["person"] or ""),
+                ort=str(r["ort"] or ""),
+                klasse_code=int(r["klasse_code"] or 1),
+                tier_code=str(r["qualitaet_code"] or "PREMIUM"),
+                alter_preis=to_decimal(r["alter_preis"], "0"),
+                neuer_preis=to_decimal(r["neuer_preis"], "0"),
+                differenz=to_decimal(r["differenz"], "0"),
+                sendung_aktiv=int(r["sendung_aktiv"] or 0),
             )
-        self.v_status.set(f"Vorschau: {len(self.preview_rows)} Kunden · Freigegeben (Ja): {approved}")
+            self.rows_data.append(row)
+            self.pass_vars[kid] = tk.BooleanVar(value=False)
 
-    def _toggle_all_pass_through(self) -> None:
-        for r in self.preview_rows:
-            r.pass_through = not r.pass_through
-        self._render_table(to_decimal(self.v_tariff.get(), "0"))
-
-    def _selected_row(self) -> Optional[CalcPreviewRow]:
+    def _selected_row(self) -> Optional[_CustomerPreviewRow]:
         sel = self.tree.selection()
         if not sel:
             return None
         kid = int(sel[0])
-        return next((r for r in self.preview_rows if r.kunde_id == kid), None)
+        for r in self.rows_data:
+            if r.kunde_id == kid:
+                return r
+        return None
 
-    def _on_row_double_click(self, event) -> None:
-        iid = self.tree.identify_row(event.y)
-        if not iid:
-            return
-        kid = int(iid)
-        row = next((r for r in self.preview_rows if r.kunde_id == kid), None)
+    def _set_all_pass(self, enabled: bool) -> None:
+        for var in self.pass_vars.values():
+            var.set(enabled)
+        self._render_tree()
+
+    def _recalc_preview(self) -> None:
+        tariff = to_decimal(self.v_tariff.get(), "0")
+        tiers = self._tiers_map()
+        enabled_count = 0
+
+        for r in self.rows_data:
+            tier = tiers.get(r.tier_code) or QualityTier(code=r.tier_code, label=r.tier_code)
+            items = load_customer_prices(self.db_path, r.kunde_id)
+            if items:
+                alt_sum = Decimal("0")
+                neu_sum = Decimal("0")
+                for it in items:
+                    eff = compute_item_effective_pct(it, tier, tariff)
+                    neu_it = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    alt_sum += it.base_price
+                    neu_sum += neu_it
+                r.alter_preis = alt_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                r.neuer_preis = neu_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            else:
+                dummy = CustomerPriceItem(
+                    id=None,
+                    kunde_id=r.kunde_id,
+                    position_label="Basis",
+                    base_price=r.alter_preis,
+                    override_mode="inherit",
+                    override_raw="",
+                    sort_order=10,
+                )
+                eff = compute_item_effective_pct(dummy, tier, tariff)
+                r.neuer_preis = (r.alter_preis * (Decimal("1") + eff / Decimal("100"))).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+            r.differenz = (r.neuer_preis - r.alter_preis).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get():
+                enabled_count += 1
+
+        self._render_tree()
+        self.status_var.set(f"Vorschau: {len(self.rows_data)} Kunden · Freigegeben: {enabled_count}")
+
+    def _render_tree(self) -> None:
+        tiers = self._tiers_map()
+        self.tree.delete(*self.tree.get_children())
+        for r in self.rows_data:
+            tier_label = tiers[r.tier_code].label if r.tier_code in tiers else r.tier_code
+            pass_flag = self.pass_vars.get(r.kunde_id)
+            weiter_txt = "Ja" if (pass_flag and pass_flag.get()) else "Nein"
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=str(r.kunde_id),
+                values=(
+                    r.kunde_id,
+                    r.firma or r.extern_key,
+                    r.person,
+                    r.ort,
+                    r.klasse_code,
+                    tier_label,
+                    f"{r.alter_preis:.2f}",
+                    f"{r.neuer_preis:.2f}",
+                    f"{r.differenz:+.2f}",
+                    "Ja" if r.sendung_aktiv else "Nein",
+                    weiter_txt,
+                ),
+            )
+
+    def _on_tree_double_click(self, event: tk.Event) -> None:
+        row = self._selected_row()
         if not row:
             return
-
         col = self.tree.identify_column(event.x)
-        if col == "#4":
-            popup = tk.Toplevel(self)
-            popup.title(f"Stufe für {row.firma or row.extern_key}")
-            popup.transient(self)
-            popup.grab_set()
-            frm = ttk.Frame(popup, padding=12)
-            frm.pack(fill=tk.BOTH, expand=True)
-            labels = [f"{t.code} – {t.label}" for t in self.tiers]
-            cur_idx = next((i for i, t in enumerate(self.tiers) if t.code == row.tier_code), 0)
-            cmb = ttk.Combobox(frm, values=labels, state="readonly", width=34)
-            cmb.current(cur_idx)
-            cmb.pack(pady=(0, 10))
-
-            def apply_tier() -> None:
-                chosen = self.tiers[cmb.current()]
-                set_customer_quality_tier(self.db_path, row.kunde_id, chosen.code)
-                popup.destroy()
-                self._recalc_preview()
-
-            ttk.Button(frm, text="Übernehmen", command=apply_tier).pack(side=tk.RIGHT)
+        if col == "#11":
+            var = self.pass_vars[row.kunde_id]
+            var.set(not var.get())
+            self._render_tree()
             return
+        if col == "#6" and self.tiers_cache:
+            codes = [t.code for t in self.tiers_cache]
+            idx = codes.index(row.tier_code) if row.tier_code in codes else -1
+            next_code = codes[(idx + 1) % len(codes)]
+            conn = self._open_db(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE kunden SET qualitaet_code=? WHERE id=?",
+                        (next_code, row.kunde_id),
+                    )
+            finally:
+                conn.close()
+            row.tier_code = next_code
+            self._recalc_preview()
+            return
+        self._open_customer_prices_dialog()
 
-        row.pass_through = not row.pass_through
-        self._render_table(to_decimal(self.v_tariff.get(), "0"))
+    def _open_compass_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Qualitäts-Kompass")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("760x360")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        cols = ("code", "label", "mode", "raw")
+        tree = ttk.Treeview(frm, columns=cols, show="headings", height=10)
+        for c, h, w in (
+            ("code", "Code", 130),
+            ("label", "Bezeichnung", 240),
+            ("mode", "Modus", 160),
+            ("raw", "% / Bruch", 130),
+        ):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor=tk.W)
+        tree.pack(fill=tk.BOTH, expand=True)
+
+        for t in self.tiers_cache:
+            tree.insert(
+                "",
+                tk.END,
+                iid=t.code,
+                values=(t.code, t.label, MODE_TO_DE.get(t.mode, t.mode), t.value_raw),
+            )
+
+        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
+        edit_frm.pack(fill=tk.X)
+
+        v_code = tk.StringVar()
+        v_label = tk.StringVar()
+        v_mode_de = tk.StringVar(value=MODE_TO_DE["pct"])
+        v_raw = tk.StringVar()
+
+        ttk.Entry(edit_frm, textvariable=v_code, width=14).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_label, width=24).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Combobox(
+            edit_frm,
+            textvariable=v_mode_de,
+            values=list(MODE_TO_DE.values()),
+            state="readonly",
+            width=16,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_raw, width=10).pack(side=tk.LEFT, padx=(0, 8))
+
+        def on_sel(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            v_code.set(vals[0])
+            v_label.set(vals[1])
+            v_mode_de.set(vals[2])
+            v_raw.set(vals[3])
+
+        tree.bind("<<TreeviewSelect>>", on_sel)
+
+        def save_tier() -> None:
+            code = v_code.get().strip().upper()
+            if not code:
+                return
+            label = v_label.get().strip() or code
+            mode = DE_TO_MODE.get(v_mode_de.get(), "inherit")
+            raw = v_raw.get().strip()
+            conn = self._open_db(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
+                        VALUES(?, ?, ?, ?, 50)
+                        ON CONFLICT(code) DO UPDATE SET
+                            label=excluded.label,
+                            mode=excluded.mode,
+                            value_raw=excluded.value_raw
+                        """,
+                        (code, label, mode, raw),
+                    )
+            finally:
+                conn.close()
+            self._load_tiers()
+            dlg.destroy()
+            self._recalc_preview()
+
+        ttk.Button(edit_frm, text="Speichern", command=save_tier).pack(side=tk.RIGHT)
+        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
 
     def _open_customer_prices_dialog(self) -> None:
         row = self._selected_row()
@@ -301,15 +520,17 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg.title(f"Bestandspreise (1–40+) – {row.firma or row.extern_key}")
         dlg.transient(self)
         dlg.grab_set()
-        dlg.geometry("820x460")
+        dlg.geometry("860x440")
+        dlg.minsize(760, 360)
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
         frm.columnconfigure(0, weight=1)
-        frm.rowconfigure(1, weight=1)
+        frm.rowconfigure(2, weight=1)
 
         top = ttk.Frame(frm)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
         ttk.Label(top, text="Bezeichnung:").pack(side=tk.LEFT)
         v_lbl = tk.StringVar(value="Position")
         ttk.Entry(top, textvariable=v_lbl, width=18).pack(side=tk.LEFT, padx=(4, 8))
@@ -319,29 +540,36 @@ class PriceRecalcDialog(tk.Toplevel):
         ttk.Entry(top, textvariable=v_price, width=10).pack(side=tk.LEFT, padx=(4, 8))
 
         ttk.Label(top, text="Modus:").pack(side=tk.LEFT)
-        v_mode = tk.StringVar(value="inherit")
-        ttk.Combobox(top, textvariable=v_mode, values=["inherit", "pct", "ratio"], state="readonly", width=9).pack(
-            side=tk.LEFT, padx=(4, 8)
-        )
+        v_mode_de = tk.StringVar(value=MODE_TO_DE["inherit"])
+        ttk.Combobox(
+            top,
+            textvariable=v_mode_de,
+            values=list(MODE_TO_DE.values()),
+            state="readonly",
+            width=16,
+        ).pack(side=tk.LEFT, padx=(4, 8))
 
         ttk.Label(top, text="% / Bruch:").pack(side=tk.LEFT)
         v_raw = tk.StringVar(value="")
-        ttk.Entry(top, textvariable=v_raw, width=10).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Entry(top, textvariable=v_raw, width=10).pack(side=tk.LEFT, padx=(4, 0))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=1, column=0, sticky="ew", pady=(0, 8))
 
         cols = ("idx", "label", "base", "mode", "raw", "eff", "new")
-        tree = ttk.Treeview(frm, columns=cols, show="headings", height=12)
+        tree = ttk.Treeview(frm, columns=cols, show="headings", height=8)
         for c, h, w in (
             ("idx", "#", 45),
             ("label", "Bezeichnung", 190),
             ("base", "Basis (€)", 95),
-            ("mode", "Modus", 90),
+            ("mode", "Modus", 125),
             ("raw", "% / Bruch", 95),
             ("eff", "Eff. %", 90),
             ("new", "Neu (€)", 95),
         ):
             tree.heading(c, text=h)
             tree.column(c, width=w, anchor=tk.E if c in ("base", "eff", "new") else tk.W)
-        tree.grid(row=1, column=0, sticky="nsew")
+        tree.grid(row=2, column=0, sticky="nsew")
 
         def refresh_tree() -> None:
             tree.delete(*tree.get_children())
@@ -350,14 +578,37 @@ class PriceRecalcDialog(tk.Toplevel):
                 neu = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
                 )
+                mode_label = MODE_TO_DE.get(it.override_mode, it.override_mode)
                 tree.insert(
                     "",
                     tk.END,
                     iid=str(i - 1),
-                    values=(i, it.position_label, f"{it.base_price:.2f}", it.override_mode, it.override_raw, f"{eff:.2f}%", f"{neu:.2f}"),
+                    values=(
+                        i,
+                        it.position_label,
+                        f"{it.base_price:.2f}",
+                        mode_label,
+                        it.override_raw,
+                        f"{eff:.2f}%",
+                        f"{neu:.2f}",
+                    ),
                 )
 
+        def on_select(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            it = items[int(sel[0])]
+            v_lbl.set(it.position_label)
+            v_price.set(f"{it.base_price:.2f}")
+            v_mode_de.set(MODE_TO_DE.get(it.override_mode, MODE_TO_DE["inherit"]))
+            v_raw.set(it.override_raw)
+
+        tree.bind("<<TreeviewSelect>>", on_select)
         refresh_tree()
+
+        def current_mode_code() -> str:
+            return DE_TO_MODE.get(v_mode_de.get(), "inherit")
 
         def add_pos() -> None:
             items.append(
@@ -366,7 +617,7 @@ class PriceRecalcDialog(tk.Toplevel):
                     kunde_id=row.kunde_id,
                     position_label=v_lbl.get().strip() or f"Position {len(items) + 1}",
                     base_price=to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
-                    override_mode=v_mode.get(),
+                    override_mode=current_mode_code(),
                     override_raw=v_raw.get().strip(),
                     sort_order=(len(items) + 1) * 10,
                 )
@@ -380,7 +631,7 @@ class PriceRecalcDialog(tk.Toplevel):
             it = items[int(sel[0])]
             it.position_label = v_lbl.get().strip() or it.position_label
             it.base_price = to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            it.override_mode = v_mode.get()
+            it.override_mode = current_mode_code()
             it.override_raw = v_raw.get().strip()
             refresh_tree()
 
@@ -398,208 +649,135 @@ class PriceRecalcDialog(tk.Toplevel):
             if self.on_completed:
                 self.on_completed()
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         ttk.Button(btns, text="+ Hinzufügen", command=add_pos).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(btns, text="Aktualisieren", command=update_pos).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(btns, text="- Entfernen", command=del_pos).pack(side=tk.LEFT)
         ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(btns, text="Speichern", command=save_all).pack(side=tk.RIGHT)
 
-    def _open_global_override_dialog(self) -> None:
-        dlg = tk.Toplevel(self)
-        dlg.title("Alle Kundenpreise – % / Quote setzen")
-        dlg.transient(self)
-        dlg.grab_set()
-        dlg.geometry("420x190")
+    def _run_four_phase(self) -> None:
+        selected = [r for r in self.rows_data if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get()]
+        if not selected:
+            messagebox.showinfo("Hinweis", "Bitte mindestens einen Kunden auf „Ja“ setzen.", parent=self)
+            return
 
-        frm = ttk.Frame(dlg, padding=12)
+        # Phase 1: Admin-Guard (TTMMJJ)
+        from datetime import datetime
+
+        expected_pin = datetime.now().strftime("%d%m%y")
+        pin_dlg = tk.Toplevel(self)
+        pin_dlg.title("Admin-Guard (TTMMJJ)")
+        pin_dlg.transient(self)
+        pin_dlg.grab_set()
+        pin_dlg.resizable(False, False)
+
+        frm = ttk.Frame(pin_dlg, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
-        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text="Bitte Tages-PIN (TTMMJJ) eingeben:").pack(anchor=tk.W, pady=(0, 6))
+        v_pin = tk.StringVar()
+        ent = ttk.Entry(frm, textvariable=v_pin, show="*", width=16)
+        ent.pack(anchor=tk.W, pady=(0, 10))
+        ent.focus_set()
 
-        v_mode = tk.StringVar(value="ratio")
-        v_raw = tk.StringVar(value="2/6")
+        approved = {"ok": False}
 
-        ttk.Label(frm, text="Modus:").grid(row=0, column=0, sticky=tk.W, pady=6)
-        ttk.Combobox(
-            frm,
-            textvariable=v_mode,
-            values=["inherit", "pct", "ratio"],
-            state="readonly",
-        ).grid(row=0, column=1, sticky=tk.EW, pady=6)
+        def check_pin() -> None:
+            if v_pin.get().strip() == expected_pin:
+                approved["ok"] = True
+                pin_dlg.destroy()
+            else:
+                messagebox.showerror("Falscher PIN", "Die TTMMJJ-PIN stimmt nicht.", parent=pin_dlg)
 
-        ttk.Label(frm, text="Wert (% oder z. B. 2/6):").grid(row=1, column=0, sticky=tk.W, pady=6)
-        ttk.Entry(frm, textvariable=v_raw).grid(row=1, column=1, sticky=tk.EW, pady=6)
+        ttk.Button(frm, text="Bestätigen", command=check_pin).pack(side=tk.RIGHT)
+        ttk.Button(frm, text="Abbrechen", command=pin_dlg.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+        ent.bind("<Return>", lambda _e: check_pin())
+        pin_dlg.wait_window()
 
-        def apply_global() -> None:
-            try:
-                cnt = apply_global_price_override(self.db_path, v_mode.get(), v_raw.get())
-            except Exception as exc:
-                messagebox.showwarning("Ungültiger Wert", str(exc), parent=dlg)
-                return
-            dlg.destroy()
-            self._recalc_preview()
-            messagebox.showinfo("Übernommen", f"{cnt} Preispositionen aktualisiert.", parent=self)
-
-        btns = ttk.Frame(frm)
-        btns.grid(row=2, column=0, columnspan=2, sticky="e", pady=(12, 0))
-        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="Anwenden", command=apply_global).pack(side=tk.RIGHT)
-
-    def _open_compass_editor(self) -> None:
-        dlg = tk.Toplevel(self)
-        dlg.title("Kundenqualitäts-Kompass (+ / - & Modus)")
-        dlg.transient(self)
-        dlg.grab_set()
-        dlg.geometry("760x360")
-
-        frm = ttk.Frame(dlg, padding=10)
-        frm.pack(fill=tk.BOTH, expand=True)
-
-        lb = tk.Listbox(frm, height=10)
-        lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
-
-        def refresh_lb() -> None:
-            lb.delete(0, tk.END)
-            for t in self.tiers:
-                lb.insert(tk.END, f"{t.code} | {t.label} | {t.mode} | {t.value_pct}%")
-
-        refresh_lb()
-
-        side = ttk.Frame(frm)
-        side.pack(side=tk.RIGHT, fill=tk.Y)
-
-        v_code = tk.StringVar()
-        v_label = tk.StringVar()
-        v_mode = tk.StringVar(value="pct")
-        v_val = tk.StringVar(value="0")
-        v_cap = tk.StringVar(value="")
-
-        for lbl, var in (
-            ("Code:", v_code),
-            ("Bezeichnung:", v_label),
-            ("Wert (% oder 2/6):", v_val),
-            ("Deckel % (optional):", v_cap),
-        ):
-            ttk.Label(side, text=lbl).pack(anchor=tk.W)
-            ttk.Entry(side, textvariable=var, width=26).pack(fill=tk.X, pady=(0, 4))
-
-        ttk.Label(side, text="Modus:").pack(anchor=tk.W)
-        ttk.Combobox(side, textvariable=v_mode, values=["pct", "ratio"], state="readonly", width=23).pack(
-            fill=tk.X, pady=(0, 8)
-        )
-
-        def add_or_save() -> None:
-            code = v_code.get().strip().upper().replace(" ", "_")
-            label = v_label.get().strip() or code
-            if not code:
-                return
-            try:
-                mode, pct_val, num, den = parse_mode_value(v_mode.get(), v_val.get())
-                cap_dec = to_decimal(v_cap.get().strip()) if v_cap.get().strip() else None
-            except Exception as exc:
-                messagebox.showwarning("Eingabe prüfen", str(exc), parent=dlg)
-                return
-            upsert_quality_tier(
-                self.db_path,
-                QualityTier(code=code, label=label, mode=mode, value_pct=pct_val, ratio_num=num, ratio_den=den, cap_pct=cap_dec),
-            )
-            self.tiers = load_quality_tiers(self.db_path)
-            refresh_lb()
-            self._recalc_preview()
-
-        def remove_selected() -> None:
-            sel = lb.curselection()
-            if not sel:
-                return
-            t = self.tiers[sel[0]]
-            ok, msg = delete_quality_tier(self.db_path, t.code)
-            if not ok:
-                messagebox.showwarning("Löschen nicht möglich", msg, parent=dlg)
-                return
-            self.tiers = load_quality_tiers(self.db_path)
-            refresh_lb()
-            self._recalc_preview()
-
-        btn_row = ttk.Frame(side)
-        btn_row.pack(fill=tk.X)
-        ttk.Button(btn_row, text="+ Speichern", command=add_or_save).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(btn_row, text="- Löschen", command=remove_selected).pack(side=tk.LEFT)
-
-    def _restore_csv(self) -> None:
-        if not confirm_admin_date_guard(self, "Minimal-CSV Restore auf data.db"):
+        if not approved["ok"]:
             return
-        backup_dir = Path(os.environ.get("TEMP") or Path.home()) / "DokuDings" / "precalc_backup"
-        p = filedialog.askopenfilename(
-            parent=self,
-            title="Minimal-CSV-Backup wählen",
-            initialdir=str(backup_dir if backup_dir.exists() else self.db_path.parent),
-            filetypes=[("CSV-Backup", "*.csv"), ("Alle Dateien", "*.*")],
-        )
-        if not p:
-            return
-        count = restore_from_minimal_csv(self.db_path, Path(p))
-        self._recalc_preview()
-        if self.on_completed:
-            self.on_completed()
-        messagebox.showinfo("Restore fertig", f"{count} Kunden wiederhergestellt.", parent=self)
 
-    def _start_four_phase_run(self) -> None:
-        if self._running:
-            return
-        approved = [r for r in self.preview_rows if r.pass_through]
-        if not approved:
-            messagebox.showwarning("Keine Freigabe", "Kein Kunde auf „Ja“ gestellt.", parent=self)
-            return
-        if not messagebox.askyesno(
-            "Warnung vor Neuberechnung",
-            f"Wirklich {len(approved)} freigegebene Kunden neu berechnen und buchen?\n"
-            "Vorher wird ein Minimal-CSV-Backup angelegt.",
-            parent=self,
-        ):
-            return
-        if not confirm_admin_date_guard(self, f"4-Phasen-Neuberechnung ({len(approved)} Kunden)"):
-            return
+        # Phase 2: Minimal-CSV-Backup
+        import csv
+        import os
+
+        backup_dir = Path(os.environ.get("TEMP", ".")) / "DokuDings" / "precalc_backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_file = backup_dir / f"precalc_min_{stamp}.csv"
 
         try:
-            target_year = int(self.v_year.get().strip())
-        except ValueError:
-            messagebox.showwarning("Zieljahr prüfen", "Bitte ein gültiges Jahr eingeben.", parent=self)
+            with backup_file.open("w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f, delimiter=";")
+                writer.writerow(["kunde_id", "alter_preis", "neuer_preis", "differenz", "qualitaet_code"])
+                for r in selected:
+                    writer.writerow([r.kunde_id, f"{r.alter_preis:.2f}", f"{r.neuer_preis:.2f}", f"{r.differenz:.2f}", r.tier_code])
+        except Exception as exc:
+            messagebox.showerror("Backup fehlgeschlagen", f"Konnte Backup nicht schreiben:\n{exc}", parent=self)
             return
+
+        # Phase 3 & 4: Buchen + Historie
+        try:
+            jahr = int(self.v_year.get().strip())
+        except ValueError:
+            jahr = datetime.now().year + 1
+
         tariff = to_decimal(self.v_tariff.get(), "0")
-        rows_snapshot = list(self.preview_rows)
+        tiers = self._tiers_map()
 
-        self._running = True
-        self.btn_exec.configure(state=tk.DISABLED)
-        self.progress.configure(value=0)
+        conn = self._open_db(read_only=False)
+        try:
+            with conn:
+                for r in selected:
+                    tier = tiers.get(r.tier_code) or QualityTier(code=r.tier_code, label=r.tier_code)
+                    items = load_customer_prices(self.db_path, r.kunde_id)
+                    if items:
+                        eff = compute_item_effective_pct(items[0], tier, tariff)
+                    else:
+                        dummy = CustomerPriceItem(
+                            id=None,
+                            kunde_id=r.kunde_id,
+                            position_label="Basis",
+                            base_price=r.alter_preis,
+                            override_mode="inherit",
+                            override_raw="",
+                            sort_order=10,
+                        )
+                        eff = compute_item_effective_pct(dummy, tier, tariff)
 
-        def worker() -> None:
-            try:
-                def on_phase(phase: int, txt: str) -> None:
-                    self.after(0, lambda p=phase, t=txt: (self.progress.configure(value=p), self.v_status.set(t)))
-
-                backup_csv, updated = execute_four_phase_precalc(
-                    self.db_path, target_year, tariff, rows_snapshot, on_phase=on_phase
-                )
-
-                def finish() -> None:
-                    self._running = False
-                    self.btn_exec.configure(state=tk.NORMAL)
-                    self._recalc_preview()
-                    if self.on_completed:
-                        self.on_completed()
-                    messagebox.showinfo(
-                        "DONE",
-                        f"4/4 abgeschlossen: {updated} Kunden aktualisiert.\nBackup: {backup_csv}",
-                        parent=self,
+                    conn.execute(
+                        """
+                        UPDATE kunden
+                        SET alter_preis=?, neuer_preis=?, differenz=?, qualitaet_code=?
+                        WHERE id=?
+                        """,
+                        (float(r.alter_preis), float(r.neuer_preis), float(r.differenz), r.tier_code, r.kunde_id),
                     )
+                    conn.execute(
+                        """
+                        INSERT INTO preis_historie(kunde_id, jahr, klasse_code, basis_preis, neuer_preis, prozent_angewendet, quelle)
+                        VALUES(?,?,?,?,?,?,?)
+                        """,
+                        (
+                            r.kunde_id,
+                            jahr,
+                            r.klasse_code,
+                            float(r.alter_preis),
+                            float(r.neuer_preis),
+                            float(eff),
+                            "precalc_4phase",
+                        ),
+                    )
+        except Exception as exc:
+            messagebox.showerror("Schreibfehler", f"Konnte nicht in die Datenbank schreiben:\n{exc}", parent=self)
+            return
+        finally:
+            conn.close()
 
-                self.after(0, finish)
-            except Exception as exc:
-                def fail(err: str = str(exc)) -> None:
-                    self._running = False
-                    self.btn_exec.configure(state=tk.NORMAL)
-                    messagebox.showerror("Fehler im 4-Phasen-Lauf", err, parent=self)
-                self.after(0, fail)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self.status_var.set(f"4/4 abgeschlossen · Backup: {backup_file.name}")
+        if self.on_completed:
+            self.on_completed()
+        messagebox.showinfo(
+            "Abgeschlossen",
+            f"{len(selected)} Kunde(n) für {jahr} gebucht.\nBackup: {backup_file}",
+            parent=self,
+        )
