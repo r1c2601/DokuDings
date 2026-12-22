@@ -2998,6 +2998,22 @@ class DokuDingsApp(tk.Tk):
         )
         messagebox.showinfo("DokuDings – Kurzinfo", info, parent=self)
 
+    def _resolve_viewer_label(self) -> str:
+        ok, info = get_pdf_print_association()
+        if not ok or not info:
+            return "Standard-Betrachter"
+        prog_id = info.split("(", 1)[0].strip()
+        lower = prog_id.lower()
+        if "pdf24" in lower:
+            return "PDF24"
+        if "edge" in lower or "msedge" in lower:
+            return "Microsoft Edge"
+        if "chrome" in lower:
+            return "Browser (Chrome)"
+        if "acrobat" in lower or "reader" in lower:
+            return "Adobe Acrobat"
+        return prog_id or "Standard-Betrachter"
+
     def _build_base_and_sample_job(self) -> tuple[str, dict[str, str], str, int, bool] | None:
         logo_height_pt = self._get_logo_height_pt()
         prof = self._get_active_profile_data()
@@ -3074,6 +3090,7 @@ class DokuDingsApp(tk.Tk):
         else:
             sample_label, sample_data, _mail_to, count, is_serie = sample_info
 
+        viewer_label = self._resolve_viewer_label()
         logo = self._resolve_active_logo_path()
         sig = self._resolve_signature_path() if self.v_sign_enabled.get() else None
         sig_label = sig.name if sig else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
@@ -3095,6 +3112,7 @@ class DokuDingsApp(tk.Tk):
             f"Empfänger gesamt: {count}\n"
             f"Muster-Ziel: {sample_label}\n"
             f"Betreff: {betreff}\n"
+            f"Betrachter (variabel): {viewer_label}\n"
             f"Als PDF speichern: {'ja' if self.v_out_pdf.get() else 'nein'}\n"
             f"Druck im Anschluss: {'ja' if self.v_out_print.get() else 'nein'} (Blockgröße {PRINT_BATCH_SIZE})\n"
             f"Drucker: {printer_lbl}\n"
@@ -3106,9 +3124,27 @@ class DokuDingsApp(tk.Tk):
         )
         ttk.Label(frm, text=summary, justify=tk.LEFT).grid(row=0, column=0, sticky="w")
 
-        preview_state: dict[str, Path | None] = {"pdf": None}
-        lbl_pdf = ttk.Label(frm, text="Muster-PDF: noch nicht erzeugt", foreground="#486581", wraplength=600)
+        preview_state: dict[str, Any] = {"pdf": None, "opened": False}
+        lbl_pdf = ttk.Label(
+            frm,
+            text=f"Muster-PDF: noch nicht erzeugt (Startlauf wird nach Öffnen in {viewer_label} freigegeben)",
+            foreground="#486581",
+            wraplength=600,
+        )
         lbl_pdf.grid(row=1, column=0, sticky="w", pady=(12, 0))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, sticky="ew", pady=(18, 0))
+
+        btn_start_run = self._make_btn(
+            btns,
+            "Serienlauf starten",
+            lambda: (dlg.destroy(), self._run_generation()),
+            palette="primary",
+            width=165,
+            height=32,
+            state=tk.DISABLED,
+        )
 
         def generate_and_open_preview() -> None:
             if sample_info is None:
@@ -3149,17 +3185,24 @@ class DokuDingsApp(tk.Tk):
                     raise FileNotFoundError(f"Muster-PDF wurde nicht erstellt: {out_pdf}")
 
                 preview_state["pdf"] = out_pdf
-                lbl_pdf.configure(
-                    text=f"Muster-PDF bereit: {out_pdf} (falls im Hintergrund, Taskleiste/Browser prüfen)",
-                    foreground="#166534",
-                )
                 write_log("INFO", f"Muster-Vorschau erzeugt: {out_pdf}")
 
                 if os.name == "nt" and hasattr(os, "startfile"):
                     os.startfile(str(out_pdf))
+                    preview_state["opened"] = True
+                    btn_start_run.configure(state=tk.NORMAL)
+                    lbl_pdf.configure(
+                        text=f"Geöffnet in {viewer_label}: {out_pdf.name} – Serienlauf jetzt freigegeben.",
+                        foreground="#166534",
+                    )
                 else:
+                    preview_state["opened"] = True
+                    btn_start_run.configure(state=tk.NORMAL)
+                    lbl_pdf.configure(text=f"Muster-PDF bereit: {out_pdf}", foreground="#166534")
                     messagebox.showinfo("Vorschau erzeugt", f"Datei abgelegt unter:\n{out_pdf}", parent=dlg)
             except Exception as exc:
+                preview_state["opened"] = False
+                btn_start_run.configure(state=tk.DISABLED)
                 lbl_pdf.configure(text=f"Fehler bei Muster-PDF: {exc}", foreground="#991b1b")
                 write_log("ERROR", f"Muster-Vorschau fehlgeschlagen: {exc}")
                 messagebox.showerror("Vorschau-Fehler", str(exc), parent=dlg)
@@ -3177,27 +3220,18 @@ class DokuDingsApp(tk.Tk):
                 except OSError as exc:
                     messagebox.showinfo(
                         "Datei noch in Benutzung",
-                        f"Die Vorschau wird gerade vom Browser/Viewer gesperrt und später per 24h-Cleanup entfernt.\n({exc})",
+                        f"Die Vorschau wird gerade vom Betrachter gesperrt und später per 24h-Cleanup entfernt.\n({exc})",
                         parent=dlg,
                     )
             dlg.destroy()
 
-        def start_run_from_preview() -> None:
-            dlg.destroy()
-            self._run_generation()
-
-        btns = ttk.Frame(frm)
-        btns.grid(row=2, column=0, sticky="ew", pady=(18, 0))
         self._make_btn(
-            btns, "Muster-PDF im Browser", generate_and_open_preview, palette="blue", width=185, height=32
+            btns, "Muster-PDF öffnen", generate_and_open_preview, palette="blue", width=165, height=32
         ).pack(side="left")
         self._make_btn(btns, "Verwerfen", discard_preview, palette="red", width=110, height=32).pack(
             side="right", padx=(6, 0)
         )
-        run_state = tk.NORMAL if (self.v_out_pdf.get() or self.v_out_print.get() or self.v_out_mail.get()) else tk.DISABLED
-        self._make_btn(
-            btns, "Serienlauf starten", start_run_from_preview, palette="primary", width=165, height=32, state=run_state
-        ).pack(side="right")
+        btn_start_run.pack(side="right")
 
     def _browse_dir_into(self, var: tk.StringVar) -> None:
         d = filedialog.askdirectory(parent=self, initialdir=var.get() or str(Path.home()))
