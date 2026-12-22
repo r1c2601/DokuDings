@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import sqlite3
 import tkinter as tk
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Callable, Optional
@@ -28,6 +29,56 @@ MODE_TO_DE = {
     "ratio": "Anteil / Bruch",
 }
 DE_TO_MODE = {v: k for k, v in MODE_TO_DE.items()}
+
+AMPEL_STYLES = {
+    "green": {"bg": "#15803d", "active": "#166534", "fg": "#ffffff"},
+    "yellow": {"bg": "#b45309", "active": "#92400e", "fg": "#ffffff"},
+    "red": {"bg": "#b91c1c", "active": "#991b1b", "fg": "#ffffff"},
+}
+
+
+class _HoverTooltip:
+    def __init__(self, widget: tk.Misc) -> None:
+        self.widget = widget
+        self.tip: Optional[tk.Toplevel] = None
+        self.text = ""
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+
+    def set_text(self, text: str) -> None:
+        self.text = text
+        if self.tip is not None:
+            for child in self.tip.winfo_children():
+                if isinstance(child, tk.Label):
+                    child.configure(text=text)
+
+    def _show(self, _event: tk.Event) -> None:
+        if not self.text or self.tip is not None:
+            return
+        x = self.widget.winfo_rootx()
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        tip = tk.Toplevel(self.widget)
+        tip.wm_overrideredirect(True)
+        tip.wm_geometry(f"+{x}+{y}")
+        lbl = tk.Label(
+            tip,
+            text=self.text,
+            background="#1f2937",
+            foreground="#f9fafb",
+            relief=tk.SOLID,
+            borderwidth=1,
+            padx=8,
+            pady=5,
+            justify=tk.LEFT,
+            font=("Segoe UI", 9),
+        )
+        lbl.pack()
+        self.tip = tip
+
+    def _hide(self, _event: tk.Event) -> None:
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
 
 
 class _CustomerPreviewRow:
@@ -77,6 +128,8 @@ class PriceRecalcDialog(tk.Toplevel):
         self.rows_data: list[_CustomerPreviewRow] = []
         self.pass_vars: dict[int, tk.BooleanVar] = {}
         self.tiers_cache: list[QualityTier] = []
+        self._start_state = "yellow"
+        self._start_reason = "Noch nicht geprüft."
 
         self._build_ui()
         self.update_idletasks()
@@ -88,6 +141,7 @@ class PriceRecalcDialog(tk.Toplevel):
             self._recalc_preview()
         except Exception as exc:
             self.status_var.set(f"Fehler beim Initialisieren: {exc}")
+            self._refresh_start_ampel()
             messagebox.showerror(
                 "Fehler beim Öffnen",
                 f"Neuberechnung konnte nicht vollständig geladen werden:\n{exc}",
@@ -121,6 +175,23 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
                     """
                 )
+                tier_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
+                }
+                if "mode" not in tier_cols:
+                    conn.execute(
+                        "ALTER TABLE qualitaets_stufen ADD COLUMN mode TEXT NOT NULL DEFAULT 'inherit'"
+                    )
+                if "value_raw" not in tier_cols:
+                    conn.execute(
+                        "ALTER TABLE qualitaets_stufen ADD COLUMN value_raw TEXT NOT NULL DEFAULT ''"
+                    )
+                if "sort_order" not in tier_cols:
+                    conn.execute(
+                        "ALTER TABLE qualitaets_stufen ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+                    )
+
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS kunden_preise (
@@ -134,11 +205,11 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
                     """
                 )
-                cols = {
+                kunden_cols = {
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(kunden)").fetchall()
                 }
-                if "qualitaet_code" not in cols:
+                if "qualitaet_code" not in kunden_cols:
                     conn.execute(
                         "ALTER TABLE kunden ADD COLUMN qualitaet_code TEXT DEFAULT 'PREMIUM'"
                     )
@@ -164,7 +235,7 @@ class PriceRecalcDialog(tk.Toplevel):
         banner.pack(fill=tk.X)
         tk.Label(
             banner,
-            text="ACHTUNG: Neuberechnung & Buchung – bitte vor dem 4-Phasen-Lauf Vorschau und Backup prüfen.",
+            text="ACHTUNG: Neuberechnung & Buchung – bitte vor dem Lauf Vorschau und Backup prüfen.",
             bg=BANNER_BG,
             fg=BANNER_FG,
             font=("Segoe UI", 10, "bold"),
@@ -182,22 +253,39 @@ class PriceRecalcDialog(tk.Toplevel):
         self.v_tariff = tk.StringVar(value="5.0")
         ttk.Entry(ctrl, textvariable=self.v_tariff, width=8).pack(side=tk.LEFT, padx=(4, 12))
 
-        ttk.Button(ctrl, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=2)
-        ttk.Button(ctrl, text="Kompass…", command=self._open_compass_dialog).pack(side=tk.LEFT, padx=2)
-        ttk.Button(ctrl, text="Preise / % Kunde…", command=self._open_customer_prices_dialog).pack(
-            side=tk.LEFT, padx=2
-        )
+        self.v_year.trace_add("write", lambda *_a: self._refresh_start_ampel())
+        self.v_tariff.trace_add("write", lambda *_a: self._refresh_start_ampel())
 
-        ttk.Button(ctrl, text="Alle Ja", command=lambda: self._set_all_pass(True)).pack(
-            side=tk.LEFT, padx=(12, 2)
-        )
-        ttk.Button(ctrl, text="Alle Nein", command=lambda: self._set_all_pass(False)).pack(
-            side=tk.LEFT, padx=2
-        )
+        ttk.Button(ctrl, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=(0, 6))
 
-        ttk.Button(ctrl, text="4-Phasen-Lauf starten", command=self._run_four_phase).pack(
-            side=tk.RIGHT, padx=(8, 0)
+        opts_btn = ttk.Menubutton(ctrl, text="Optionen ▾")
+        opts_menu = tk.Menu(opts_btn, tearoff=False)
+        opts_menu.add_command(label="Qualitäts-Kompass…", command=self._open_compass_dialog)
+        opts_menu.add_command(label="Bestandspreise (1–40+)…", command=self._open_customer_prices_dialog)
+        opts_menu.add_separator()
+        opts_menu.add_command(label="Alle auf Ja", command=lambda: self._set_all_pass(True))
+        opts_menu.add_command(label="Alle auf Nein", command=lambda: self._set_all_pass(False))
+        opts_btn["menu"] = opts_menu
+        opts_btn.pack(side=tk.LEFT)
+
+        style = AMPEL_STYLES["yellow"]
+        self.start_btn = tk.Button(
+            ctrl,
+            text="Start",
+            command=self._run_four_phase,
+            bg=style["bg"],
+            activebackground=style["active"],
+            fg=style["fg"],
+            activeforeground=style["fg"],
+            relief=tk.FLAT,
+            padx=16,
+            pady=4,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
         )
+        self.start_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        self.start_tooltip = _HoverTooltip(self.start_btn)
+
         ttk.Button(ctrl, text="Schließen", command=self.destroy).pack(side=tk.RIGHT)
 
         wrap = ttk.Frame(self, padding=(10, 0, 10, 6))
@@ -252,14 +340,75 @@ class PriceRecalcDialog(tk.Toplevel):
             anchor=tk.W
         )
 
+    def _evaluate_start_readiness(self) -> tuple[str, str]:
+        errors: list[str] = []
+        warnings: list[str] = []
+
+        year_raw = self.v_year.get().strip()
+        if not re.fullmatch(r"\d{4}", year_raw):
+            errors.append("Zieljahr muss eine 4-stellige Zahl sein (z. B. 2027).")
+        else:
+            year_val = int(year_raw)
+            current_year = datetime.now().year
+            if year_val < current_year:
+                warnings.append(f"Zieljahr {year_val} liegt in der Vergangenheit.")
+            elif year_val == current_year:
+                warnings.append(f"Zieljahr {year_val} entspricht dem laufenden Jahr.")
+
+        tariff_raw = self.v_tariff.get().strip().replace(",", ".")
+        if not re.fullmatch(r"[+-]?\d+(\.\d+)?", tariff_raw):
+            errors.append("Tarif (%) enthält ungültige Zeichen.")
+        else:
+            try:
+                tariff_val = Decimal(tariff_raw)
+                if tariff_val < Decimal("-100") or tariff_val > Decimal("500"):
+                    errors.append("Tarif (%) liegt außerhalb des erlaubten Bereichs (-100 bis 500).")
+                elif tariff_val == Decimal("0"):
+                    warnings.append("Tarif (%) steht auf 0.0 (keine Tarifänderung).")
+            except InvalidOperation:
+                errors.append("Tarif (%) ist keine gültige Zahl.")
+
+        if not self.rows_data:
+            errors.append("Keine Kundendaten geladen.")
+        else:
+            selected_count = sum(
+                1 for r in self.rows_data if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get()
+            )
+            if selected_count == 0:
+                warnings.append("Kein Kunde auf „Weiterreichen: Ja“ gesetzt.")
+
+        if errors:
+            return "red", "Blockiert (Rot):\n• " + "\n• ".join(errors)
+        if warnings:
+            return "yellow", "Hinweis (Gelb – Start möglich):\n• " + "\n• ".join(warnings)
+        return "green", "Bereit (Grün): Alle Angaben sind gültig und vollständig."
+
+    def _refresh_start_ampel(self) -> None:
+        state, reason = self._evaluate_start_readiness()
+        self._start_state = state
+        self._start_reason = reason
+        style = AMPEL_STYLES.get(state, AMPEL_STYLES["yellow"])
+        self.start_btn.configure(
+            bg=style["bg"],
+            activebackground=style["active"],
+            fg=style["fg"],
+            activeforeground=style["fg"],
+        )
+        self.start_tooltip.set_text(reason)
+
     def _tiers_map(self) -> dict[str, QualityTier]:
         return {t.code: t for t in self.tiers_cache}
 
     def _load_tiers(self) -> None:
         conn = self._open_db(read_only=True)
         try:
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
+            }
+            order_expr = "sort_order, code" if "sort_order" in cols else "code"
             rows = conn.execute(
-                "SELECT code, label, mode, value_raw, sort_order FROM qualitaets_stufen ORDER BY sort_order, code"
+                f"SELECT code, label, mode, value_raw, sort_order FROM qualitaets_stufen ORDER BY {order_expr}"
             ).fetchall()
             self.tiers_cache = [
                 QualityTier(
@@ -322,6 +471,7 @@ class PriceRecalcDialog(tk.Toplevel):
         for var in self.pass_vars.values():
             var.set(enabled)
         self._render_tree()
+        self._refresh_start_ampel()
 
     def _recalc_preview(self) -> None:
         tariff = to_decimal(self.v_tariff.get(), "0")
@@ -362,6 +512,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 enabled_count += 1
 
         self._render_tree()
+        self._refresh_start_ampel()
         self.status_var.set(f"Vorschau: {len(self.rows_data)} Kunden · Freigegeben: {enabled_count}")
 
     def _render_tree(self) -> None:
@@ -399,6 +550,7 @@ class PriceRecalcDialog(tk.Toplevel):
             var = self.pass_vars[row.kunde_id]
             var.set(not var.get())
             self._render_tree()
+            self._refresh_start_ampel()
             return
         if col == "#6" and self.tiers_cache:
             codes = [t.code for t in self.tiers_cache]
@@ -679,6 +831,11 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg.grab_set()
 
     def _run_four_phase(self) -> None:
+        self._refresh_start_ampel()
+        if self._start_state == "red":
+            messagebox.showerror("Start blockiert", self._start_reason, parent=self)
+            return
+
         selected = [r for r in self.rows_data if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get()]
         if not selected:
             messagebox.showinfo("Hinweis", "Bitte mindestens einen Kunden auf „Ja“ setzen.", parent=self)
@@ -789,6 +946,7 @@ class PriceRecalcDialog(tk.Toplevel):
             conn.close()
 
         self.status_var.set(f"4/4 abgeschlossen · Backup: {backup_file.name}")
+        self._refresh_start_ampel()
         if self.on_completed:
             self.on_completed()
         messagebox.showinfo(
