@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import os
 import re
 import sqlite3
@@ -9,6 +10,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import messagebox, ttk
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 from price_calc_engine import (
@@ -35,6 +37,50 @@ AMPEL_STYLES = {
     "yellow": {"bg": "#b45309", "active": "#92400e", "fg": "#ffffff"},
     "red": {"bg": "#b91c1c", "active": "#991b1b", "fg": "#ffffff"},
 }
+
+
+def _make_quality_tier(
+    code: str,
+    label: str,
+    mode: str = "inherit",
+    value_raw: str = "",
+    sort_order: int = 0,
+):
+    try:
+        params = inspect.signature(QualityTier).parameters
+        kwargs = {}
+        if "code" in params:
+            kwargs["code"] = code
+        if "label" in params:
+            kwargs["label"] = label
+        if "mode" in params:
+            kwargs["mode"] = mode
+        if "value_raw" in params:
+            kwargs["value_raw"] = value_raw
+        elif "raw_value" in params:
+            kwargs["raw_value"] = value_raw
+        elif "wert" in params:
+            kwargs["wert"] = value_raw
+        if "sort_order" in params:
+            kwargs["sort_order"] = sort_order
+        return QualityTier(**kwargs)
+    except Exception:
+        return SimpleNamespace(
+            code=code,
+            label=label,
+            mode=mode,
+            value_raw=value_raw,
+            sort_order=sort_order,
+        )
+
+
+def _tier_value_raw(tier: object) -> str:
+    for attr in ("value_raw", "raw_value", "wert"):
+        if hasattr(tier, attr):
+            val = getattr(tier, attr)
+            if val is not None:
+                return str(val)
+    return ""
 
 
 class _HoverTooltip:
@@ -127,7 +173,7 @@ class PriceRecalcDialog(tk.Toplevel):
 
         self.rows_data: list[_CustomerPreviewRow] = []
         self.pass_vars: dict[int, tk.BooleanVar] = {}
-        self.tiers_cache: list[QualityTier] = []
+        self.tiers_cache: list = []
         self._start_state = "yellow"
         self._start_reason = "Noch nicht geprüft."
 
@@ -396,8 +442,8 @@ class PriceRecalcDialog(tk.Toplevel):
         )
         self.start_tooltip.set_text(reason)
 
-    def _tiers_map(self) -> dict[str, QualityTier]:
-        return {t.code: t for t in self.tiers_cache}
+    def _tiers_map(self) -> dict[str, object]:
+        return {str(getattr(t, "code", "")): t for t in self.tiers_cache}
 
     def _load_tiers(self) -> None:
         conn = self._open_db(read_only=True)
@@ -407,11 +453,15 @@ class PriceRecalcDialog(tk.Toplevel):
                 for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
             }
             order_expr = "sort_order, code" if "sort_order" in cols else "code"
+            raw_col = "value_raw" if "value_raw" in cols else ("raw_value" if "raw_value" in cols else "''")
+            sort_col = "sort_order" if "sort_order" in cols else "0"
+            mode_col = "mode" if "mode" in cols else "'inherit'"
             rows = conn.execute(
-                f"SELECT code, label, mode, value_raw, sort_order FROM qualitaets_stufen ORDER BY {order_expr}"
+                f"SELECT code, label, {mode_col} AS mode, {raw_col} AS value_raw, {sort_col} AS sort_order "
+                f"FROM qualitaets_stufen ORDER BY {order_expr}"
             ).fetchall()
             self.tiers_cache = [
-                QualityTier(
+                _make_quality_tier(
                     code=str(r["code"]),
                     label=str(r["label"]),
                     mode=str(r["mode"] or "inherit"),
@@ -479,7 +529,7 @@ class PriceRecalcDialog(tk.Toplevel):
         enabled_count = 0
 
         for r in self.rows_data:
-            tier = tiers.get(r.tier_code) or QualityTier(code=r.tier_code, label=r.tier_code)
+            tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
             items = load_customer_prices(self.db_path, r.kunde_id)
             if items:
                 alt_sum = Decimal("0")
@@ -519,7 +569,8 @@ class PriceRecalcDialog(tk.Toplevel):
         tiers = self._tiers_map()
         self.tree.delete(*self.tree.get_children())
         for r in self.rows_data:
-            tier_label = tiers[r.tier_code].label if r.tier_code in tiers else r.tier_code
+            tier_obj = tiers.get(r.tier_code)
+            tier_label = getattr(tier_obj, "label", r.tier_code) if tier_obj else r.tier_code
             pass_flag = self.pass_vars.get(r.kunde_id)
             weiter_txt = "Ja" if (pass_flag and pass_flag.get()) else "Nein"
             self.tree.insert(
@@ -553,7 +604,7 @@ class PriceRecalcDialog(tk.Toplevel):
             self._refresh_start_ampel()
             return
         if col == "#6" and self.tiers_cache:
-            codes = [t.code for t in self.tiers_cache]
+            codes = [str(getattr(t, "code", "")) for t in self.tiers_cache]
             idx = codes.index(row.tier_code) if row.tier_code in codes else -1
             next_code = codes[(idx + 1) % len(codes)]
             try:
@@ -595,11 +646,15 @@ class PriceRecalcDialog(tk.Toplevel):
         tree.pack(fill=tk.BOTH, expand=True)
 
         for t in self.tiers_cache:
+            code = str(getattr(t, "code", ""))
+            label = str(getattr(t, "label", code))
+            mode = str(getattr(t, "mode", "inherit"))
+            raw = _tier_value_raw(t)
             tree.insert(
                 "",
                 tk.END,
-                iid=t.code,
-                values=(t.code, t.label, MODE_TO_DE.get(t.mode, t.mode), t.value_raw),
+                iid=code,
+                values=(code, label, MODE_TO_DE.get(mode, mode), raw),
             )
 
         edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
@@ -674,7 +729,7 @@ class PriceRecalcDialog(tk.Toplevel):
             return
 
         tariff = to_decimal(self.v_tariff.get(), "0")
-        tier = self._tiers_map().get(row.tier_code) or QualityTier(code=row.tier_code, label=row.tier_code)
+        tier = self._tiers_map().get(row.tier_code) or _make_quality_tier(code=row.tier_code, label=row.tier_code)
         items = [
             CustomerPriceItem(
                 id=it.id,
@@ -900,7 +955,7 @@ class PriceRecalcDialog(tk.Toplevel):
         try:
             with conn:
                 for r in selected:
-                    tier = tiers.get(r.tier_code) or QualityTier(code=r.tier_code, label=r.tier_code)
+                    tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
                     items = load_customer_prices(self.db_path, r.kunde_id)
                     if items:
                         eff = compute_item_effective_pct(items[0], tier, tariff)
