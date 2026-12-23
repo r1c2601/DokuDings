@@ -18,7 +18,6 @@ from price_calc_engine import (
     QualityTier,
     compute_item_effective_pct,
     load_customer_prices,
-    save_customer_prices,
     to_decimal,
 )
 
@@ -178,7 +177,10 @@ class PriceRecalcDialog(tk.Toplevel):
         self._start_reason = "Noch nicht geprüft."
 
         self._build_ui()
+        self.deiconify()
+        self.lift()
         self.update_idletasks()
+        self.update()
 
         try:
             self._ensure_schema_ready()
@@ -194,7 +196,18 @@ class PriceRecalcDialog(tk.Toplevel):
                 parent=self,
             )
 
-        self.grab_set()
+        self.after(20, self._focus_dialog)
+
+    def _focus_dialog(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            self.lift()
+            self.focus_force()
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.update_idletasks()
 
     def _open_db(self, read_only: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -276,6 +289,31 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
                     """
                 )
+                price_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()
+                }
+                if "position_label" not in price_cols:
+                    conn.execute(
+                        "ALTER TABLE kunden_preise ADD COLUMN position_label TEXT NOT NULL DEFAULT 'Position'"
+                    )
+                if "base_price" not in price_cols:
+                    conn.execute(
+                        "ALTER TABLE kunden_preise ADD COLUMN base_price REAL NOT NULL DEFAULT 0"
+                    )
+                if "override_mode" not in price_cols:
+                    conn.execute(
+                        "ALTER TABLE kunden_preise ADD COLUMN override_mode TEXT NOT NULL DEFAULT 'inherit'"
+                    )
+                if "override_raw" not in price_cols:
+                    conn.execute(
+                        "ALTER TABLE kunden_preise ADD COLUMN override_raw TEXT NOT NULL DEFAULT ''"
+                    )
+                if "sort_order" not in price_cols:
+                    conn.execute(
+                        "ALTER TABLE kunden_preise ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+                    )
+
                 kunden_cols = {
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(kunden)").fetchall()
@@ -299,6 +337,32 @@ class PriceRecalcDialog(tk.Toplevel):
                         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (code, label, desc, mode, raw, pct, r_num, r_den, cap_pct, order),
+                    )
+        finally:
+            conn.close()
+
+    def _save_customer_prices_direct(self, kunde_id: int, items: list[CustomerPriceItem]) -> None:
+        conn = self._open_db(read_only=False)
+        try:
+            with conn:
+                conn.execute("DELETE FROM kunden_preise WHERE kunde_id=?", (kunde_id,))
+                for idx, it in enumerate(items, start=1):
+                    sort_val = int(it.sort_order or idx * 10)
+                    conn.execute(
+                        """
+                        INSERT INTO kunden_preise(
+                            kunde_id, position_label, base_price, override_mode, override_raw, sort_order
+                        )
+                        VALUES(?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            kunde_id,
+                            str(it.position_label or f"Position {idx}"),
+                            float(it.base_price),
+                            str(it.override_mode or "inherit"),
+                            str(it.override_raw or ""),
+                            sort_val,
+                        ),
                     )
         finally:
             conn.close()
@@ -923,7 +987,7 @@ class PriceRecalcDialog(tk.Toplevel):
 
         def save_all() -> None:
             try:
-                save_customer_prices(self.db_path, row.kunde_id, items)
+                self._save_customer_prices_direct(row.kunde_id, items)
                 dlg.destroy()
                 self._recalc_preview()
                 if self.on_completed:
