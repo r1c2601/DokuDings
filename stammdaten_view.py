@@ -104,9 +104,16 @@ class StammdatenView(ttk.Frame):
         self.all_rows: list[dict] = []
         self.filtered_rows: list[dict] = []
         self.write_widgets: list[tk.Widget] = []
+        self._write_menu_items: list[tuple[tk.Menu, int]] = []
 
         self._build_ui()
         self.reload_data()
+
+    def _register_write_menu_item(self, menu: tk.Menu, label: str, command: Callable[[], None]) -> None:
+        menu.add_command(label=label, command=command)
+        idx = menu.index(tk.END)
+        if idx is not None:
+            self._write_menu_items.append((menu, int(idx)))
 
     def _build_ui(self) -> None:
         top = ttk.Frame(self, padding=(6, 6, 6, 4))
@@ -114,57 +121,50 @@ class StammdatenView(ttk.Frame):
 
         ttk.Label(top, text="Suche:").pack(side=tk.LEFT, padx=(0, 4))
         self.search_var = tk.StringVar()
-        ent = ttk.Entry(top, textvariable=self.search_var, width=28)
+        ent = ttk.Entry(top, textvariable=self.search_var, width=24)
         ent.pack(side=tk.LEFT, padx=(0, 6))
         ent.bind("<KeyRelease>", lambda _e: self._apply_filter())
 
-        ttk.Label(top, text="Klasse:").pack(side=tk.LEFT, padx=(6, 4))
+        ttk.Label(top, text="Klasse:").pack(side=tk.LEFT, padx=(4, 4))
         self.klasse_var = tk.StringVar(value="Alle")
         cmb_k = ttk.Combobox(
             top,
             textvariable=self.klasse_var,
             state="readonly",
-            width=8,
+            width=7,
             values=["Alle", "1", "2", "3", "4", "5"],
         )
-        cmb_k.pack(side=tk.LEFT, padx=(0, 6))
+        cmb_k.pack(side=tk.LEFT, padx=(0, 8))
         cmb_k.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
 
-        ttk.Button(top, text="Neu laden", command=self.reload_data).pack(side=tk.LEFT, padx=2)
+        kunden_btn = ttk.Menubutton(top, text="Kunden ▾")
+        kunden_menu = tk.Menu(kunden_btn, tearoff=False)
+        self._register_write_menu_item(kunden_menu, "Neu…", self._add_row)
+        self._register_write_menu_item(kunden_menu, "Bearbeiten…", self._edit_row)
+        kunden_menu.add_command(label="Neu laden", command=self.reload_data)
+        kunden_menu.add_separator()
+        self._register_write_menu_item(kunden_menu, "Löschen…", self._delete_row)
+        kunden_btn["menu"] = kunden_menu
+        kunden_btn.pack(side=tk.LEFT, padx=(0, 4))
 
-        btn_new = ttk.Button(top, text="Neu", command=self._add_row)
-        btn_new.pack(side=tk.LEFT, padx=2)
-        self.write_widgets.append(btn_new)
+        daten_btn = ttk.Menubutton(top, text="Daten ▾")
+        daten_menu = tk.Menu(daten_btn, tearoff=False)
+        self._register_write_menu_item(daten_menu, "Import CSV/Excel…", self._import_file)
+        daten_menu.add_command(label="Export CSV…", command=self._export_csv)
+        daten_menu.add_separator()
+        self._register_write_menu_item(daten_menu, "Daten leeren…", self._clear_all_customer_data)
+        daten_btn["menu"] = daten_menu
+        daten_btn.pack(side=tk.LEFT, padx=(0, 4))
 
-        btn_edit = ttk.Button(top, text="Bearbeiten", command=self._edit_row)
-        btn_edit.pack(side=tk.LEFT, padx=2)
-        self.write_widgets.append(btn_edit)
-
-        btn_del = ttk.Button(top, text="Löschen", command=self._delete_row)
-        btn_del.pack(side=tk.LEFT, padx=2)
-        self.write_widgets.append(btn_del)
-
-        btn_clear = ttk.Button(top, text="Daten leeren…", command=self._clear_all_customer_data)
-        btn_clear.pack(side=tk.LEFT, padx=(2, 8))
-        self.write_widgets.append(btn_clear)
-
-        btn_imp = ttk.Button(top, text="Import CSV/Excel…", command=self._import_file)
-        btn_imp.pack(side=tk.LEFT, padx=2)
-        self.write_widgets.append(btn_imp)
-
-        ttk.Button(top, text="Export CSV…", command=self._export_csv).pack(side=tk.LEFT, padx=2)
-        ttk.Button(top, text="Preis-Klassen", command=self._open_klassen_dialog).pack(side=tk.LEFT, padx=(10, 2))
-
-        btn_grp = ttk.Button(top, text="Gruppen…", command=self._open_groups_dialog)
-        btn_grp.pack(side=tk.LEFT, padx=2)
-
-        btn_hike = ttk.Button(top, text="Jahreserhöhung…", command=self._open_hike_dialog)
-        btn_hike.pack(side=tk.LEFT, padx=2)
-        self.write_widgets.append(btn_hike)
-
-        btn_precalc = ttk.Button(top, text="Neuberechnung…", command=self._open_precalc_dialog)
-        btn_precalc.pack(side=tk.LEFT, padx=2)
-        self.write_widgets.append(btn_precalc)
+        preise_btn = ttk.Menubutton(top, text="Preise ▾")
+        preise_menu = tk.Menu(preise_btn, tearoff=False)
+        preise_menu.add_command(label="Preis-Klassen", command=self._open_klassen_dialog)
+        preise_menu.add_command(label="Gruppen…", command=self._open_groups_dialog)
+        self._register_write_menu_item(preise_menu, "Jahreserhöhung…", self._open_hike_dialog)
+        preise_menu.add_separator()
+        self._register_write_menu_item(preise_menu, "Neuberechnung…", self._open_precalc_dialog)
+        preise_btn["menu"] = preise_menu
+        preise_btn.pack(side=tk.LEFT)
 
         cols = (
             "id",
@@ -241,9 +241,15 @@ class StammdatenView(ttk.Frame):
     def _update_readonly_state(self) -> None:
         db_path = self.get_db_path()
         ro = bool(self.get_read_only()) or (db_path is None)
-        state = tk.DISABLED if ro else tk.NORMAL
+        widget_state = tk.DISABLED if ro else tk.NORMAL
+        menu_state = "disabled" if ro else "normal"
         for w in self.write_widgets:
-            w.configure(state=state)
+            w.configure(state=widget_state)
+        for menu, idx in self._write_menu_items:
+            try:
+                menu.entryconfig(idx, state=menu_state)
+            except tk.TclError:
+                pass
 
     def _ensure_write_allowed(self) -> Optional[Path]:
         db_path = self.get_db_path()
