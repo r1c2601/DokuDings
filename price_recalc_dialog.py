@@ -31,6 +31,9 @@ MODE_TO_DE = {
 }
 DE_TO_MODE = {v: k for k, v in MODE_TO_DE.items()}
 
+BASIS_KUNDENPREIS = "Kundenpreis (Standard)"
+BASIS_POSITIONEN = "Positionssumme (falls vorhanden)"
+
 AMPEL_STYLES = {
     "green": {"bg": "#15803d", "active": "#166534", "fg": "#ffffff"},
     "yellow": {"bg": "#b45309", "active": "#92400e", "fg": "#ffffff"},
@@ -136,10 +139,12 @@ class _CustomerPreviewRow:
         ort: str,
         klasse_code: int,
         tier_code: str,
+        kunden_preis: Decimal,
         alter_preis: Decimal,
         neuer_preis: Decimal,
         differenz: Decimal,
         sendung_aktiv: int,
+        pos_count: int = 0,
     ) -> None:
         self.kunde_id = kunde_id
         self.extern_key = extern_key
@@ -148,10 +153,12 @@ class _CustomerPreviewRow:
         self.ort = ort
         self.klasse_code = klasse_code
         self.tier_code = tier_code
+        self.kunden_preis = kunden_preis
         self.alter_preis = alter_preis
         self.neuer_preis = neuer_preis
         self.differenz = differenz
         self.sendung_aktiv = sendung_aktiv
+        self.pos_count = pos_count
 
 
 class PriceRecalcDialog(tk.Toplevel):
@@ -167,8 +174,8 @@ class PriceRecalcDialog(tk.Toplevel):
 
         self.title("Neuberechnung Preise !!!Achtung!!!")
         self.transient(parent)
-        self.geometry("1040x640")
-        self.minsize(820, 480)
+        self.geometry("1040x650")
+        self.minsize(780, 480)
 
         self.rows_data: list[_CustomerPreviewRow] = []
         self.pass_vars: dict[int, tk.BooleanVar] = {}
@@ -398,34 +405,44 @@ class PriceRecalcDialog(tk.Toplevel):
             conn.close()
 
     def _build_ui(self) -> None:
-        banner = tk.Frame(self, bg=BANNER_BG, padx=12, pady=8)
+        banner = tk.Frame(self, bg=BANNER_BG, padx=12, pady=7)
         banner.pack(fill=tk.X)
         tk.Label(
             banner,
-            text="ACHTUNG: Neuberechnung & Buchung – bitte vor dem Lauf Vorschau und Backup prüfen.",
+            text="ACHTUNG: Neuberechnung & Buchung – Basis prüfen, Vorschau ansehen, dann Start.",
             bg=BANNER_BG,
             fg=BANNER_FG,
             font=("Segoe UI", 10, "bold"),
             anchor="w",
         ).pack(fill=tk.X)
 
-        ctrl = ttk.Frame(self, padding=(10, 8, 10, 6))
-        ctrl.pack(fill=tk.X)
+        # Zeile 1: Parameter & Optionen (kompakt, nie abgeschnitten)
+        row1 = ttk.Frame(self, padding=(10, 8, 10, 4))
+        row1.pack(fill=tk.X)
 
-        ttk.Label(ctrl, text="Zieljahr:").pack(side=tk.LEFT)
+        ttk.Label(row1, text="Zieljahr:").pack(side=tk.LEFT)
         self.v_year = tk.StringVar(value=str(datetime.now().year + 1))
-        ttk.Entry(ctrl, textvariable=self.v_year, width=8).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Entry(row1, textvariable=self.v_year, width=7).pack(side=tk.LEFT, padx=(4, 10))
 
-        ttk.Label(ctrl, text="Tarif (%):").pack(side=tk.LEFT)
+        ttk.Label(row1, text="Tarif (%):").pack(side=tk.LEFT)
         self.v_tariff = tk.StringVar(value="5.0")
-        ttk.Entry(ctrl, textvariable=self.v_tariff, width=8).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Entry(row1, textvariable=self.v_tariff, width=7).pack(side=tk.LEFT, padx=(4, 10))
 
-        self.v_year.trace_add("write", lambda *_a: self._refresh_start_ampel())
-        self.v_tariff.trace_add("write", lambda *_a: self._refresh_start_ampel())
+        ttk.Label(row1, text="Basis:").pack(side=tk.LEFT)
+        self.v_basis = tk.StringVar(value=BASIS_KUNDENPREIS)
+        cmb_basis = ttk.Combobox(
+            row1,
+            textvariable=self.v_basis,
+            values=[BASIS_KUNDENPREIS, BASIS_POSITIONEN],
+            state="readonly",
+            width=28,
+        )
+        cmb_basis.pack(side=tk.LEFT, padx=(4, 10))
+        cmb_basis.bind("<<ComboboxSelected>>", lambda _e: self._recalc_preview())
 
-        ttk.Button(ctrl, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row1, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=(0, 6))
 
-        opts_btn = ttk.Menubutton(ctrl, text="Optionen ▾")
+        opts_btn = ttk.Menubutton(row1, text="Optionen ▾")
         opts_menu = tk.Menu(opts_btn, tearoff=False)
         opts_menu.add_command(label="Qualitäts-Kompass…", command=self._open_compass_dialog)
         opts_menu.add_command(label="Bestandspreise (1–40+)…", command=self._open_customer_prices_dialog)
@@ -435,9 +452,22 @@ class PriceRecalcDialog(tk.Toplevel):
         opts_btn["menu"] = opts_menu
         opts_btn.pack(side=tk.LEFT)
 
+        self.v_year.trace_add("write", lambda *_a: self._refresh_start_ampel())
+        self.v_tariff.trace_add("write", lambda *_a: self._refresh_start_ampel())
+
+        # Zeile 2: Bedienhilfe links, Abschluss-Buttons rechts (immer sichtbar)
+        row2 = ttk.Frame(self, padding=(10, 2, 10, 6))
+        row2.pack(fill=tk.X)
+
+        ttk.Label(
+            row2,
+            text="Tipp: Rechtsklick in Tabelle für Stufe / Weiterreichen · Doppelklick öffnet Weiterreichen.",
+            foreground="#555555",
+        ).pack(side=tk.LEFT)
+
         style = AMPEL_STYLES["yellow"]
         self.start_btn = tk.Button(
-            ctrl,
+            row2,
             text="Start",
             command=self._run_four_phase,
             bg=style["bg"],
@@ -453,14 +483,14 @@ class PriceRecalcDialog(tk.Toplevel):
         self.start_btn.pack(side=tk.RIGHT, padx=(8, 0))
         self.start_tooltip = _HoverTooltip(self.start_btn)
 
-        ttk.Button(ctrl, text="Schließen", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(row2, text="Schließen", command=self.destroy).pack(side=tk.RIGHT)
 
         wrap = ttk.Frame(self, padding=(10, 0, 10, 6))
         wrap.pack(fill=tk.BOTH, expand=True)
         wrap.columnconfigure(0, weight=1)
         wrap.rowconfigure(0, weight=1)
 
-        cols = ("id", "firma", "person", "ort", "klasse", "stufe", "alt", "neu", "diff", "aktiv", "weiter")
+        cols = ("id", "firma", "person", "ort", "klasse", "stufe", "pos", "alt", "neu", "diff", "aktiv", "weiter")
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
         headers = {
             "id": "ID",
@@ -469,6 +499,7 @@ class PriceRecalcDialog(tk.Toplevel):
             "ort": "Ort",
             "klasse": "Kl.",
             "stufe": "Stufe",
+            "pos": "Pos.",
             "alt": "Alt (€)",
             "neu": "Neu (€)",
             "diff": "Diff (€)",
@@ -477,15 +508,16 @@ class PriceRecalcDialog(tk.Toplevel):
         }
         widths = {
             "id": 55,
-            "firma": 210,
-            "person": 140,
-            "ort": 120,
+            "firma": 205,
+            "person": 135,
+            "ort": 115,
             "klasse": 45,
-            "stufe": 140,
+            "stufe": 135,
+            "pos": 50,
             "alt": 85,
             "neu": 85,
             "diff": 80,
-            "aktiv": 60,
+            "aktiv": 55,
             "weiter": 95,
         }
         for c in cols:
@@ -495,6 +527,7 @@ class PriceRecalcDialog(tk.Toplevel):
 
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<Button-3>", self._on_tree_context_menu)
 
         ysb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.tree.yview)
         xsb = ttk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -542,7 +575,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 1 for r in self.rows_data if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get()
             )
             if selected_count == 0:
-                warnings.append("Kein Kunde auf „Weiterreichen: Ja“ gesetzt.")
+                warnings.append("Kein Kunde auf „Weiterreichen: Ja“ gesetzt – es wird nichts gebucht.")
 
         if errors:
             return "red", "Blockiert (Rot):\n• " + "\n• ".join(errors)
@@ -619,6 +652,7 @@ class PriceRecalcDialog(tk.Toplevel):
         self.pass_vars.clear()
         for r in rows:
             kid = int(r["id"])
+            k_preis = to_decimal(r["alter_preis"], "0")
             row = _CustomerPreviewRow(
                 kunde_id=kid,
                 extern_key=str(r["extern_key"] or ""),
@@ -627,7 +661,8 @@ class PriceRecalcDialog(tk.Toplevel):
                 ort=str(r["ort"] or ""),
                 klasse_code=int(r["klasse_code"] or 1),
                 tier_code=str(r["qualitaet_code"] or "PREMIUM"),
-                alter_preis=to_decimal(r["alter_preis"], "0"),
+                kunden_preis=k_preis,
+                alter_preis=k_preis,
                 neuer_preis=to_decimal(r["neuer_preis"], "0"),
                 differenz=to_decimal(r["differenz"], "0"),
                 sendung_aktiv=int(r["sendung_aktiv"] or 0),
@@ -651,18 +686,40 @@ class PriceRecalcDialog(tk.Toplevel):
         self._render_tree()
         self._refresh_start_ampel()
 
+    def _set_row_tier(self, row: _CustomerPreviewRow, tier_code: str) -> None:
+        try:
+            conn = self._open_db(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE kunden SET qualitaet_code=? WHERE id=?",
+                        (tier_code, row.kunde_id),
+                    )
+            finally:
+                conn.close()
+            row.tier_code = tier_code
+            self._recalc_preview()
+        except Exception as exc:
+            messagebox.showerror("Schreibfehler", f"Stufe konnte nicht gespeichert werden:\n{exc}", parent=self)
+
     def _recalc_preview(self) -> None:
         self.configure(cursor="watch")
         try:
             tariff = to_decimal(self.v_tariff.get(), "0")
             tiers = self._tiers_map()
             prices_map = self._load_all_customer_prices_map()
+            use_positions = (self.v_basis.get() == BASIS_POSITIONEN)
             enabled_count = 0
+            pos_customers = 0
 
             for r in self.rows_data:
                 tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
                 items = prices_map.get(r.kunde_id, [])
+                r.pos_count = len(items)
                 if items:
+                    pos_customers += 1
+
+                if use_positions and items:
                     alt_sum = Decimal("0")
                     neu_sum = Decimal("0")
                     for it in items:
@@ -675,6 +732,7 @@ class PriceRecalcDialog(tk.Toplevel):
                     r.alter_preis = alt_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     r.neuer_preis = neu_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 else:
+                    r.alter_preis = r.kunden_preis.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     dummy = CustomerPriceItem(
                         id=None,
                         kunde_id=r.kunde_id,
@@ -688,13 +746,18 @@ class PriceRecalcDialog(tk.Toplevel):
                     r.neuer_preis = (r.alter_preis * (Decimal("1") + eff / Decimal("100"))).quantize(
                         Decimal("0.01"), rounding=ROUND_HALF_UP
                     )
+
                 r.differenz = (r.neuer_preis - r.alter_preis).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get():
                     enabled_count += 1
 
             self._render_tree()
             self._refresh_start_ampel()
-            self.status_var.set(f"Vorschau: {len(self.rows_data)} Kunden · Freigegeben: {enabled_count}")
+            basis_kurz = "Positionen" if use_positions else "Kundenpreis"
+            self.status_var.set(
+                f"Vorschau ({basis_kurz}): {len(self.rows_data)} Kunden · "
+                f"Mit Positionen: {pos_customers} · Freigegeben: {enabled_count}"
+            )
         finally:
             self.configure(cursor="")
 
@@ -717,6 +780,7 @@ class PriceRecalcDialog(tk.Toplevel):
                     r.ort,
                     r.klasse_code,
                     tier_label,
+                    str(r.pos_count) if r.pos_count else "",
                     f"{r.alter_preis:.2f}",
                     f"{r.neuer_preis:.2f}",
                     f"{r.differenz:+.2f}",
@@ -725,37 +789,41 @@ class PriceRecalcDialog(tk.Toplevel):
                 ),
             )
 
-    def _on_tree_double_click(self, event: tk.Event) -> None:
+    def _on_tree_double_click(self, _event: tk.Event) -> None:
         row = self._selected_row()
         if not row:
             return
-        col = self.tree.identify_column(event.x)
-        if col == "#11":
-            var = self.pass_vars[row.kunde_id]
-            var.set(not var.get())
-            self._render_tree()
-            self._refresh_start_ampel()
+        var = self.pass_vars[row.kunde_id]
+        var.set(not var.get())
+        self._render_tree()
+        self._refresh_start_ampel()
+
+    def _on_tree_context_menu(self, event: tk.Event) -> None:
+        iid = self.tree.identify_row(event.y)
+        if not iid:
             return
-        if col == "#6" and self.tiers_cache:
-            codes = [str(getattr(t, "code", "")) for t in self.tiers_cache]
-            idx = codes.index(row.tier_code) if row.tier_code in codes else -1
-            next_code = codes[(idx + 1) % len(codes)]
-            try:
-                conn = self._open_db(read_only=False)
-                try:
-                    with conn:
-                        conn.execute(
-                            "UPDATE kunden SET qualitaet_code=? WHERE id=?",
-                            (next_code, row.kunde_id),
-                        )
-                finally:
-                    conn.close()
-                row.tier_code = next_code
-                self._recalc_preview()
-            except Exception as exc:
-                messagebox.showerror("Schreibfehler", f"Stufe konnte nicht gespeichert werden:\n{exc}", parent=self)
+        self.tree.selection_set(iid)
+        row = self._selected_row()
+        if not row:
             return
-        self._open_customer_prices_dialog()
+
+        menu = tk.Menu(self, tearoff=False)
+        var = self.pass_vars[row.kunde_id]
+        menu.add_command(
+            label="Weiterreichen: Nein" if var.get() else "Weiterreichen: Ja",
+            command=lambda: (var.set(not var.get()), self._render_tree(), self._refresh_start_ampel()),
+        )
+        menu.add_command(label="Bestandspreise (1–40+)…", command=self._open_customer_prices_dialog)
+
+        if self.tiers_cache:
+            tier_menu = tk.Menu(menu, tearoff=False)
+            for t in self.tiers_cache:
+                code = str(getattr(t, "code", ""))
+                lbl = str(getattr(t, "label", code))
+                tier_menu.add_command(label=lbl, command=lambda c=code: self._set_row_tier(row, c))
+            menu.add_cascade(label="Stufe setzen", menu=tier_menu)
+
+        menu.tk_popup(event.x_root, event.y_root)
 
     def _open_compass_dialog(self) -> None:
         dlg = tk.Toplevel(self)
@@ -910,11 +978,11 @@ class PriceRecalcDialog(tk.Toplevel):
         top.grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
         ttk.Label(top, text="Bezeichnung:").pack(side=tk.LEFT)
-        v_lbl = tk.StringVar(value="Position")
+        v_lbl = tk.StringVar(value="Basispreis")
         ttk.Entry(top, textvariable=v_lbl, width=18).pack(side=tk.LEFT, padx=(4, 8))
 
         ttk.Label(top, text="Preis (€):").pack(side=tk.LEFT)
-        v_price = tk.StringVar(value="0.00")
+        v_price = tk.StringVar(value=f"{row.kunden_preis:.2f}")
         ttk.Entry(top, textvariable=v_price, width=10).pack(side=tk.LEFT, padx=(4, 8))
 
         ttk.Label(top, text="Modus:").pack(side=tk.LEFT)
@@ -1021,6 +1089,25 @@ class PriceRecalcDialog(tk.Toplevel):
             refresh_tree()
 
         def save_all() -> None:
+            sel = tree.selection()
+            if sel:
+                idx = int(sel[0])
+                if 0 <= idx < len(items):
+                    it = items[idx]
+                    new_lbl = v_lbl.get().strip() or it.position_label
+                    new_base = to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    new_mode = current_mode_code()
+                    new_raw = v_raw.get().strip()
+                    if (
+                        new_lbl != it.position_label
+                        or new_base != it.base_price
+                        or new_mode != it.override_mode
+                        or new_raw != it.override_raw
+                    ):
+                        it.position_label = new_lbl
+                        it.base_price = new_base
+                        it.override_mode = new_mode
+                        it.override_raw = new_raw
             try:
                 self._save_customer_prices_direct(row.kunde_id, items)
                 dlg.destroy()
@@ -1103,12 +1190,13 @@ class PriceRecalcDialog(tk.Toplevel):
         tariff = to_decimal(self.v_tariff.get(), "0")
         tiers = self._tiers_map()
         prices_map = self._load_all_customer_prices_map()
+        use_positions = (self.v_basis.get() == BASIS_POSITIONEN)
 
         eff_rows: list[tuple[_CustomerPreviewRow, float]] = []
         for r in selected:
             tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
             items = prices_map.get(r.kunde_id, [])
-            if items:
+            if use_positions and items:
                 eff = compute_item_effective_pct(items[0], tier, tariff)
             else:
                 dummy = CustomerPriceItem(
