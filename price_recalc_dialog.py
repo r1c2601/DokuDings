@@ -215,6 +215,7 @@ class PriceRecalcDialog(tk.Toplevel):
                     CREATE TABLE IF NOT EXISTS qualitaets_stufen (
                         code TEXT PRIMARY KEY,
                         label TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
                         mode TEXT NOT NULL DEFAULT 'inherit',
                         value_raw TEXT NOT NULL DEFAULT '',
                         value_pct REAL NOT NULL DEFAULT 0,
@@ -229,6 +230,10 @@ class PriceRecalcDialog(tk.Toplevel):
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
                 }
+                if "description" not in tier_cols:
+                    conn.execute(
+                        "ALTER TABLE qualitaets_stufen ADD COLUMN description TEXT NOT NULL DEFAULT ''"
+                    )
                 if "mode" not in tier_cols:
                     conn.execute(
                         "ALTER TABLE qualitaets_stufen ADD COLUMN mode TEXT NOT NULL DEFAULT 'inherit'"
@@ -281,19 +286,19 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
 
                 defaults = [
-                    ("PREMIUM", "Premium-Kunde", "pct", "0", 0.0, 0.0, 1.0, 0.0, 10),
-                    ("STANDARD", "Standard-Kunde", "inherit", "", 0.0, 0.0, 1.0, 0.0, 20),
-                    ("VOLL", "Volle Weitergabe", "pct", "100", 100.0, 0.0, 1.0, 0.0, 30),
+                    ("PREMIUM", "Premium-Kunde", "", "pct", "0", 0.0, 0.0, 1.0, 0.0, 10),
+                    ("STANDARD", "Standard-Kunde", "", "inherit", "", 0.0, 0.0, 1.0, 0.0, 20),
+                    ("VOLL", "Volle Weitergabe", "", "pct", "100", 100.0, 0.0, 1.0, 0.0, 30),
                 ]
-                for code, label, mode, raw, pct, r_num, r_den, cap_pct, order in defaults:
+                for code, label, desc, mode, raw, pct, r_num, r_den, cap_pct, order in defaults:
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO qualitaets_stufen(
-                            code, label, mode, value_raw, value_pct, ratio_num, ratio_den, cap_pct, sort_order
+                            code, label, description, mode, value_raw, value_pct, ratio_num, ratio_den, cap_pct, sort_order
                         )
-                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (code, label, mode, raw, pct, r_num, r_den, cap_pct, order),
+                        (code, label, desc, mode, raw, pct, r_num, r_den, cap_pct, order),
                     )
         finally:
             conn.close()
