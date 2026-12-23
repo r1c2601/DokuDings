@@ -5,7 +5,7 @@ import sqlite3
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from brief_engine import read_records, write_log
 from db_core import connect_sqlite, init_data_db
@@ -94,12 +94,16 @@ class StammdatenView(ttk.Frame):
         on_status: Callable[[str], None],
         get_read_only: Optional[Callable[[], bool]] = None,
         on_groups_changed: Optional[Callable[[], None]] = None,
+        get_versand_puffer: Optional[Callable[[], Any]] = None,
+        on_versand_puffer_changed: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.get_db_path = get_db_path
         self.on_status = on_status
         self.get_read_only = get_read_only or (lambda: False)
         self.on_groups_changed = on_groups_changed
+        self.get_versand_puffer = get_versand_puffer
+        self.on_versand_puffer_changed = on_versand_puffer_changed
 
         self.all_rows: list[dict] = []
         self.filtered_rows: list[dict] = []
@@ -160,7 +164,6 @@ class StammdatenView(ttk.Frame):
         preise_menu = tk.Menu(preise_btn, tearoff=False)
         preise_menu.add_command(label="Preis-Klassen", command=self._open_klassen_dialog)
         preise_menu.add_command(label="Gruppen…", command=self._open_groups_dialog)
-        self._register_write_menu_item(preise_menu, "Jahreserhöhung…", self._open_hike_dialog)
         preise_menu.add_separator()
         self._register_write_menu_item(preise_menu, "Neuberechnung…", self._open_precalc_dialog)
         preise_btn["menu"] = preise_menu
@@ -269,7 +272,33 @@ class StammdatenView(ttk.Frame):
         db_path = self._ensure_write_allowed()
         if not db_path:
             return
-        PriceRecalcDialog(self, db_path=db_path, on_completed=self.reload_data)
+
+        puffer = self.get_versand_puffer() if self.get_versand_puffer else None
+
+        def _on_positions_for_doc(kunde_id: int, items: list) -> None:
+            if puffer is None:
+                return
+            merged = dict(getattr(puffer, "price_change_customers", {}))
+            merged[int(kunde_id)] = list(items)
+            if hasattr(puffer, "set_price_change_batch"):
+                puffer.set_price_change_batch(merged)
+            else:
+                puffer.price_change_customers = merged
+                puffer.mode = "price_change"
+            if self.on_versand_puffer_changed:
+                self.on_versand_puffer_changed()
+
+        def _on_completed() -> None:
+            self.reload_data()
+            if self.on_versand_puffer_changed:
+                self.on_versand_puffer_changed()
+
+        PriceRecalcDialog(
+            self,
+            db_path=db_path,
+            on_completed=_on_completed,
+            on_positions_for_doc=_on_positions_for_doc if puffer is not None else None,
+        )
 
     def reload_data(self) -> None:
         self._update_readonly_state()
@@ -389,13 +418,23 @@ class StammdatenView(ttk.Frame):
             parent=self,
         ):
             return
+        kid = int(row["id"])
         conn = _open_db(db_path, read_only=False)
         try:
             with conn:
-                conn.execute("DELETE FROM kunden WHERE id = ?", (row["id"],))
+                conn.execute("DELETE FROM contact_groups WHERE contact_id = ?", (kid,))
+                conn.execute("DELETE FROM kunden_preise WHERE kunde_id = ?", (kid,))
+                conn.execute("DELETE FROM kunden WHERE id = ?", (kid,))
         finally:
             conn.close()
-        write_log("INFO", f"Kunde gelöscht: id={row['id']} key={row.get('extern_key')}")
+
+        puffer = self.get_versand_puffer() if self.get_versand_puffer else None
+        if puffer is not None and kid in getattr(puffer, "price_change_customers", {}):
+            puffer.price_change_customers.pop(kid, None)
+            if self.on_versand_puffer_changed:
+                self.on_versand_puffer_changed()
+
+        write_log("INFO", f"Kunde gelöscht: id={kid} key={row.get('extern_key')}")
         self.reload_data()
 
     def _clear_all_customer_data(self) -> None:
@@ -429,9 +468,17 @@ class StammdatenView(ttk.Frame):
         try:
             with conn:
                 conn.execute("DELETE FROM preis_historie")
+                conn.execute("DELETE FROM kunden_preise")
+                conn.execute("DELETE FROM contact_groups")
                 conn.execute("DELETE FROM kunden")
         finally:
             conn.close()
+
+        puffer = self.get_versand_puffer() if self.get_versand_puffer else None
+        if puffer is not None and hasattr(puffer, "clear_price_change"):
+            puffer.clear_price_change()
+            if self.on_versand_puffer_changed:
+                self.on_versand_puffer_changed()
 
         write_log("WARN", f"Kundendaten & Preishistorie geleert in {db_path}")
         self.reload_data()
@@ -1284,95 +1331,3 @@ class StammdatenView(ttk.Frame):
         ttk.Button(btns, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
         if not self.get_read_only():
             ttk.Button(btns, text="Speichern", command=save_classes).pack(side=tk.RIGHT)
-
-    def _open_hike_dialog(self) -> None:
-        db_path = self._ensure_write_allowed()
-        if not db_path:
-            return
-
-        dlg = tk.Toplevel(self)
-        dlg.title("Jahreserhöhung berechnen & buchen")
-        dlg.transient(self)
-        dlg.grab_set()
-        dlg.geometry("430x220")
-
-        frm = ttk.Frame(dlg, padding=12)
-        frm.pack(fill=tk.BOTH, expand=True)
-        frm.columnconfigure(1, weight=1)
-
-        v_jahr = tk.StringVar(value="2027")
-        v_kost = tk.StringVar(value="5.0")
-        v_basis = tk.StringVar(value="neuer_preis")
-
-        ttk.Label(frm, text="Zieljahr:").grid(row=0, column=0, sticky=tk.W, pady=6)
-        ttk.Entry(frm, textvariable=v_jahr).grid(row=0, column=1, sticky=tk.EW, pady=6)
-
-        ttk.Label(frm, text="Kostensteigerung (%):").grid(row=1, column=0, sticky=tk.W, pady=6)
-        ttk.Entry(frm, textvariable=v_kost).grid(row=1, column=1, sticky=tk.EW, pady=6)
-
-        ttk.Label(frm, text="Rechenbasis:").grid(row=2, column=0, sticky=tk.W, pady=6)
-        ttk.Combobox(frm, textvariable=v_basis, state="readonly", values=["neuer_preis", "alter_preis"]).grid(
-            row=2, column=1, sticky=tk.EW, pady=6
-        )
-
-        def run_hike() -> None:
-            try:
-                jahr = int(v_jahr.get().strip())
-                kost = float(v_kost.get().strip().replace(",", "."))
-            except ValueError:
-                messagebox.showwarning("Eingabe prüfen", "Jahr und Kostensteigerung müssen gültige Zahlen sein.", parent=dlg)
-                return
-
-            basis_col = "neuer_preis" if v_basis.get() == "neuer_preis" else "alter_preis"
-            conn = _open_db(db_path, read_only=False)
-            try:
-                klassen = {
-                    int(r["code"]): dict(r)
-                    for r in conn.execute("SELECT code, weitergabe_quote, max_steigerung_pct FROM preis_klassen").fetchall()
-                }
-                kunden = [dict(r) for r in conn.execute("SELECT * FROM kunden").fetchall()]
-                count = 0
-                with conn:
-                    for k in kunden:
-                        basis = float(k.get(basis_col) or k.get("alter_preis") or 0.0)
-                        if basis <= 0:
-                            continue
-                        kl = klassen.get(
-                            int(k.get("klasse_code") or 1), {"weitergabe_quote": 1.0, "max_steigerung_pct": None}
-                        )
-                        quote = float(kl.get("weitergabe_quote") if kl.get("weitergabe_quote") is not None else 1.0)
-                        pct = kost * quote
-                        cap = kl.get("max_steigerung_pct")
-                        if cap is not None:
-                            pct = min(pct, float(cap))
-                        neu = round(basis * (1.0 + pct / 100.0), 2)
-                        alt_ref = float(k.get("alter_preis") or basis)
-                        diff = round(neu - alt_ref, 2)
-
-                        conn.execute(
-                            """
-                            UPDATE kunden
-                            SET alter_preis=?, kostensteigerung_pct=?, steigerung_prozent=?, neuer_preis=?, differenz=?
-                            WHERE id=?
-                            """,
-                            (alt_ref, kost, round(pct, 2), neu, diff, k["id"]),
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO preis_historie(kunde_id, jahr, klasse_code, basis_preis, neuer_preis, prozent_angewendet, quelle)
-                            VALUES(?,?,?,?,?,?,?)
-                            """,
-                            (k["id"], jahr, int(k.get("klasse_code") or 1), basis, neu, round(pct, 2), "gui_jahreserhoehung"),
-                        )
-                        count += 1
-            finally:
-                conn.close()
-
-            dlg.destroy()
-            self.reload_data()
-            messagebox.showinfo("Jahreserhöhung gebucht", f"{count} Kunden für {jahr} aktualisiert.", parent=self)
-
-        btns = ttk.Frame(dlg, padding=8)
-        btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(btns, text="Berechnen & buchen", command=run_hike).pack(side=tk.RIGHT)
