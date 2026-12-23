@@ -69,6 +69,7 @@ from db_core import (
     save_bootstrap,
 )
 from image_utils import remove_white_background
+from preise_anpassungen_tab import PreiseAnpassungenTab, VersandPuffer
 from stammdaten_view import StammdatenView
 from ui_dialogs import (
     add_footer,
@@ -158,6 +159,7 @@ DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
     ("[bm_AlterPreis]", "Alter Preis"),
     ("[bm_neuerPreis]", "neuer Preis"),
     ("[bm_Steigerung_Prozent]", "Steigerung in %"),
+    ("[bm_Geaenderte_Positionen]", "Geänderte Positionen (Preisänderung)"),
     ("[bm_Unterschrift]", "Unterschrift"),
     ("[bm_Logo]", "Logo"),
     ("[bm_Absenderzeile]", "Absenderzeile"),
@@ -511,6 +513,7 @@ class DokuDingsApp(tk.Tk):
         self.placeholder_items: list[tuple[str, str]] = self._load_placeholder_items()
         self.placeholders: list[str] = [code for code, _ in self.placeholder_items]
 
+        self.versand_puffer = VersandPuffer()
         self.records: list[dict[str, Any]] = []
         self.visible_indices: list[int] = []
         self.selected_indices: set[int] = set()
@@ -542,6 +545,7 @@ class DokuDingsApp(tk.Tk):
         self._reload_textbausteine()
         self._init_source_mode()
         self._refresh_backup_status()
+        self._refresh_versand_mode_banner()
 
         self.after(150, self._silent_pdf_assoc_check)
         self.after(100, self._poll_job_queue)
@@ -885,12 +889,14 @@ class DokuDingsApp(tk.Tk):
         self.tab_anhang = ttk.Frame(self.notebook, padding=10)
         self.tab_cfg = ttk.Frame(self.notebook, padding=10)
         self.tab_stamm = tk.Frame(self.notebook, bg="#f9e6e6", padx=4, pady=4)
+        self.tab_preise = tk.Frame(self.notebook, bg="#eef8f1", padx=4, pady=4)
 
         self.notebook.add(self.tab_einzel, text="Brieftext")
         self.notebook.add(self.tab_serie, text="Serienbrief")
         self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
         self.notebook.add(self.tab_cfg, text="Profil, Pfade & Logos")
         self.notebook.add(self.tab_stamm, text="Stammdaten & Preise")
+        self.notebook.add(self.tab_preise, text="Preise & Anpassungen")
 
         self._build_tab_einzel()
         self._build_tab_serie()
@@ -921,8 +927,20 @@ class DokuDingsApp(tk.Tk):
             on_status=self.status_var_set,
             get_read_only=lambda: self.data_db_readonly,
             on_groups_changed=self._on_groups_changed_from_stamm,
+            get_versand_puffer=lambda: self.versand_puffer,
+            on_versand_puffer_changed=self._on_versand_puffer_changed,
         )
         self.stamm_view.pack(fill=tk.BOTH, expand=True)
+
+        self.preise_tab = PreiseAnpassungenTab(
+            self.tab_preise,
+            get_db_path=lambda: self.data_db_path,
+            get_read_only=lambda: self.data_db_readonly,
+            puffer=self.versand_puffer,
+            on_after_recalc=self._on_after_precalc_tab,
+            on_open_mail_tab=self._open_serie_for_mode,
+        )
+        self.preise_tab.pack(fill=tk.BOTH, expand=True)
 
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
 
@@ -965,6 +983,36 @@ class DokuDingsApp(tk.Tk):
 
         self._sync_footer_actions()
 
+    def _on_after_precalc_tab(self) -> None:
+        self.stamm_view.reload_data()
+        self._on_versand_puffer_changed()
+
+    def _on_versand_puffer_changed(self) -> None:
+        if hasattr(self, "preise_tab"):
+            self.preise_tab.refresh_buffer_status()
+        self._refresh_versand_mode_banner()
+
+    def _open_serie_for_mode(self, mode: str) -> None:
+        if mode == "price_change":
+            self.versand_puffer.mode = "price_change"
+        self._refresh_versand_mode_banner()
+        self.notebook.select(self.tab_serie)
+
+    def _refresh_versand_mode_banner(self) -> None:
+        if not hasattr(self, "lbl_versand_mode"):
+            return
+        cnt = len(self.versand_puffer.price_change_customers)
+        if self.versand_puffer.mode == "price_change" and cnt > 0:
+            self.lbl_versand_mode.configure(
+                text=f"Quelle: Preisänderung ({cnt} Kunden vorgemerkt – getrennt vom Standard-Serienbrief)",
+                foreground="#166534",
+            )
+        else:
+            self.lbl_versand_mode.configure(
+                text="Quelle: Standard (Stammdaten / Gruppen / CSV)",
+                foreground="#486581",
+            )
+
     def _on_groups_changed_from_stamm(self) -> None:
         self._reload_groups_ui()
         if self.v_source_mode.get() == "Datenbank (data.db)":
@@ -974,15 +1022,19 @@ class DokuDingsApp(tk.Tk):
         self._close_baustein_popup()
         self._sync_footer_actions()
         current_tab = self.notebook.select()
-        if current_tab == str(self.tab_serie) and self.v_source_mode.get() == "Datenbank (data.db)":
-            self._reload_groups_ui()
-            db_sig = (str(self.data_db_path or ""), bool(self.data_db_readonly))
-            if not self.records or self._db_records_loaded_for != db_sig:
-                self._load_records_from_db(preserve_selection=True)
-            else:
-                self._sync_selected_indices_from_keys()
-                self._populate_tree()
-                self._update_rec_count_label()
+        if current_tab == str(self.tab_preise):
+            self.preise_tab.refresh_buffer_status()
+        elif current_tab == str(self.tab_serie):
+            self._refresh_versand_mode_banner()
+            if self.v_source_mode.get() == "Datenbank (data.db)":
+                self._reload_groups_ui()
+                db_sig = (str(self.data_db_path or ""), bool(self.data_db_readonly))
+                if not self.records or self._db_records_loaded_for != db_sig:
+                    self._load_records_from_db(preserve_selection=True)
+                else:
+                    self._sync_selected_indices_from_keys()
+                    self._populate_tree()
+                    self._update_rec_count_label()
         elif current_tab == str(self.tab_anhang):
             self._refresh_mail_tpl_hint()
             self._reload_profiles()
@@ -1140,7 +1192,6 @@ class DokuDingsApp(tk.Tk):
         self.status_var_set("Inhalt aus Zwischenablage eingefügt.")
 
     def _collect_textbausteine(self) -> list[tuple[str, str, bool]]:
-        """Liefert Liste aus (anzeige_label, realer_name, ist_team)."""
         items: list[tuple[str, str, bool]] = []
         conn = connect_sqlite(self.me_db_path, read_only=False)
         try:
@@ -1798,11 +1849,14 @@ class DokuDingsApp(tk.Tk):
         )
         self.cmb_source.pack(side="left", padx=(0, 10))
         self.cmb_source.bind("<<ComboboxSelected>>", lambda _e: self._on_source_mode_changed())
-        ttk.Label(
+
+        self.lbl_versand_mode = ttk.Label(
             top_bar,
-            text="Gruppen/Zeilen wählen die Empfänger für PDF, Druck & Mail (Auswahl bleibt beim Tab-Wechsel erhalten).",
+            text="Quelle: Standard (Stammdaten / Gruppen / CSV)",
+            font=("Segoe UI", 9, "bold"),
             foreground="#486581",
-        ).pack(side="left")
+        )
+        self.lbl_versand_mode.pack(side="left")
 
         self.grp_bar = ttk.LabelFrame(f, text="Empfänger-Gruppen (wiederkehrend, deduplicated)", padding=(6, 3))
         self.grp_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 6))
@@ -3205,6 +3259,7 @@ class DokuDingsApp(tk.Tk):
         self._reload_textbausteine()
         self._refresh_backup_status()
         self.stamm_view.reload_data()
+        self.preise_tab.refresh_buffer_status()
         messagebox.showinfo("Erledigt", f"{target.name} wurde wiederhergestellt.", parent=self)
 
     @staticmethod
@@ -3279,6 +3334,19 @@ class DokuDingsApp(tk.Tk):
             return "Adobe Acrobat"
         return prog_id or "Standard-Betrachter"
 
+    def _format_changed_positions_text(self, kunde_id: Any) -> str:
+        if self.versand_puffer.mode != "price_change":
+            return ""
+        try:
+            kid = int(kunde_id)
+        except (TypeError, ValueError):
+            return ""
+        items = self.versand_puffer.price_change_customers.get(kid) or []
+        if not items:
+            return ""
+        lines = [f"- {it.position_label} ({it.base_price:.2f} €)" for it in items]
+        return "\n".join(lines)
+
     def _build_base_and_sample_job(self) -> tuple[str, dict[str, str], str, int, bool] | None:
         logo_height_pt = self._get_logo_height_pt()
         prof = self._get_active_profile_data()
@@ -3307,12 +3375,19 @@ class DokuDingsApp(tk.Tk):
             "bm_neuerPreis": "",
             "bm_AlterPreis": "",
             "bm_Steigerung_Prozent": "",
+            "bm_Geaenderte_Positionen": "",
         }
 
         is_serie = not self.v_einzel_aktiv.get()
         if is_serie:
-            self._sync_selected_indices_from_keys()
-            chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
+            if self.versand_puffer.mode == "price_change" and self.versand_puffer.price_change_customers:
+                ids = list(self.versand_puffer.price_change_customers.keys())
+                chosen = [rec for rec in self.records if int(rec.get("id") or -1) in set(ids)]
+                if not chosen:
+                    chosen = [{"id": kid, "Firma": f"Kunde #{kid}"} for kid in ids]
+            else:
+                self._sync_selected_indices_from_keys()
+                chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
             if not chosen:
                 return None
             rec = chosen[0]
@@ -3324,6 +3399,7 @@ class DokuDingsApp(tk.Tk):
             d["bm_Steigerung_Prozent"] = format_percent(
                 pick_value(rec, "Steigerung_Prozent", "Steigerung", "Erhoehung", "bm_Steigerung_Prozent")
             )
+            d["bm_Geaenderte_Positionen"] = self._format_changed_positions_text(rec.get("id"))
             label = pick_value(rec, "Firma", "Person", "Name", "Nachname", "Vorname") or "Empfaenger"
             mail_to = pick_value(rec, "Mail", "EMail", "E-Mail")
             d["bm_Mail"] = mail_to
@@ -3392,6 +3468,11 @@ class DokuDingsApp(tk.Tk):
         sig_label = sig.name if sig else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
         betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
         printer_lbl = self._get_active_printer_name() or SYSTEM_DEFAULT_PRINTER_LABEL
+        mode_lbl = (
+            f"Preisänderung ({len(self.versand_puffer.price_change_customers)} vorgemerkt)"
+            if (is_serie and self.versand_puffer.mode == "price_change" and self.versand_puffer.price_change_customers)
+            else ("Serienbrief" if is_serie else "Einzelbrief")
+        )
 
         dlg = tk.Toplevel(self)
         dlg.title("Vorschau / Dry-Run")
@@ -3404,7 +3485,7 @@ class DokuDingsApp(tk.Tk):
         frm.columnconfigure(0, weight=1)
 
         summary = (
-            f"Modus: {'Serienbrief' if is_serie else 'Einzelbrief'}\n"
+            f"Modus: {mode_lbl}\n"
             f"Empfänger gesamt: {count}\n"
             f"Muster-Ziel: {sample_label}\n"
             f"Betreff: {betreff}\n"
@@ -3692,6 +3773,7 @@ class DokuDingsApp(tk.Tk):
         self._reload_groups_ui()
         self._reload_textbausteine()
         self.stamm_view.reload_data()
+        self.preise_tab.refresh_buffer_status()
         self.v_source_mode.set("Datenbank (data.db)")
         self._apply_source_visibility()
         self._load_records_from_db(preserve_selection=False)
@@ -3768,6 +3850,7 @@ class DokuDingsApp(tk.Tk):
             self.status_var_set("data.db wieder auf READ-ONLY gesperrt.")
 
         self.stamm_view.reload_data()
+        self.preise_tab.refresh_buffer_status()
         self._mark_dirty()
 
     def _on_local_link_toggle(self) -> None:
@@ -3785,6 +3868,7 @@ class DokuDingsApp(tk.Tk):
                 self._reload_profiles()
                 self._reload_groups_ui()
                 self.stamm_view.reload_data()
+                self.preise_tab.refresh_buffer_status()
                 if self.v_source_mode.get() == "Datenbank (data.db)":
                     self.v_source_mode.set("CSV / Excel-Datei")
                     self._apply_source_visibility()
@@ -3881,6 +3965,7 @@ class DokuDingsApp(tk.Tk):
 
         self._update_db_path_ui()
         self.stamm_view.reload_data()
+        self.preise_tab.refresh_buffer_status()
         self.dirty = False
         ro_txt = "READ-ONLY" if self.data_db_readonly else "Schreibzugriff (nur Sitzung)"
         self.status_var_set(f"Einstellungen gespeichert ({ro_txt}).")
@@ -4024,22 +4109,33 @@ class DokuDingsApp(tk.Tk):
             "bm_neuerPreis": "",
             "bm_AlterPreis": "",
             "bm_Steigerung_Prozent": "",
+            "bm_Geaenderte_Positionen": "",
         }
 
         jobs: list[tuple[str, dict[str, str], str]] = []
         is_serie = not self.v_einzel_aktiv.get()
 
         if is_serie:
-            if not self.records:
-                messagebox.showwarning(
-                    "Keine Daten", "Bitte zuerst Daten laden (data.db oder CSV/Excel).", parent=self
-                )
-                return
-            self._sync_selected_indices_from_keys()
-            chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
-            if not chosen:
-                messagebox.showwarning("Keine Auswahl", "Bitte mindestens einen Datensatz ankreuzen (☑).", parent=self)
-                return
+            use_price_change = (
+                self.versand_puffer.mode == "price_change"
+                and bool(self.versand_puffer.price_change_customers)
+            )
+            if use_price_change:
+                target_ids = set(self.versand_puffer.price_change_customers.keys())
+                chosen = [rec for rec in self.records if int(rec.get("id") or -1) in target_ids]
+                if not chosen:
+                    chosen = [{"id": kid, "Firma": f"Kunde #{kid}"} for kid in self.versand_puffer.price_change_customers.keys()]
+            else:
+                if not self.records:
+                    messagebox.showwarning(
+                        "Keine Daten", "Bitte zuerst Daten laden (data.db oder CSV/Excel).", parent=self
+                    )
+                    return
+                self._sync_selected_indices_from_keys()
+                chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
+                if not chosen:
+                    messagebox.showwarning("Keine Auswahl", "Bitte mindestens einen Datensatz ankreuzen (☑).", parent=self)
+                    return
             for rec in chosen:
                 d = dict(base_data)
                 d["bm_Anschrift"] = build_address_block(rec)
@@ -4049,6 +4145,7 @@ class DokuDingsApp(tk.Tk):
                 d["bm_Steigerung_Prozent"] = format_percent(
                     pick_value(rec, "Steigerung_Prozent", "Steigerung", "Erhoehung", "bm_Steigerung_Prozent")
                 )
+                d["bm_Geaenderte_Positionen"] = self._format_changed_positions_text(rec.get("id"))
                 label = pick_value(rec, "Firma", "Person", "Name", "Nachname", "Vorname") or "Empfaenger"
                 mail_to = pick_value(rec, "Mail", "EMail", "E-Mail")
                 d["bm_Mail"] = mail_to
