@@ -126,6 +126,172 @@ class _HoverTooltip:
             self.tip = None
 
 
+class TreeviewHeaderFilter:
+    """Excel-ähnliche Kopfmenü-Filter + Sortierung für ttk.Treeview."""
+
+    def __init__(
+        self,
+        tree: ttk.Treeview,
+        columns: list[str],
+        headers: dict[str, str],
+        text_columns: set[str],
+        on_change: Callable[[], None],
+    ) -> None:
+        self.tree = tree
+        self.columns = columns
+        self.headers = headers
+        self.text_columns = text_columns
+        self.on_change = on_change
+
+        self.value_filters: dict[str, set[str]] = {}
+        self.text_filters: dict[str, str] = {}
+        self.sort_col: Optional[str] = None
+        self.sort_desc: bool = False
+        self._reset_buttons: list[ttk.Button] = []
+
+        for col in columns:
+            if col == "chk":
+                continue
+            self.tree.heading(col, text=f"{headers[col]} ▾", command=lambda c=col: self.open_menu(c))
+
+    def register_reset_button(self, btn: ttk.Button) -> None:
+        self._reset_buttons.append(btn)
+        self._sync_reset_buttons()
+
+    def active_filter_count(self) -> int:
+        return len(set(self.value_filters.keys()) | set(self.text_filters.keys()))
+
+    def clear_all(self) -> None:
+        self.value_filters.clear()
+        self.text_filters.clear()
+        self.sort_col = None
+        self.sort_desc = False
+        self._update_headers()
+        self._sync_reset_buttons()
+        self.on_change()
+
+    def _sync_reset_buttons(self) -> None:
+        cnt = self.active_filter_count()
+        state = tk.NORMAL if cnt > 0 else tk.DISABLED
+        label = f"Alle Filter löschen ({cnt})" if cnt > 0 else "Alle Filter löschen"
+        for btn in self._reset_buttons:
+            btn.configure(text=label, state=state)
+
+    def _update_headers(self) -> None:
+        for col in self.columns:
+            if col == "chk":
+                continue
+            base = self.headers[col]
+            is_filtered = (col in self.value_filters) or (col in self.text_filters)
+            arrow = ""
+            if self.sort_col == col:
+                arrow = " ↓" if self.sort_desc else " ↑"
+            marker = " ▾*" if is_filtered else " ▾"
+            self.tree.heading(col, text=f"{base}{arrow}{marker}")
+
+    def matches(self, row_values: dict[str, str]) -> bool:
+        for col, allowed in self.value_filters.items():
+            if row_values.get(col, "") not in allowed:
+                return False
+        for col, needle in self.text_filters.items():
+            if needle not in row_values.get(col, "").lower():
+                return False
+        return True
+
+    def open_menu(self, col: str) -> None:
+        menu = tk.Menu(self.tree, tearoff=False)
+        menu.add_command(label="Aufsteigend sortieren", command=lambda: self._set_sort(col, False))
+        menu.add_command(label="Absteigend sortieren", command=lambda: self._set_sort(col, True))
+        menu.add_separator()
+
+        if col in self.text_columns:
+            menu.add_command(label="Enthält…", command=lambda: self._ask_text_filter(col))
+        else:
+            vals = sorted({str(self.tree.set(iid, col)) for iid in self.tree.get_children()})
+            active = self.value_filters.get(col)
+            menu.add_command(label="(Alle anzeigen)", command=lambda: self._clear_col_filter(col))
+            menu.add_separator()
+            for v in vals:
+                checked = "✓ " if (active is None or v in active) else "   "
+                menu.add_command(
+                    label=f"{checked}{v or '(leer)'}",
+                    command=lambda val=v, all_vals=vals: self._toggle_value_filter(col, val, all_vals),
+                )
+
+        if col in self.value_filters or col in self.text_filters:
+            menu.add_separator()
+            menu.add_command(
+                label=f"Filter für „{self.headers[col]}“ löschen",
+                command=lambda: self._clear_col_filter(col),
+            )
+
+        if self.active_filter_count() > 0:
+            menu.add_separator()
+            menu.add_command(label="Alle Filter löschen", command=self.clear_all)
+
+        menu.tk_popup(self.tree.winfo_pointerx(), self.tree.winfo_pointery())
+
+    def _set_sort(self, col: str, desc: bool) -> None:
+        self.sort_col = col
+        self.sort_desc = desc
+        self._update_headers()
+        self.on_change()
+
+    def _clear_col_filter(self, col: str) -> None:
+        self.value_filters.pop(col, None)
+        self.text_filters.pop(col, None)
+        self._update_headers()
+        self._sync_reset_buttons()
+        self.on_change()
+
+    def _toggle_value_filter(self, col: str, val: str, all_vals: list[str]) -> None:
+        current = set(self.value_filters.get(col, all_vals))
+        if val in current:
+            current.discard(val)
+        else:
+            current.add(val)
+        if not current or current == set(all_vals):
+            self.value_filters.pop(col, None)
+        else:
+            self.value_filters[col] = current
+        self._update_headers()
+        self._sync_reset_buttons()
+        self.on_change()
+
+    def _ask_text_filter(self, col: str) -> None:
+        top = tk.Toplevel(self.tree)
+        top.title(f"Filter: {self.headers[col]}")
+        top.transient(self.tree.winfo_toplevel())
+        top.grab_set()
+        top.resizable(False, False)
+
+        frm = ttk.Frame(top, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frm, text=f"„{self.headers[col]}“ enthält:").pack(anchor=tk.W, pady=(0, 4))
+
+        var = tk.StringVar(value=self.text_filters.get(col, ""))
+        ent = ttk.Entry(frm, textvariable=var, width=28)
+        ent.pack(fill=tk.X, pady=(0, 10))
+        ent.focus_set()
+
+        def apply() -> None:
+            needle = var.get().strip().lower()
+            if needle:
+                self.text_filters[col] = needle
+            else:
+                self.text_filters.pop(col, None)
+            top.destroy()
+            self._update_headers()
+            self._sync_reset_buttons()
+            self.on_change()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Löschen", command=lambda: (var.set(""), apply())).pack(side=tk.LEFT)
+        ttk.Button(btns, text="OK", command=apply).pack(side=tk.RIGHT)
+        ent.bind("<Return>", lambda _e: apply())
+
+
 class _CustomerPreviewRow:
     def __init__(
         self,
@@ -411,14 +577,14 @@ class PriceRecalcDialog(tk.Toplevel):
         banner.pack(fill=tk.X)
         tk.Label(
             banner,
-            text="ACHTUNG: Neuberechnung & Buchung – Ausgangspunkt ist immer der aktuelle Kundenpreis.",
+            text="ACHTUNG: Neuberechnung & Buchung – Klick auf einen Spaltenkopf öffnet Filter & Sortierung.",
             bg=BANNER_BG,
             fg=BANNER_FG,
             font=("Segoe UI", 10, "bold"),
             anchor="w",
         ).pack(fill=tk.X)
 
-        # Zeile 1: Parameter, Aktualisieren, Vorschau, Optionen
+        # Zeile 1: Parameter, Aktualisieren, Vorschau, Optionen, Alle Filter löschen
         row1 = ttk.Frame(self, padding=(10, 8, 10, 4))
         row1.pack(fill=tk.X)
 
@@ -447,6 +613,9 @@ class PriceRecalcDialog(tk.Toplevel):
         opts_menu.add_command(label="Markierte: Weiterreichen Nein", command=lambda: self._bulk_set_pass(False))
         opts_btn["menu"] = opts_menu
         opts_btn.pack(side=tk.LEFT)
+
+        self.btn_clear_filters = ttk.Button(row1, text="Alle Filter löschen")
+        self.btn_clear_filters.pack(side=tk.RIGHT)
 
         self.v_year.trace_add("write", lambda *_a: self._refresh_start_ampel())
         self.v_tariff.trace_add("write", lambda *_a: self._refresh_start_ampel())
@@ -495,54 +664,6 @@ class PriceRecalcDialog(tk.Toplevel):
 
         ttk.Button(row2, text="Schließen", command=self.destroy).pack(side=tk.RIGHT)
 
-        # Spaltenkopf-Filterleiste
-        flt = ttk.LabelFrame(self, text="Tabellenfilter (wirkt auf Anzeige & Massenauswahl)", padding=(8, 4, 8, 6))
-        flt.pack(fill=tk.X, padx=10, pady=(0, 6))
-
-        ttk.Label(flt, text="Firma/Key:").pack(side=tk.LEFT)
-        self.f_firma = tk.StringVar()
-        e_firma = ttk.Entry(flt, textvariable=self.f_firma, width=18)
-        e_firma.pack(side=tk.LEFT, padx=(4, 8))
-        e_firma.bind("<KeyRelease>", lambda _e: self._apply_filters())
-
-        ttk.Label(flt, text="Ort:").pack(side=tk.LEFT)
-        self.f_ort = tk.StringVar()
-        e_ort = ttk.Entry(flt, textvariable=self.f_ort, width=14)
-        e_ort.pack(side=tk.LEFT, padx=(4, 8))
-        e_ort.bind("<KeyRelease>", lambda _e: self._apply_filters())
-
-        ttk.Label(flt, text="Stufe:").pack(side=tk.LEFT)
-        self.f_stufe = tk.StringVar(value="Alle")
-        self.cmb_f_stufe = ttk.Combobox(flt, textvariable=self.f_stufe, state="readonly", width=18)
-        self.cmb_f_stufe.pack(side=tk.LEFT, padx=(4, 8))
-        self.cmb_f_stufe.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
-
-        ttk.Label(flt, text="Positionen:").pack(side=tk.LEFT)
-        self.f_pos = tk.StringVar(value="Alle")
-        cmb_f_pos = ttk.Combobox(
-            flt,
-            textvariable=self.f_pos,
-            state="readonly",
-            width=15,
-            values=["Alle", "Mit Positionen", "Geänderte Pos."],
-        )
-        cmb_f_pos.pack(side=tk.LEFT, padx=(4, 8))
-        cmb_f_pos.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
-
-        ttk.Label(flt, text="Weiterreichen:").pack(side=tk.LEFT)
-        self.f_weiter = tk.StringVar(value="Alle")
-        cmb_f_weiter = ttk.Combobox(
-            flt,
-            textvariable=self.f_weiter,
-            state="readonly",
-            width=8,
-            values=["Alle", "Ja", "Nein"],
-        )
-        cmb_f_weiter.pack(side=tk.LEFT, padx=(4, 8))
-        cmb_f_weiter.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
-
-        ttk.Button(flt, text="Filter zurücksetzen", command=self._reset_filters).pack(side=tk.RIGHT)
-
         # Haupttabelle + Positions-Detailbereich
         pane = ttk.PanedWindow(self, orient=tk.VERTICAL)
         pane.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
@@ -551,7 +672,7 @@ class PriceRecalcDialog(tk.Toplevel):
         wrap.columnconfigure(0, weight=1)
         wrap.rowconfigure(0, weight=1)
 
-        cols = ("chk", "id", "firma", "person", "ort", "klasse", "stufe", "pos", "alt", "neu", "diff", "aktiv", "weiter")
+        cols = ["chk", "id", "firma", "person", "ort", "klasse", "stufe", "pos", "alt", "neu", "diff", "aktiv", "weiter"]
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
         headers = {
             "chk": "☑",
@@ -570,23 +691,33 @@ class PriceRecalcDialog(tk.Toplevel):
         }
         widths = {
             "chk": 42,
-            "id": 55,
-            "firma": 210,
-            "person": 135,
-            "ort": 115,
-            "klasse": 45,
-            "stufe": 145,
-            "pos": 80,
-            "alt": 85,
-            "neu": 85,
-            "diff": 80,
-            "aktiv": 55,
-            "weiter": 95,
+            "id": 65,
+            "firma": 215,
+            "person": 140,
+            "ort": 120,
+            "klasse": 60,
+            "stufe": 150,
+            "pos": 90,
+            "alt": 90,
+            "neu": 90,
+            "diff": 85,
+            "aktiv": 65,
+            "weiter": 105,
         }
         for c in cols:
             self.tree.heading(c, text=headers[c])
             anchor = tk.CENTER if c == "chk" else (tk.E if c in ("alt", "neu", "diff") else tk.W)
             self.tree.column(c, width=widths[c], anchor=anchor, stretch=False)
+
+        self.header_filter = TreeviewHeaderFilter(
+            tree=self.tree,
+            columns=cols,
+            headers=headers,
+            text_columns={"id", "firma", "person", "ort", "alt", "neu", "diff"},
+            on_change=self._apply_filters,
+        )
+        self.header_filter.register_reset_button(self.btn_clear_filters)
+        self.btn_clear_filters.configure(command=self.header_filter.clear_all)
 
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._render_positions_panel())
@@ -644,6 +775,27 @@ class PriceRecalcDialog(tk.Toplevel):
             anchor=tk.W
         )
 
+    def _row_to_display_dict(self, r: _CustomerPreviewRow) -> dict[str, str]:
+        tiers = self._tiers_map()
+        tier_obj = tiers.get(r.tier_code)
+        tier_label = str(getattr(tier_obj, "label", r.tier_code)) if tier_obj else r.tier_code
+        weiter_txt = "Ja" if (self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get()) else "Nein"
+        pos_txt = f"{r.pos_count} ({r.changed_pos_count} Δ)" if r.pos_count else "-"
+        return {
+            "id": str(r.kunde_id),
+            "firma": r.firma or r.extern_key,
+            "person": r.person,
+            "ort": r.ort,
+            "klasse": str(r.klasse_code),
+            "stufe": tier_label,
+            "pos": pos_txt,
+            "alt": f"{r.alter_preis:.2f}",
+            "neu": f"{r.neuer_preis:.2f}",
+            "diff": f"{r.differenz:+.2f}",
+            "aktiv": "Ja" if r.sendung_aktiv else "Nein",
+            "weiter": weiter_txt,
+        }
+
     def _refresh_from_db(self, keep_checks: bool = True) -> None:
         self.configure(cursor="watch")
         try:
@@ -661,9 +813,6 @@ class PriceRecalcDialog(tk.Toplevel):
         self.cmb_bulk_tier["values"] = labels
         if labels and self.v_bulk_tier.get() not in labels:
             self.v_bulk_tier.set(labels[0])
-        self.cmb_f_stufe["values"] = ["Alle", *labels]
-        if self.f_stufe.get() not in ("Alle", *labels):
-            self.f_stufe.set("Alle")
 
     def _evaluate_start_readiness(self) -> tuple[str, str]:
         errors: list[str] = []
@@ -836,8 +985,7 @@ class PriceRecalcDialog(tk.Toplevel):
             return
         for r in targets:
             self.pass_vars[r.kunde_id].set(enabled)
-        self._render_tree()
-        self._refresh_start_ampel()
+        self._apply_filters()
         self.status_var.set(f"{len(targets)} markierte Kunden auf Weiterreichen={'Ja' if enabled else 'Nein'} gesetzt.")
 
     def _bulk_set_tier(self) -> None:
@@ -872,14 +1020,6 @@ class PriceRecalcDialog(tk.Toplevel):
             conn.close()
         row.tier_code = tier_code
         self._recalc_preview()
-
-    def _reset_filters(self) -> None:
-        self.f_firma.set("")
-        self.f_ort.set("")
-        self.f_stufe.set("Alle")
-        self.f_pos.set("Alle")
-        self.f_weiter.set("Alle")
-        self._apply_filters()
 
     def _recalc_preview(self) -> None:
         self.configure(cursor="watch")
@@ -923,35 +1063,22 @@ class PriceRecalcDialog(tk.Toplevel):
             self.configure(cursor="")
 
     def _apply_filters(self) -> None:
-        tiers = self._tiers_map()
-        q_firma = self.f_firma.get().strip().lower()
-        q_ort = self.f_ort.get().strip().lower()
-        q_stufe = self.f_stufe.get()
-        q_pos = self.f_pos.get()
-        q_weiter = self.f_weiter.get()
+        out = [r for r in self.rows_data if self.header_filter.matches(self._row_to_display_dict(r))]
 
-        out: list[_CustomerPreviewRow] = []
-        for r in self.rows_data:
-            tier_obj = tiers.get(r.tier_code)
-            tier_label = str(getattr(tier_obj, "label", r.tier_code)) if tier_obj else r.tier_code
+        sort_col = self.header_filter.sort_col
+        if sort_col:
+            numeric_cols = {"id", "klasse", "alt", "neu", "diff"}
 
-            if q_firma and q_firma not in f"{r.firma} {r.extern_key} {r.person}".lower():
-                continue
-            if q_ort and q_ort not in r.ort.lower():
-                continue
-            if q_stufe != "Alle" and tier_label != q_stufe:
-                continue
-            if q_pos == "Mit Positionen" and r.pos_count <= 0:
-                continue
-            if q_pos == "Geänderte Pos." and r.changed_pos_count <= 0:
-                continue
+            def sort_key(r: _CustomerPreviewRow):
+                val = self._row_to_display_dict(r).get(sort_col, "")
+                if sort_col in numeric_cols:
+                    try:
+                        return Decimal(val.replace("+", ""))
+                    except Exception:
+                        return Decimal("0")
+                return val.lower()
 
-            weiter_ja = bool(self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get())
-            if q_weiter == "Ja" and not weiter_ja:
-                continue
-            if q_weiter == "Nein" and weiter_ja:
-                continue
-            out.append(r)
+            out.sort(key=sort_key, reverse=self.header_filter.sort_desc)
 
         self.filtered_rows = out
         self._render_tree()
@@ -964,33 +1091,29 @@ class PriceRecalcDialog(tk.Toplevel):
         )
 
     def _render_tree(self) -> None:
-        tiers = self._tiers_map()
         prev_sel = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         for r in self.filtered_rows:
-            tier_obj = tiers.get(r.tier_code)
-            tier_label = getattr(tier_obj, "label", r.tier_code) if tier_obj else r.tier_code
+            d = self._row_to_display_dict(r)
             chk_txt = "☑" if (self.checked_vars.get(r.kunde_id) and self.checked_vars[r.kunde_id].get()) else "☐"
-            weiter_txt = "Ja" if (self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get()) else "Nein"
-            pos_txt = f"{r.pos_count} ({r.changed_pos_count} Δ)" if r.pos_count else "-"
             self.tree.insert(
                 "",
                 tk.END,
                 iid=str(r.kunde_id),
                 values=(
                     chk_txt,
-                    r.kunde_id,
-                    r.firma or r.extern_key,
-                    r.person,
-                    r.ort,
-                    r.klasse_code,
-                    tier_label,
-                    pos_txt,
-                    f"{r.alter_preis:.2f}",
-                    f"{r.neuer_preis:.2f}",
-                    f"{r.differenz:+.2f}",
-                    "Ja" if r.sendung_aktiv else "Nein",
-                    weiter_txt,
+                    d["id"],
+                    d["firma"],
+                    d["person"],
+                    d["ort"],
+                    d["klasse"],
+                    d["stufe"],
+                    d["pos"],
+                    d["alt"],
+                    d["neu"],
+                    d["diff"],
+                    d["aktiv"],
+                    d["weiter"],
                 ),
             )
         if prev_sel and self.tree.exists(prev_sel[0]):
@@ -1103,7 +1226,7 @@ class PriceRecalcDialog(tk.Toplevel):
         pvar = self.pass_vars[row.kunde_id]
         menu.add_command(
             label="Weiterreichen: Nein" if pvar.get() else "Weiterreichen: Ja",
-            command=lambda: (pvar.set(not pvar.get()), self._render_tree(), self._refresh_start_ampel()),
+            command=lambda: (pvar.set(not pvar.get()), self._apply_filters()),
         )
         menu.add_command(label="Bestandspreise (1–40+)…", command=self._open_customer_prices_dialog)
         menu.add_command(label="Geänderte Positionen ins Dokument…", command=self._send_changed_positions_to_doc)
