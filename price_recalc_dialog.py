@@ -75,7 +75,7 @@ def _make_quality_tier(
 
 
 def _tier_value_raw(tier: object) -> str:
-    for attr in ("value_raw", "raw_value", "wert"):
+    for attr in ("value_raw", "raw_value", "wert", "value_pct"):
         if hasattr(tier, attr):
             val = getattr(tier, attr)
             if val is not None:
@@ -217,6 +217,7 @@ class PriceRecalcDialog(tk.Toplevel):
                         label TEXT NOT NULL,
                         mode TEXT NOT NULL DEFAULT 'inherit',
                         value_raw TEXT NOT NULL DEFAULT '',
+                        value_pct REAL NOT NULL DEFAULT 0,
                         sort_order INTEGER NOT NULL DEFAULT 0
                     )
                     """
@@ -232,6 +233,10 @@ class PriceRecalcDialog(tk.Toplevel):
                 if "value_raw" not in tier_cols:
                     conn.execute(
                         "ALTER TABLE qualitaets_stufen ADD COLUMN value_raw TEXT NOT NULL DEFAULT ''"
+                    )
+                if "value_pct" not in tier_cols:
+                    conn.execute(
+                        "ALTER TABLE qualitaets_stufen ADD COLUMN value_pct REAL NOT NULL DEFAULT 0"
                     )
                 if "sort_order" not in tier_cols:
                     conn.execute(
@@ -261,17 +266,17 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
 
                 defaults = [
-                    ("PREMIUM", "Premium-Kunde", "pct", "0", 10),
-                    ("STANDARD", "Standard-Kunde", "inherit", "", 20),
-                    ("VOLL", "Volle Weitergabe", "pct", "100", 30),
+                    ("PREMIUM", "Premium-Kunde", "pct", "0", 0.0, 10),
+                    ("STANDARD", "Standard-Kunde", "inherit", "", 0.0, 20),
+                    ("VOLL", "Volle Weitergabe", "pct", "100", 100.0, 30),
                 ]
-                for code, label, mode, raw, order in defaults:
+                for code, label, mode, raw, pct, order in defaults:
                     conn.execute(
                         """
-                        INSERT OR IGNORE INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
-                        VALUES(?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO qualitaets_stufen(code, label, mode, value_raw, value_pct, sort_order)
+                        VALUES(?, ?, ?, ?, ?, ?)
                         """,
-                        (code, label, mode, raw, order),
+                        (code, label, mode, raw, pct, order),
                     )
         finally:
             conn.close()
@@ -453,11 +458,18 @@ class PriceRecalcDialog(tk.Toplevel):
                 for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
             }
             order_expr = "sort_order, code" if "sort_order" in cols else "code"
-            raw_col = "value_raw" if "value_raw" in cols else ("raw_value" if "raw_value" in cols else "''")
-            sort_col = "sort_order" if "sort_order" in cols else "0"
-            mode_col = "mode" if "mode" in cols else "'inherit'"
+            if "value_raw" in cols:
+                raw_expr = "value_raw"
+            elif "raw_value" in cols:
+                raw_expr = "raw_value"
+            elif "value_pct" in cols:
+                raw_expr = "CAST(value_pct AS TEXT)"
+            else:
+                raw_expr = "''"
+            sort_expr = "sort_order" if "sort_order" in cols else "0"
+            mode_expr = "mode" if "mode" in cols else "'inherit'"
             rows = conn.execute(
-                f"SELECT code, label, {mode_col} AS mode, {raw_col} AS value_raw, {sort_col} AS sort_order "
+                f"SELECT code, label, {mode_expr} AS mode, {raw_expr} AS value_raw, {sort_expr} AS sort_order "
                 f"FROM qualitaets_stufen ORDER BY {order_expr}"
             ).fetchall()
             self.tiers_cache = [
@@ -695,21 +707,40 @@ class PriceRecalcDialog(tk.Toplevel):
             label = v_label.get().strip() or code
             mode = DE_TO_MODE.get(v_mode_de.get(), "inherit")
             raw = v_raw.get().strip()
+            pct_val = float(to_decimal(raw, "0"))
             try:
                 conn = self._open_db(read_only=False)
                 try:
+                    cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
+                    }
                     with conn:
-                        conn.execute(
-                            """
-                            INSERT INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
-                            VALUES(?, ?, ?, ?, 50)
-                            ON CONFLICT(code) DO UPDATE SET
-                                label=excluded.label,
-                                mode=excluded.mode,
-                                value_raw=excluded.value_raw
-                            """,
-                            (code, label, mode, raw),
-                        )
+                        if "value_pct" in cols:
+                            conn.execute(
+                                """
+                                INSERT INTO qualitaets_stufen(code, label, mode, value_raw, value_pct, sort_order)
+                                VALUES(?, ?, ?, ?, ?, 50)
+                                ON CONFLICT(code) DO UPDATE SET
+                                    label=excluded.label,
+                                    mode=excluded.mode,
+                                    value_raw=excluded.value_raw,
+                                    value_pct=excluded.value_pct
+                                """,
+                                (code, label, mode, raw, pct_val),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
+                                VALUES(?, ?, ?, ?, 50)
+                                ON CONFLICT(code) DO UPDATE SET
+                                    label=excluded.label,
+                                    mode=excluded.mode,
+                                    value_raw=excluded.value_raw
+                                """,
+                                (code, label, mode, raw),
+                            )
                 finally:
                     conn.close()
                 self._load_tiers()
