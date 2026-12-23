@@ -218,6 +218,8 @@ class PriceRecalcDialog(tk.Toplevel):
                         mode TEXT NOT NULL DEFAULT 'inherit',
                         value_raw TEXT NOT NULL DEFAULT '',
                         value_pct REAL NOT NULL DEFAULT 0,
+                        ratio_num REAL NOT NULL DEFAULT 0,
+                        ratio_den REAL NOT NULL DEFAULT 1,
                         sort_order INTEGER NOT NULL DEFAULT 0
                     )
                     """
@@ -237,6 +239,14 @@ class PriceRecalcDialog(tk.Toplevel):
                 if "value_pct" not in tier_cols:
                     conn.execute(
                         "ALTER TABLE qualitaets_stufen ADD COLUMN value_pct REAL NOT NULL DEFAULT 0"
+                    )
+                if "ratio_num" not in tier_cols:
+                    conn.execute(
+                        "ALTER TABLE qualitaets_stufen ADD COLUMN ratio_num REAL NOT NULL DEFAULT 0"
+                    )
+                if "ratio_den" not in tier_cols:
+                    conn.execute(
+                        "ALTER TABLE qualitaets_stufen ADD COLUMN ratio_den REAL NOT NULL DEFAULT 1"
                     )
                 if "sort_order" not in tier_cols:
                     conn.execute(
@@ -266,17 +276,19 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
 
                 defaults = [
-                    ("PREMIUM", "Premium-Kunde", "pct", "0", 0.0, 10),
-                    ("STANDARD", "Standard-Kunde", "inherit", "", 0.0, 20),
-                    ("VOLL", "Volle Weitergabe", "pct", "100", 100.0, 30),
+                    ("PREMIUM", "Premium-Kunde", "pct", "0", 0.0, 0.0, 1.0, 10),
+                    ("STANDARD", "Standard-Kunde", "inherit", "", 0.0, 0.0, 1.0, 20),
+                    ("VOLL", "Volle Weitergabe", "pct", "100", 100.0, 0.0, 1.0, 30),
                 ]
-                for code, label, mode, raw, pct, order in defaults:
+                for code, label, mode, raw, pct, r_num, r_den, order in defaults:
                     conn.execute(
                         """
-                        INSERT OR IGNORE INTO qualitaets_stufen(code, label, mode, value_raw, value_pct, sort_order)
-                        VALUES(?, ?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO qualitaets_stufen(
+                            code, label, mode, value_raw, value_pct, ratio_num, ratio_den, sort_order
+                        )
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (code, label, mode, raw, pct, order),
+                        (code, label, mode, raw, pct, r_num, r_den, order),
                     )
         finally:
             conn.close()
