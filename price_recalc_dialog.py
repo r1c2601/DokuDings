@@ -314,6 +314,49 @@ class PriceRecalcDialog(tk.Toplevel):
                         "ALTER TABLE kunden_preise ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
                     )
 
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS preis_historie (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kunde_id INTEGER NOT NULL,
+                        jahr INTEGER NOT NULL DEFAULT 0,
+                        klasse_code INTEGER NOT NULL DEFAULT 0,
+                        basis_preis REAL NOT NULL DEFAULT 0,
+                        neuer_preis REAL NOT NULL DEFAULT 0,
+                        prozent_angewendet REAL NOT NULL DEFAULT 0,
+                        quelle TEXT NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+                hist_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(preis_historie)").fetchall()
+                }
+                if "jahr" not in hist_cols:
+                    conn.execute(
+                        "ALTER TABLE preis_historie ADD COLUMN jahr INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "klasse_code" not in hist_cols:
+                    conn.execute(
+                        "ALTER TABLE preis_historie ADD COLUMN klasse_code INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "basis_preis" not in hist_cols:
+                    conn.execute(
+                        "ALTER TABLE preis_historie ADD COLUMN basis_preis REAL NOT NULL DEFAULT 0"
+                    )
+                if "neuer_preis" not in hist_cols:
+                    conn.execute(
+                        "ALTER TABLE preis_historie ADD COLUMN neuer_preis REAL NOT NULL DEFAULT 0"
+                    )
+                if "prozent_angewendet" not in hist_cols:
+                    conn.execute(
+                        "ALTER TABLE preis_historie ADD COLUMN prozent_angewendet REAL NOT NULL DEFAULT 0"
+                    )
+                if "quelle" not in hist_cols:
+                    conn.execute(
+                        "ALTER TABLE preis_historie ADD COLUMN quelle TEXT NOT NULL DEFAULT ''"
+                    )
+
                 kunden_cols = {
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(kunden)").fetchall()
