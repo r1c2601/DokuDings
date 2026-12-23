@@ -212,6 +212,10 @@ class PriceRecalcDialog(tk.Toplevel):
     def _open_db(self, read_only: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+        except Exception:
+            pass
         if read_only:
             try:
                 conn.execute("PRAGMA query_only = ON")
@@ -243,38 +247,18 @@ class PriceRecalcDialog(tk.Toplevel):
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
                 }
-                if "description" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN description TEXT NOT NULL DEFAULT ''"
-                    )
-                if "mode" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN mode TEXT NOT NULL DEFAULT 'inherit'"
-                    )
-                if "value_raw" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN value_raw TEXT NOT NULL DEFAULT ''"
-                    )
-                if "value_pct" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN value_pct REAL NOT NULL DEFAULT 0"
-                    )
-                if "ratio_num" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN ratio_num REAL NOT NULL DEFAULT 0"
-                    )
-                if "ratio_den" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN ratio_den REAL NOT NULL DEFAULT 1"
-                    )
-                if "cap_pct" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN cap_pct REAL NOT NULL DEFAULT 0"
-                    )
-                if "sort_order" not in tier_cols:
-                    conn.execute(
-                        "ALTER TABLE qualitaets_stufen ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
-                    )
+                for col, ddl in (
+                    ("description", "TEXT NOT NULL DEFAULT ''"),
+                    ("mode", "TEXT NOT NULL DEFAULT 'inherit'"),
+                    ("value_raw", "TEXT NOT NULL DEFAULT ''"),
+                    ("value_pct", "REAL NOT NULL DEFAULT 0"),
+                    ("ratio_num", "REAL NOT NULL DEFAULT 0"),
+                    ("ratio_den", "REAL NOT NULL DEFAULT 1"),
+                    ("cap_pct", "REAL NOT NULL DEFAULT 0"),
+                    ("sort_order", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if col not in tier_cols:
+                        conn.execute(f"ALTER TABLE qualitaets_stufen ADD COLUMN {col} {ddl}")
 
                 conn.execute(
                     """
@@ -293,26 +277,15 @@ class PriceRecalcDialog(tk.Toplevel):
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()
                 }
-                if "position_label" not in price_cols:
-                    conn.execute(
-                        "ALTER TABLE kunden_preise ADD COLUMN position_label TEXT NOT NULL DEFAULT 'Position'"
-                    )
-                if "base_price" not in price_cols:
-                    conn.execute(
-                        "ALTER TABLE kunden_preise ADD COLUMN base_price REAL NOT NULL DEFAULT 0"
-                    )
-                if "override_mode" not in price_cols:
-                    conn.execute(
-                        "ALTER TABLE kunden_preise ADD COLUMN override_mode TEXT NOT NULL DEFAULT 'inherit'"
-                    )
-                if "override_raw" not in price_cols:
-                    conn.execute(
-                        "ALTER TABLE kunden_preise ADD COLUMN override_raw TEXT NOT NULL DEFAULT ''"
-                    )
-                if "sort_order" not in price_cols:
-                    conn.execute(
-                        "ALTER TABLE kunden_preise ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
-                    )
+                for col, ddl in (
+                    ("position_label", "TEXT NOT NULL DEFAULT 'Position'"),
+                    ("base_price", "REAL NOT NULL DEFAULT 0"),
+                    ("override_mode", "TEXT NOT NULL DEFAULT 'inherit'"),
+                    ("override_raw", "TEXT NOT NULL DEFAULT ''"),
+                    ("sort_order", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if col not in price_cols:
+                        conn.execute(f"ALTER TABLE kunden_preise ADD COLUMN {col} {ddl}")
 
                 conn.execute(
                     """
@@ -332,30 +305,16 @@ class PriceRecalcDialog(tk.Toplevel):
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(preis_historie)").fetchall()
                 }
-                if "jahr" not in hist_cols:
-                    conn.execute(
-                        "ALTER TABLE preis_historie ADD COLUMN jahr INTEGER NOT NULL DEFAULT 0"
-                    )
-                if "klasse_code" not in hist_cols:
-                    conn.execute(
-                        "ALTER TABLE preis_historie ADD COLUMN klasse_code INTEGER NOT NULL DEFAULT 0"
-                    )
-                if "basis_preis" not in hist_cols:
-                    conn.execute(
-                        "ALTER TABLE preis_historie ADD COLUMN basis_preis REAL NOT NULL DEFAULT 0"
-                    )
-                if "neuer_preis" not in hist_cols:
-                    conn.execute(
-                        "ALTER TABLE preis_historie ADD COLUMN neuer_preis REAL NOT NULL DEFAULT 0"
-                    )
-                if "prozent_angewendet" not in hist_cols:
-                    conn.execute(
-                        "ALTER TABLE preis_historie ADD COLUMN prozent_angewendet REAL NOT NULL DEFAULT 0"
-                    )
-                if "quelle" not in hist_cols:
-                    conn.execute(
-                        "ALTER TABLE preis_historie ADD COLUMN quelle TEXT NOT NULL DEFAULT ''"
-                    )
+                for col, ddl in (
+                    ("jahr", "INTEGER NOT NULL DEFAULT 0"),
+                    ("klasse_code", "INTEGER NOT NULL DEFAULT 0"),
+                    ("basis_preis", "REAL NOT NULL DEFAULT 0"),
+                    ("neuer_preis", "REAL NOT NULL DEFAULT 0"),
+                    ("prozent_angewendet", "REAL NOT NULL DEFAULT 0"),
+                    ("quelle", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col not in hist_cols:
+                        conn.execute(f"ALTER TABLE preis_historie ADD COLUMN {col} {ddl}")
 
                 kunden_cols = {
                     str(r["name"])
@@ -383,6 +342,34 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
         finally:
             conn.close()
+
+    def _load_all_customer_prices_map(self) -> dict[int, list[CustomerPriceItem]]:
+        grouped: dict[int, list[CustomerPriceItem]] = {}
+        conn = self._open_db(read_only=True)
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, kunde_id, position_label, base_price, override_mode, override_raw, sort_order
+                FROM kunden_preise
+                ORDER BY kunde_id, sort_order, id
+                """
+            ).fetchall()
+            for r in rows:
+                kid = int(r["kunde_id"])
+                grouped.setdefault(kid, []).append(
+                    CustomerPriceItem(
+                        id=int(r["id"]),
+                        kunde_id=kid,
+                        position_label=str(r["position_label"] or "Position"),
+                        base_price=to_decimal(r["base_price"], "0"),
+                        override_mode=str(r["override_mode"] or "inherit"),
+                        override_raw=str(r["override_raw"] or ""),
+                        sort_order=int(r["sort_order"] or 0),
+                    )
+                )
+        finally:
+            conn.close()
+        return grouped
 
     def _save_customer_prices_direct(self, kunde_id: int, items: list[CustomerPriceItem]) -> None:
         conn = self._open_db(read_only=False)
@@ -665,46 +652,51 @@ class PriceRecalcDialog(tk.Toplevel):
         self._refresh_start_ampel()
 
     def _recalc_preview(self) -> None:
-        tariff = to_decimal(self.v_tariff.get(), "0")
-        tiers = self._tiers_map()
-        enabled_count = 0
+        self.configure(cursor="watch")
+        try:
+            tariff = to_decimal(self.v_tariff.get(), "0")
+            tiers = self._tiers_map()
+            prices_map = self._load_all_customer_prices_map()
+            enabled_count = 0
 
-        for r in self.rows_data:
-            tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
-            items = load_customer_prices(self.db_path, r.kunde_id)
-            if items:
-                alt_sum = Decimal("0")
-                neu_sum = Decimal("0")
-                for it in items:
-                    eff = compute_item_effective_pct(it, tier, tariff)
-                    neu_it = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
+            for r in self.rows_data:
+                tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
+                items = prices_map.get(r.kunde_id, [])
+                if items:
+                    alt_sum = Decimal("0")
+                    neu_sum = Decimal("0")
+                    for it in items:
+                        eff = compute_item_effective_pct(it, tier, tariff)
+                        neu_it = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        alt_sum += it.base_price
+                        neu_sum += neu_it
+                    r.alter_preis = alt_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    r.neuer_preis = neu_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                else:
+                    dummy = CustomerPriceItem(
+                        id=None,
+                        kunde_id=r.kunde_id,
+                        position_label="Basis",
+                        base_price=r.alter_preis,
+                        override_mode="inherit",
+                        override_raw="",
+                        sort_order=10,
+                    )
+                    eff = compute_item_effective_pct(dummy, tier, tariff)
+                    r.neuer_preis = (r.alter_preis * (Decimal("1") + eff / Decimal("100"))).quantize(
                         Decimal("0.01"), rounding=ROUND_HALF_UP
                     )
-                    alt_sum += it.base_price
-                    neu_sum += neu_it
-                r.alter_preis = alt_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                r.neuer_preis = neu_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            else:
-                dummy = CustomerPriceItem(
-                    id=None,
-                    kunde_id=r.kunde_id,
-                    position_label="Basis",
-                    base_price=r.alter_preis,
-                    override_mode="inherit",
-                    override_raw="",
-                    sort_order=10,
-                )
-                eff = compute_item_effective_pct(dummy, tier, tariff)
-                r.neuer_preis = (r.alter_preis * (Decimal("1") + eff / Decimal("100"))).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
-            r.differenz = (r.neuer_preis - r.alter_preis).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get():
-                enabled_count += 1
+                r.differenz = (r.neuer_preis - r.alter_preis).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if self.pass_vars.get(r.kunde_id) and self.pass_vars[r.kunde_id].get():
+                    enabled_count += 1
 
-        self._render_tree()
-        self._refresh_start_ampel()
-        self.status_var.set(f"Vorschau: {len(self.rows_data)} Kunden · Freigegeben: {enabled_count}")
+            self._render_tree()
+            self._refresh_start_ampel()
+            self.status_var.set(f"Vorschau: {len(self.rows_data)} Kunden · Freigegeben: {enabled_count}")
+        finally:
+            self.configure(cursor="")
 
     def _render_tree(self) -> None:
         tiers = self._tiers_map()
@@ -1110,27 +1102,31 @@ class PriceRecalcDialog(tk.Toplevel):
 
         tariff = to_decimal(self.v_tariff.get(), "0")
         tiers = self._tiers_map()
+        prices_map = self._load_all_customer_prices_map()
+
+        eff_rows: list[tuple[_CustomerPreviewRow, float]] = []
+        for r in selected:
+            tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
+            items = prices_map.get(r.kunde_id, [])
+            if items:
+                eff = compute_item_effective_pct(items[0], tier, tariff)
+            else:
+                dummy = CustomerPriceItem(
+                    id=None,
+                    kunde_id=r.kunde_id,
+                    position_label="Basis",
+                    base_price=r.alter_preis,
+                    override_mode="inherit",
+                    override_raw="",
+                    sort_order=10,
+                )
+                eff = compute_item_effective_pct(dummy, tier, tariff)
+            eff_rows.append((r, float(eff)))
 
         conn = self._open_db(read_only=False)
         try:
             with conn:
-                for r in selected:
-                    tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
-                    items = load_customer_prices(self.db_path, r.kunde_id)
-                    if items:
-                        eff = compute_item_effective_pct(items[0], tier, tariff)
-                    else:
-                        dummy = CustomerPriceItem(
-                            id=None,
-                            kunde_id=r.kunde_id,
-                            position_label="Basis",
-                            base_price=r.alter_preis,
-                            override_mode="inherit",
-                            override_raw="",
-                            sort_order=10,
-                        )
-                        eff = compute_item_effective_pct(dummy, tier, tariff)
-
+                for r, eff_val in eff_rows:
                     conn.execute(
                         """
                         UPDATE kunden
@@ -1150,7 +1146,7 @@ class PriceRecalcDialog(tk.Toplevel):
                             r.klasse_code,
                             float(r.alter_preis),
                             float(r.neuer_preis),
-                            float(eff),
+                            eff_val,
                             "precalc_4phase",
                         ),
                     )
