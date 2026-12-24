@@ -13,6 +13,11 @@ on:
         required: false
         default: true
         type: boolean
+      console_mode:
+        description: "Konsolenfenster für Diagnose aktivieren (--console statt --windowed)"
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: build-dokudings-${{ github.ref }}
@@ -73,11 +78,13 @@ jobs:
             $iconArgs = @("--icon", "piepmatz_button.ico")
           }
 
+          $modeFlag = if ("${{ inputs.console_mode }}" -eq "true") { "--console" } else { "--windowed" }
+
           pyinstaller `
             --clean `
             --noconfirm `
             --onedir `
-            --windowed `
+            $modeFlag `
             --name "DokuDings" `
             --paths "." `
             --hidden-import "PIL._tkinter_finder" `
