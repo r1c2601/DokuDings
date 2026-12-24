@@ -24,4 +24,7 @@ def _write_trace(msg: str) -> None:
         pass
 
 
-_write_trace(f"BOOT_HOOK frozen={getattr(sys, 'frozen', False)} exe={sys.executable} meipass={getattr(sys, '_MEIPASS', '')}")
+_write_trace(
+    f"BOOT_HOOK frozen={getattr(sys, 'frozen', False)} "
+    f"exe={sys.executable} meipass={getattr(sys, '_MEIPASS', '')}"
+)
