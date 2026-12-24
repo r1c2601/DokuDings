@@ -190,6 +190,164 @@ DEFAULT_PLACEHOLDER_ITEMS: list[tuple[str, str]] = [
 DEFAULT_PLACEHOLDERS = [code for code, _ in DEFAULT_PLACEHOLDER_ITEMS]
 
 
+class ModernScrollbar(tk.Canvas):
+    """Flacher, moderner Scrollbar-Ersatz (2026/27-Optik) für vertikale & horizontale Views."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        orient: str = "vertical",
+        command: Callable[..., Any] | None = None,
+        track_bg: str = "#eef3f7",
+        thumb_color: str = "#9fb3c8",
+        thumb_hover: str = "#627d98",
+        thumb_active: str = "#334e68",
+        thickness: int = 10,
+    ) -> None:
+        self._orient = "horizontal" if orient == "horizontal" else "vertical"
+        self._command = command
+        self._track_bg = track_bg
+        self._thumb_color = thumb_color
+        self._thumb_hover = thumb_hover
+        self._thumb_active = thumb_active
+        self._thickness = max(8, int(thickness))
+
+        kw: dict[str, Any] = {
+            "highlightthickness": 0,
+            "bd": 0,
+            "bg": self._track_bg,
+        }
+        if self._orient == "vertical":
+            kw["width"] = self._thickness
+        else:
+            kw["height"] = self._thickness
+
+        super().__init__(parent, **kw)
+
+        self._first = 0.0
+        self._last = 1.0
+        self._hover = False
+        self._dragging = False
+        self._drag_start_pos = 0
+        self._drag_start_first = 0.0
+
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self._redraw()
+
+    def set(self, first: Any, last: Any) -> None:
+        try:
+            f = max(0.0, min(1.0, float(first)))
+            l = max(f, min(1.0, float(last)))
+        except (TypeError, ValueError):
+            f, l = 0.0, 1.0
+        self._first = f
+        self._last = l
+        self._redraw()
+
+    def _thumb_rect(self) -> tuple[float, float, float, float] | None:
+        span = self._last - self._first
+        if span >= 0.999:
+            return None
+        w = max(1, self.winfo_width())
+        h = max(1, self.winfo_height())
+        pad = 2.0
+        min_thumb = 24.0
+
+        if self._orient == "vertical":
+            avail = max(1.0, h - 2 * pad)
+            t_len = max(min_thumb, span * avail)
+            t_pos = pad + self._first * max(0.0, avail - t_len)
+            return (pad, t_pos, w - pad, min(h - pad, t_pos + t_len))
+        avail = max(1.0, w - 2 * pad)
+        t_len = max(min_thumb, span * avail)
+        t_pos = pad + self._first * max(0.0, avail - t_len)
+        return (t_pos, pad, min(w - pad, t_pos + t_len), h - pad)
+
+    def _draw_round_rect(self, x1: float, y1: float, x2: float, y2: float, r: float, fill: str) -> None:
+        r = min(r, abs(x2 - x1) / 2.0, abs(y2 - y1) / 2.0)
+        pts = [
+            x1 + r, y1,
+            x2 - r, y1,
+            x2, y1,
+            x2, y1 + r,
+            x2, y2 - r,
+            x2, y2,
+            x2 - r, y2,
+            x1 + r, y2,
+            x1, y2,
+            x1, y2 - r,
+            x1, y1 + r,
+            x1, y1,
+        ]
+        self.create_polygon(pts, smooth=True, fill=fill, outline=fill)
+
+    def _redraw(self) -> None:
+        self.delete("all")
+        rect = self._thumb_rect()
+        if rect is None:
+            return
+        color = (
+            self._thumb_active
+            if self._dragging
+            else (self._thumb_hover if self._hover else self._thumb_color)
+        )
+        self._draw_round_rect(rect[0], rect[1], rect[2], rect[3], r=4.0, fill=color)
+
+    def _on_enter(self, _e=None) -> None:
+        self._hover = True
+        self._redraw()
+
+    def _on_leave(self, _e=None) -> None:
+        self._hover = False
+        if not self._dragging:
+            self._redraw()
+
+    def _on_press(self, event) -> None:
+        rect = self._thumb_rect()
+        if rect is None or not callable(self._command):
+            return
+        x1, y1, x2, y2 = rect
+        if x1 <= event.x <= x2 and y1 <= event.y <= y2:
+            self._dragging = True
+            self._drag_start_pos = event.y if self._orient == "vertical" else event.x
+            self._drag_start_first = self._first
+            self._redraw()
+            return
+        if self._orient == "vertical":
+            total = max(1.0, float(self.winfo_height()))
+            target = max(0.0, min(1.0, event.y / total))
+        else:
+            total = max(1.0, float(self.winfo_width()))
+            target = max(0.0, min(1.0, event.x / total))
+        self._command("moveto", target)
+
+    def _on_drag(self, event) -> None:
+        if not self._dragging or not callable(self._command):
+            return
+        rect = self._thumb_rect()
+        if rect is None:
+            return
+        if self._orient == "vertical":
+            total = max(1.0, float(self.winfo_height()))
+            t_len = max(1.0, rect[3] - rect[1])
+            delta = (event.y - self._drag_start_pos) / max(1.0, total - t_len)
+        else:
+            total = max(1.0, float(self.winfo_width()))
+            t_len = max(1.0, rect[2] - rect[0])
+            delta = (event.x - self._drag_start_pos) / max(1.0, total - t_len)
+        new_first = max(0.0, min(1.0, self._drag_start_first + delta))
+        self._command("moveto", new_first)
+
+    def _on_release(self, _event=None) -> None:
+        self._dragging = False
+        self._redraw()
+
+
 class _HoverTooltip:
     """Einfacher Mouseover-Tooltip für dynamischen Pfad-Status."""
 
@@ -449,16 +607,18 @@ class XPGlossButton(tk.Canvas):
     def _redraw(self) -> None:
         if self._state == tk.DISABLED:
             pal_key = "disabled"
-            vis_state = "disabled"
         else:
             pal_key = self._palette
             if self._pressed:
-                vis_state = "pressed"
+                pass
             elif self._hover:
-                vis_state = "hover"
-            else:
-                vis_state = "normal"
+                pass
 
+        vis_state = (
+            "disabled"
+            if self._state == tk.DISABLED
+            else ("pressed" if self._pressed else ("hover" if self._hover else "normal"))
+        )
         photo = self._factory.get_photo(pal_key, vis_state, self._width, self._height, self._radius)
         fg = XPGlossSkinFactory.PALETTES.get(pal_key, XPGlossSkinFactory.PALETTES["blue"])["fg"]
         fg_hex = f"#{fg[0]:02x}{fg[1]:02x}{fg[2]:02x}"
@@ -1298,7 +1458,7 @@ class DokuDingsApp(tk.Tk):
         inner.rowconfigure(0, weight=1)
 
         canvas = tk.Canvas(inner, bg="#ffffff", highlightthickness=0)
-        sb = ttk.Scrollbar(inner, orient=tk.VERTICAL, command=canvas.yview)
+        sb = ModernScrollbar(inner, orient="vertical", command=canvas.yview)
         rows_frame = tk.Frame(canvas, bg="#ffffff")
         rows_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         win_id = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
@@ -1943,8 +2103,8 @@ class DokuDingsApp(tk.Tk):
         self.tree.column("#0", width=62, minwidth=62, stretch=False, anchor="center")
         self.tree.grid(row=0, column=0, sticky="nsew")
 
-        ysb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
-        xsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
+        ysb = ModernScrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        xsb = ModernScrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
@@ -2198,7 +2358,7 @@ class DokuDingsApp(tk.Tk):
         frm.pack(fill=tk.BOTH, expand=True)
 
         canvas = tk.Canvas(frm, highlightthickness=0)
-        sb = ttk.Scrollbar(frm, orient="vertical", command=canvas.yview)
+        sb = ModernScrollbar(frm, orient="vertical", command=canvas.yview)
         inner = ttk.Frame(canvas)
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -2932,8 +3092,34 @@ class DokuDingsApp(tk.Tk):
 
     # --------------------------------------- Tab 4: Profil, Pfade, Logos & Backup
     def _build_tab_cfg(self) -> None:
-        f = self.tab_cfg
+        outer = self.tab_cfg
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+
+        canvas = tk.Canvas(outer, bg="#f4f7f9", highlightthickness=0)
+        vsb = ModernScrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+
+        f = ttk.Frame(canvas, padding=(2, 2, 8, 8))
+        win_id = canvas.create_window((0, 0), window=f, anchor="nw")
         f.columnconfigure(1, weight=1)
+
+        def _on_frame_configure(_e=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def _on_canvas_configure(event) -> None:
+            canvas.itemconfigure(win_id, width=event.width)
+
+        def _on_mousewheel(event) -> None:
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        f.bind("<Configure>", _on_frame_configure)
+        canvas.bind("<Configure>", _on_canvas_configure)
+        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
+        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
 
         db_box = ttk.LabelFrame(f, text="Datenbanken (data.db & me.db sauber getrennt)", padding=8)
         db_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
@@ -3096,9 +3282,9 @@ class DokuDingsApp(tk.Tk):
         prev_row = ttk.Frame(media_box)
         prev_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.sign_preview_lbl = ttk.Label(prev_row, text="(Keine Unterschrift)", relief=tk.GROOVE)
-        self.sign_preview_lbl.pack(side="left", padx=(0, 12), ipadx=8, ipady=6)
+        self.sign_preview_lbl.pack(side="left", padx=(0, 12), ipadx=8, ipady=2)
 
-        logo_frame = ttk.Frame(prev_row, relief=tk.GROOVE, borderwidth=1, width=220, height=96)
+        logo_frame = ttk.Frame(prev_row, relief=tk.GROOVE, borderwidth=1, width=200, height=72)
         logo_frame.pack(side="left", padx=(0, 10))
         logo_frame.pack_propagate(False)
         self.logo_preview_lbl = ttk.Label(logo_frame, text="(Kein Logo)", anchor="center")
@@ -3227,8 +3413,8 @@ class DokuDingsApp(tk.Tk):
         if not logo_path or not logo_path.exists():
             self.logo_preview_lbl.configure(text="(Kein Logo)", image="")
             return
-        target_h_px = max(24, min(88, int(round(self._get_logo_height_pt() * 1.1))))
-        max_w_px = 204
+        target_h_px = max(24, min(64, int(round(self._get_logo_height_pt() * 1.1))))
+        max_w_px = 186
         img = Image.open(logo_path).convert("RGBA")
         orig_w, orig_h = img.size
         if orig_h > 0:
@@ -3749,7 +3935,7 @@ class DokuDingsApp(tk.Tk):
             self.sign_preview_lbl.configure(text="(Keine Unterschrift)", image="")
             return
         img = Image.open(img_path).convert("RGBA")
-        img.thumbnail((240, 72))
+        img.thumbnail((240, 64))
         self.sign_preview_img = ImageTk.PhotoImage(img)
         self.sign_preview_lbl.configure(image=self.sign_preview_img, text="")
 
