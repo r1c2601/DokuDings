@@ -31,20 +31,18 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: |
-            requirements.txt
-            *.py
+          cache-dependency-path: requirements.txt
 
       - name: Abhängigkeiten installieren
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Syntax- & Modul-Check (inkl. preise_anpassungen_tab)
+      - name: Syntax- & Modul-Check
         shell: pwsh
         run: |
-          python -m py_compile main_dokudings.py preise_anpassungen_tab.py stammdaten_view.py
-          python -c "import importlib; [importlib.import_module(m) for m in ('preise_anpassungen_tab', 'stammdaten_view')]"
+          python -m py_compile main_dokudings.py preise_anpassungen_tab.py price_calc_engine.py price_recalc_dialog.py stammdaten_view.py
+          python -c "import importlib; [importlib.import_module(m) for m in ('preise_anpassungen_tab', 'price_calc_engine', 'price_recalc_dialog', 'stammdaten_view')]"
 
       - name: Alte Build-Artefakte & Cache aufräumen
         if: inputs.clean_build
@@ -86,6 +84,8 @@ jobs:
             --hidden-import "win32com.client" `
             --hidden-import "pypdf" `
             --hidden-import "preise_anpassungen_tab" `
+            --hidden-import "price_calc_engine" `
+            --hidden-import "price_recalc_dialog" `
             --hidden-import "stammdaten_view" `
             --exclude-module "matplotlib" `
             --exclude-module "scipy" `
