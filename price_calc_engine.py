@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Optional
+
+from db_core import connect_sqlite
 
 EUR_QUANT = Decimal("0.01")
 PCT_QUANT = Decimal("0.01")
+RATIO_PCT_QUANT = Decimal("0.0001")
 
 
 def to_decimal(value: Any, default: str = "0") -> Decimal:
@@ -16,17 +21,108 @@ def to_decimal(value: Any, default: str = "0") -> Decimal:
         return value
     if isinstance(value, (int, float)):
         return Decimal(str(value))
-    raw = str(value).strip().replace("€", "").replace("%", "").replace(" ", "")
+    raw = (
+        str(value)
+        .strip()
+        .replace("€", "")
+        .replace("%", "")
+        .replace(" ", "")
+        .replace("\u00a0", "")
+    )
     if not raw:
         return Decimal(default)
     if "," in raw and "." in raw:
-        raw = raw.replace(".", "").replace(",", ".") if raw.rfind(",") > raw.rfind(".") else raw.replace(",", "")
+        raw = (
+            raw.replace(".", "").replace(",", ".")
+            if raw.rfind(",") > raw.rfind(".")
+            else raw.replace(",", "")
+        )
     elif "," in raw:
         raw = raw.replace(",", ".")
     try:
         return Decimal(raw)
     except Exception:
         return Decimal(default)
+
+
+def parse_mode_value(
+    mode: str, raw_value: str
+) -> tuple[str, Decimal, Optional[int], Optional[int]]:
+    m = (mode or "pct").strip().lower()
+    txt = (raw_value or "").strip().replace("%", "").replace(" ", "")
+    if m == "ratio":
+        if "/" in txt:
+            left, right = txt.split("/", 1)
+            num, den = int(left.strip()), int(right.strip())
+            if den == 0:
+                raise ValueError("Nenner darf nicht 0 sein.")
+            frac = Fraction(num, den)
+            pct = (Decimal(frac.numerator) * Decimal("100")) / Decimal(
+                frac.denominator
+            )
+            return (
+                "ratio",
+                pct.quantize(RATIO_PCT_QUANT, rounding=ROUND_HALF_UP),
+                frac.numerator,
+                frac.denominator,
+            )
+        dec = to_decimal(txt)
+        frac = (
+            Fraction(dec / Decimal("100")).limit_denominator(1000)
+            if dec > Decimal("1")
+            else Fraction(dec).limit_denominator(1000)
+        )
+        pct = (
+            dec.quantize(RATIO_PCT_QUANT, rounding=ROUND_HALF_UP)
+            if dec > Decimal("1")
+            else (dec * Decimal("100")).quantize(
+                RATIO_PCT_QUANT, rounding=ROUND_HALF_UP
+            )
+        )
+        return "ratio", pct, frac.numerator, frac.denominator
+    return (
+        "pct",
+        to_decimal(txt).quantize(PCT_QUANT, rounding=ROUND_HALF_UP),
+        None,
+        None,
+    )
+
+
+@dataclass
+class QualityTier:
+    code: str
+    label: str
+    mode: str = "pct"
+    value_raw: str = ""
+    value_pct: Decimal = Decimal("0.00")
+    ratio_num: Optional[int] = None
+    ratio_den: Optional[int] = None
+    cap_pct: Optional[Decimal] = None
+    description: str = ""
+    sort_order: int = 100
+
+    def effective_pct(self, tariff_pct: Decimal) -> Decimal:
+        m = (self.mode or "pct").strip().lower()
+        if m == "inherit":
+            pct = tariff_pct
+        elif m == "ratio":
+            if self.ratio_num and self.ratio_den:
+                pct = (tariff_pct * Decimal(self.ratio_num)) / Decimal(self.ratio_den)
+            else:
+                pct = (tariff_pct * self.value_pct) / Decimal("100")
+        else:
+            pct = (
+                to_decimal(self.value_raw, str(self.value_pct))
+                if self.value_raw.strip()
+                else self.value_pct
+            )
+        if (
+            self.cap_pct is not None
+            and self.cap_pct > Decimal("0")
+            and pct > self.cap_pct
+        ):
+            pct = self.cap_pct
+        return pct
 
 
 @dataclass
@@ -51,4 +147,98 @@ class CalcPreviewRow:
     old_total: Decimal = Decimal("0.00")
     new_total: Decimal = Decimal("0.00")
     diff_eur: Decimal = Decimal("0.00")
+    rule_summary: str = ""
     pass_through: bool = False
+
+
+def ensure_price_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS qualitaets_stufen (
+            code TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT 'pct',
+            value_raw TEXT NOT NULL DEFAULT '',
+            value_pct REAL NOT NULL DEFAULT 0,
+            ratio_num INTEGER,
+            ratio_den INTEGER,
+            cap_pct REAL,
+            sort_order INTEGER NOT NULL DEFAULT 100
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO qualitaets_stufen
+            (code, label, description, mode, value_raw, value_pct, ratio_num, ratio_den, cap_pct, sort_order)
+        VALUES
+            ('PREMIUM', 'Premium-Kunde', 'Standard-Schutzstufe', 'pct', '0', 0.0, NULL, NULL, 0.0, 10),
+            ('STANDARD', 'Standard', 'Hälftige Tarifweitergabe', 'ratio', '1/2', 50.0, 1, 2, NULL, 20),
+            ('VOLL', '100% Weitergabe', 'Volle Weitergabe', 'pct', '100', 100.0, NULL, NULL, NULL, 30)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kunden_preise (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kunde_id INTEGER NOT NULL,
+            position_label TEXT NOT NULL DEFAULT 'Position',
+            base_price REAL NOT NULL DEFAULT 0,
+            last_base_price REAL,
+            override_mode TEXT NOT NULL DEFAULT 'inherit',
+            override_raw TEXT NOT NULL DEFAULT '',
+            sort_order INTEGER NOT NULL DEFAULT 10,
+            FOREIGN KEY(kunde_id) REFERENCES kunden(id) ON DELETE CASCADE
+        )
+        """
+    )
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
+    if "qualitaet_code" not in cols:
+        conn.execute("ALTER TABLE kunden ADD COLUMN qualitaet_code TEXT DEFAULT 'PREMIUM'")
+
+
+def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem]:
+    conn = connect_sqlite(db_path, read_only=False)
+    try:
+        with conn:
+            ensure_price_schema(conn)
+        rows = conn.execute(
+            "SELECT * FROM kunden_preise WHERE kunde_id = ? ORDER BY sort_order, id",
+            (kunde_id,),
+        ).fetchall()
+        return [
+            CustomerPriceItem(
+                id=int(r["id"]),
+                kunde_id=int(r["kunde_id"]),
+                position_label=str(r["position_label"] or "Position"),
+                base_price=to_decimal(r["base_price"]).quantize(
+                    EUR_QUANT, rounding=ROUND_HALF_UP
+                ),
+                override_mode=str(r["override_mode"] or "inherit"),
+                override_raw=str(r["override_raw"] or ""),
+                sort_order=int(r["sort_order"] or 10),
+            )
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def compute_item_effective_pct(
+    item: CustomerPriceItem, tier: QualityTier, tariff_pct: Decimal
+) -> Decimal:
+    mode = (item.override_mode or "inherit").strip().lower()
+    if mode in ("pct", "ratio") and item.override_raw.strip():
+        try:
+            _, pct_val, num, den = parse_mode_value(mode, item.override_raw)
+            if mode == "ratio":
+                return (
+                    (tariff_pct * Decimal(num)) / Decimal(den)
+                    if (num and den)
+                    else (tariff_pct * pct_val) / Decimal("100")
+                )
+            return pct_val
+        except Exception:
+            pass
+    return tier.effective_pct(tariff_pct)
