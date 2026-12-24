@@ -10,6 +10,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from db_core import connect_sqlite
+
 EUR_QUANT = Decimal("0.01")
 PCT_QUANT = Decimal("0.01")
 RATIO_PCT_QUANT = Decimal("0.0001")
@@ -79,31 +81,53 @@ def parse_mode_value(mode: str, raw_value: str) -> tuple[str, Decimal, Optional[
 class QualityTier:
     code: str
     label: str
-    mode: str = "pct"  # "pct" | "ratio"
+    mode: str = "pct"  # "inherit" | "pct" | "ratio"
+    value_raw: str = ""
     value_pct: Decimal = Decimal("0.00")
     ratio_num: Optional[int] = None
     ratio_den: Optional[int] = None
     cap_pct: Optional[Decimal] = None
     description: str = ""
+    sort_order: int = 100
 
     def effective_pct(self, tariff_pct: Decimal) -> Decimal:
-        if self.mode == "ratio":
+        m = (self.mode or "pct").strip().lower()
+        if m == "inherit":
+            pct = tariff_pct
+        elif m == "ratio":
             if self.ratio_num and self.ratio_den:
                 pct = (tariff_pct * Decimal(self.ratio_num)) / Decimal(self.ratio_den)
+            elif self.value_raw.strip():
+                try:
+                    _, p_val, num, den = parse_mode_value("ratio", self.value_raw)
+                    pct = (tariff_pct * Decimal(num)) / Decimal(den) if (num and den) else (tariff_pct * p_val) / Decimal("100")
+                except Exception:
+                    pct = (tariff_pct * self.value_pct) / Decimal("100")
             else:
                 pct = (tariff_pct * self.value_pct) / Decimal("100")
         else:
-            pct = self.value_pct
-        if self.cap_pct is not None and pct > self.cap_pct:
+            if self.value_raw.strip():
+                try:
+                    _, p_val, _, _ = parse_mode_value("pct", self.value_raw)
+                    pct = p_val
+                except Exception:
+                    pct = self.value_pct
+            else:
+                pct = self.value_pct
+        if self.cap_pct is not None and self.cap_pct > Decimal("0") and pct > self.cap_pct:
             pct = self.cap_pct
         return pct
 
     def display_rule(self, tariff_pct: Decimal) -> str:
-        if self.mode == "ratio":
-            frac_txt = f"{self.ratio_num}/{self.ratio_den}" if (self.ratio_num and self.ratio_den) else "Anteil"
+        m = (self.mode or "pct").strip().lower()
+        if m == "inherit":
+            return f"Tarif ({tariff_pct.quantize(PCT_QUANT, rounding=ROUND_HALF_UP)} %)"
+        if m == "ratio":
+            frac_txt = f"{self.ratio_num}/{self.ratio_den}" if (self.ratio_num and self.ratio_den) else (self.value_raw or "Anteil")
             eff = self.effective_pct(tariff_pct).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
             return f"{frac_txt} Tarif (≈ {eff} %)"
-        return f"{self.value_pct.quantize(PCT_QUANT, rounding=ROUND_HALF_UP)} % fest"
+        raw_val = self.value_raw.strip() or str(self.value_pct.quantize(PCT_QUANT, rounding=ROUND_HALF_UP))
+        return f"{raw_val} % fest"
 
 
 @dataclass
@@ -129,7 +153,7 @@ class CalcPreviewRow:
     new_total: Decimal = Decimal("0.00")
     diff_eur: Decimal = Decimal("0.00")
     rule_summary: str = ""
-    pass_through: bool = False  # Standard: Nein (bewusste Freigabe)
+    pass_through: bool = False
 
 
 def ensure_price_schema(conn: sqlite3.Connection) -> None:
@@ -138,26 +162,42 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS qualitaets_stufen (
             code TEXT PRIMARY KEY,
             label TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
             mode TEXT NOT NULL DEFAULT 'pct',
+            value_raw TEXT NOT NULL DEFAULT '',
             value_pct REAL NOT NULL DEFAULT 0,
             ratio_num INTEGER,
             ratio_den INTEGER,
             cap_pct REAL,
-            description TEXT DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 100
         )
         """
     )
+    tier_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()}
+    for col, ddl in (
+        ("description", "TEXT NOT NULL DEFAULT ''"),
+        ("mode", "TEXT NOT NULL DEFAULT 'pct'"),
+        ("value_raw", "TEXT NOT NULL DEFAULT ''"),
+        ("value_pct", "REAL NOT NULL DEFAULT 0"),
+        ("ratio_num", "INTEGER"),
+        ("ratio_den", "INTEGER"),
+        ("cap_pct", "REAL"),
+        ("sort_order", "INTEGER NOT NULL DEFAULT 100"),
+    ):
+        if col not in tier_cols:
+            conn.execute(f"ALTER TABLE qualitaets_stufen ADD COLUMN {col} {ddl}")
+
     conn.execute(
         """
         INSERT OR IGNORE INTO qualitaets_stufen
-            (code, label, mode, value_pct, ratio_num, ratio_den, cap_pct, description, sort_order)
+            (code, label, description, mode, value_raw, value_pct, ratio_num, ratio_den, cap_pct, sort_order)
         VALUES
-            ('PREMIUM', 'Premium-Kunde', 'pct', 0.0, NULL, NULL, 0.0, 'Standard-Schutzstufe', 10),
-            ('STANDARD', 'Standard', 'ratio', 50.0, 1, 2, NULL, 'Hälftige Tarifweitergabe', 20),
-            ('VOLL', '100% Weitergabe', 'pct', 100.0, NULL, NULL, NULL, 'Volle Weitergabe', 30)
+            ('PREMIUM', 'Premium-Kunde', 'Standard-Schutzstufe', 'pct', '0', 0.0, NULL, NULL, 0.0, 10),
+            ('STANDARD', 'Standard', 'Hälftige Tarifweitergabe', 'ratio', '1/2', 50.0, 1, 2, NULL, 20),
+            ('VOLL', '100% Weitergabe', 'Volle Weitergabe', 'pct', '100', 100.0, NULL, NULL, NULL, 30)
         """
     )
+
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS kunden_preise (
@@ -165,6 +205,7 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
             kunde_id INTEGER NOT NULL,
             position_label TEXT NOT NULL DEFAULT 'Position',
             base_price REAL NOT NULL DEFAULT 0,
+            last_base_price REAL,
             override_mode TEXT NOT NULL DEFAULT 'inherit',
             override_raw TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 10,
@@ -172,36 +213,35 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    price_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()}
+    if "last_base_price" not in price_cols:
+        conn.execute("ALTER TABLE kunden_preise ADD COLUMN last_base_price REAL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_kunden_preise_kunde ON kunden_preise(kunde_id)")
 
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
     if "qualitaet_code" not in cols:
         conn.execute("ALTER TABLE kunden ADD COLUMN qualitaet_code TEXT DEFAULT 'PREMIUM'")
 
-    # Bestehende Einzelpreise aus kunden.neuer_preis / alter_preis einmalig als Position 1 migrieren
-    kunden_rows = conn.execute(
-        "SELECT id, alter_preis, neuer_preis FROM kunden"
-    ).fetchall()
+    kunden_rows = conn.execute("SELECT id, alter_preis, neuer_preis FROM kunden").fetchall()
     for kr in kunden_rows:
         kid = int(kr["id"])
-        existing_cnt = conn.execute(
-            "SELECT COUNT(*) FROM kunden_preise WHERE kunde_id = ?", (kid,)
-        ).fetchone()[0]
+        existing_cnt = conn.execute("SELECT COUNT(*) FROM kunden_preise WHERE kunde_id = ?", (kid,)).fetchone()[0]
         if existing_cnt == 0:
-            raw_p = kr["neuer_preis"] if kr["neuer_preis"] not in (None, 0, 0.0) else kr["alter_preis"]
+            raw_p = kr["alter_preis"] if kr["alter_preis"] not in (None, 0, 0.0) else kr["neuer_preis"]
             price_val = float(to_decimal(raw_p).quantize(EUR_QUANT, rounding=ROUND_HALF_UP))
             conn.execute(
                 """
-                INSERT INTO kunden_preise(kunde_id, position_label, base_price, override_mode, override_raw, sort_order)
-                VALUES(?, 'Basispreis', ?, 'inherit', '', 10)
+                INSERT INTO kunden_preise(
+                    kunde_id, position_label, base_price, last_base_price, override_mode, override_raw, sort_order
+                )
+                VALUES(?, 'Basispreis', ?, NULL, 'inherit', '', 10)
                 """,
                 (kid, price_val),
             )
 
 
 def load_quality_tiers(db_path: Path) -> list[QualityTier]:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = connect_sqlite(db_path, read_only=False)
     try:
         with conn:
             ensure_price_schema(conn)
@@ -211,11 +251,13 @@ def load_quality_tiers(db_path: Path) -> list[QualityTier]:
                 code=str(r["code"]),
                 label=str(r["label"]),
                 mode=str(r["mode"] or "pct"),
+                value_raw=str(r["value_raw"] or ""),
                 value_pct=to_decimal(r["value_pct"]),
                 ratio_num=int(r["ratio_num"]) if r["ratio_num"] is not None else None,
                 ratio_den=int(r["ratio_den"]) if r["ratio_den"] is not None else None,
                 cap_pct=to_decimal(r["cap_pct"]) if r["cap_pct"] is not None else None,
                 description=str(r["description"] or ""),
+                sort_order=int(r["sort_order"] or 100),
             )
             for r in rows
         ]
@@ -223,77 +265,47 @@ def load_quality_tiers(db_path: Path) -> list[QualityTier]:
         conn.close()
 
 
-def upsert_quality_tier(db_path: Path, tier: QualityTier, sort_order: int = 100) -> None:
-    conn = sqlite3.connect(str(db_path))
+def upsert_quality_tier(db_path: Path, tier: QualityTier, sort_order: Optional[int] = None) -> None:
+    order_val = int(sort_order if sort_order is not None else tier.sort_order)
+    conn = connect_sqlite(db_path, read_only=False)
     try:
         with conn:
             ensure_price_schema(conn)
             conn.execute(
                 """
                 INSERT INTO qualitaets_stufen
-                    (code, label, mode, value_pct, ratio_num, ratio_den, cap_pct, description, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (code, label, description, mode, value_raw, value_pct, ratio_num, ratio_den, cap_pct, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(code) DO UPDATE SET
                     label=excluded.label,
+                    description=excluded.description,
                     mode=excluded.mode,
+                    value_raw=excluded.value_raw,
                     value_pct=excluded.value_pct,
                     ratio_num=excluded.ratio_num,
                     ratio_den=excluded.ratio_den,
                     cap_pct=excluded.cap_pct,
-                    description=excluded.description,
                     sort_order=excluded.sort_order
                 """,
                 (
                     tier.code,
                     tier.label,
+                    tier.description,
                     tier.mode,
+                    tier.value_raw,
                     float(tier.value_pct),
                     tier.ratio_num,
                     tier.ratio_den,
                     float(tier.cap_pct) if tier.cap_pct is not None else None,
-                    tier.description,
-                    sort_order,
+                    order_val,
                 ),
             )
     finally:
         conn.close()
 
 
-def delete_quality_tier(db_path: Path, code: str) -> tuple[bool, str]:
-    if code == "PREMIUM":
-        return False, "Die Standardstufe „Premium-Kunde“ kann nicht gelöscht werden."
-    conn = sqlite3.connect(str(db_path))
-    try:
-        with conn:
-            ensure_price_schema(conn)
-            used = conn.execute(
-                "SELECT COUNT(*) FROM kunden WHERE COALESCE(qualitaet_code, 'PREMIUM') = ?",
-                (code,),
-            ).fetchone()[0]
-            if used > 0:
-                return False, f"Stufe „{code}“ wird noch von {used} Kunden genutzt."
-            conn.execute("DELETE FROM qualitaets_stufen WHERE code = ?", (code,))
-        return True, "Gelöscht."
-    finally:
-        conn.close()
-
-
-def set_customer_quality_tier(db_path: Path, kunde_id: int, tier_code: str) -> None:
-    conn = sqlite3.connect(str(db_path))
-    try:
-        with conn:
-            ensure_price_schema(conn)
-            conn.execute(
-                "UPDATE kunden SET qualitaet_code = ?, aktualisiert_am = datetime('now','localtime') WHERE id = ?",
-                (tier_code, kunde_id),
-            )
-    finally:
-        conn.close()
-
-
 def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem]:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = connect_sqlite(db_path, read_only=False)
     try:
         with conn:
             ensure_price_schema(conn)
@@ -318,7 +330,7 @@ def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem
 
 
 def save_customer_prices(db_path: Path, kunde_id: int, items: list[CustomerPriceItem]) -> None:
-    conn = sqlite3.connect(str(db_path))
+    conn = connect_sqlite(db_path, read_only=False)
     try:
         with conn:
             ensure_price_schema(conn)
@@ -329,8 +341,10 @@ def save_customer_prices(db_path: Path, kunde_id: int, items: list[CustomerPrice
                 total += price_q
                 conn.execute(
                     """
-                    INSERT INTO kunden_preise(kunde_id, position_label, base_price, override_mode, override_raw, sort_order)
-                    VALUES(?, ?, ?, ?, ?, ?)
+                    INSERT INTO kunden_preise(
+                        kunde_id, position_label, base_price, last_base_price, override_mode, override_raw, sort_order
+                    )
+                    VALUES(?, ?, ?, NULL, ?, ?, ?)
                     """,
                     (
                         kunde_id,
@@ -345,29 +359,6 @@ def save_customer_prices(db_path: Path, kunde_id: int, items: list[CustomerPrice
                 "UPDATE kunden SET alter_preis = ?, aktualisiert_am = datetime('now','localtime') WHERE id = ?",
                 (float(total), kunde_id),
             )
-    finally:
-        conn.close()
-
-
-def apply_global_price_override(
-    db_path: Path,
-    override_mode: str,  # "inherit" | "pct" | "ratio"
-    override_raw: str,
-) -> int:
-    """Setzt für alle Kundenpositionen einheitlich einen globalen Modus/Wert oder zurück auf 'inherit'."""
-    mode = (override_mode or "inherit").strip().lower()
-    raw = "" if mode == "inherit" else (override_raw or "").strip()
-    if mode in ("pct", "ratio"):
-        parse_mode_value(mode, raw)  # validiert vorab
-    conn = sqlite3.connect(str(db_path))
-    try:
-        with conn:
-            ensure_price_schema(conn)
-            cur = conn.execute(
-                "UPDATE kunden_preise SET override_mode = ?, override_raw = ?",
-                (mode, raw),
-            )
-            return int(cur.rowcount or 0)
     finally:
         conn.close()
 
@@ -391,83 +382,6 @@ def compute_item_effective_pct(
     return tier.effective_pct(tariff_pct)
 
 
-def build_preview_rows(
-    db_path: Path,
-    tariff_pct: Decimal,
-    tiers_by_code: dict[str, QualityTier],
-) -> list[CalcPreviewRow]:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        with conn:
-            ensure_price_schema(conn)
-        kunden = conn.execute(
-            "SELECT id, extern_key, firma, person, COALESCE(qualitaet_code, 'PREMIUM') AS qcode "
-            "FROM kunden ORDER BY firma COLLATE NOCASE, id"
-        ).fetchall()
-        all_items_raw = conn.execute(
-            "SELECT * FROM kunden_preise ORDER BY kunde_id, sort_order, id"
-        ).fetchall()
-        items_by_kunde: dict[int, list[CustomerPriceItem]] = {}
-        for r in all_items_raw:
-            kid = int(r["kunde_id"])
-            items_by_kunde.setdefault(kid, []).append(
-                CustomerPriceItem(
-                    id=int(r["id"]),
-                    kunde_id=kid,
-                    position_label=str(r["position_label"] or "Position"),
-                    base_price=to_decimal(r["base_price"]).quantize(EUR_QUANT, rounding=ROUND_HALF_UP),
-                    override_mode=str(r["override_mode"] or "inherit"),
-                    override_raw=str(r["override_raw"] or ""),
-                    sort_order=int(r["sort_order"] or 10),
-                )
-            )
-
-        out: list[CalcPreviewRow] = []
-        for kr in kunden:
-            kid = int(kr["id"])
-            qcode = str(kr["qcode"] or "PREMIUM")
-            tier = tiers_by_code.get(qcode) or QualityTier(code=qcode, label=qcode, mode="pct", value_pct=Decimal("0"))
-            items = items_by_kunde.get(kid, [])
-
-            old_total = Decimal("0.00")
-            new_total = Decimal("0.00")
-            distinct_rules: set[str] = set()
-            for it in items:
-                eff_pct = compute_item_effective_pct(it, tier, tariff_pct)
-                factor = Decimal("1") + (eff_pct / Decimal("100"))
-                new_p = (it.base_price * factor).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
-                old_total += it.base_price
-                new_total += new_p
-                if it.override_mode in ("pct", "ratio") and it.override_raw.strip():
-                    distinct_rules.add(f"{it.override_raw.strip()} ({eff_pct.quantize(PCT_QUANT)}%)")
-                else:
-                    distinct_rules.add(tier.display_rule(tariff_pct))
-
-            diff_total = (new_total - old_total).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
-            rule_summary = (
-                f"{len(items)}x · " + (", ".join(sorted(distinct_rules)) if distinct_rules else "0 %")
-            )
-            out.append(
-                CalcPreviewRow(
-                    kunde_id=kid,
-                    extern_key=str(kr["extern_key"] or ""),
-                    firma=str(kr["firma"] or ""),
-                    person=str(kr["person"] or ""),
-                    tier_code=qcode,
-                    items=items,
-                    old_total=old_total.quantize(EUR_QUANT, rounding=ROUND_HALF_UP),
-                    new_total=new_total.quantize(EUR_QUANT, rounding=ROUND_HALF_UP),
-                    diff_eur=diff_total,
-                    rule_summary=rule_summary,
-                    pass_through=False,
-                )
-            )
-        return out
-    finally:
-        conn.close()
-
-
 def get_precalc_backup_dir() -> Path:
     base = Path(os.environ.get("TEMP") or os.environ.get("TMP") or Path.home())
     target = base / "DokuDings" / "precalc_backup"
@@ -480,8 +394,7 @@ def write_minimal_csv_backup(db_path: Path, rows: list[CalcPreviewRow]) -> Path:
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_csv = backup_dir / f"precalc_min_{stamp}.csv"
 
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = connect_sqlite(db_path, read_only=True)
     try:
         db_map = {
             int(r["id"]): dict(r)
@@ -529,64 +442,6 @@ def write_minimal_csv_backup(db_path: Path, rows: list[CalcPreviewRow]) -> Path:
     return out_csv
 
 
-def restore_from_minimal_csv(db_path: Path, csv_path: Path) -> int:
-    if not csv_path.exists():
-        raise FileNotFoundError(f"Backup-CSV nicht gefunden: {csv_path}")
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-        records = list(csv.DictReader(f, delimiter=";"))
-
-    grouped: dict[int, list[dict[str, str]]] = {}
-    key_to_id: dict[str, int] = {}
-
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        with conn:
-            ensure_price_schema(conn)
-            for r in conn.execute("SELECT id, extern_key FROM kunden").fetchall():
-                if r["extern_key"]:
-                    key_to_id[str(r["extern_key"]).strip()] = int(r["id"])
-
-            for rec in records:
-                ext_key = (rec.get("extern_key") or "").strip()
-                kid_raw = (rec.get("kunde_id") or "").strip()
-                kid = key_to_id.get(ext_key) or (int(kid_raw) if kid_raw.isdigit() else None)
-                if kid is None:
-                    continue
-                grouped.setdefault(kid, []).append(rec)
-                qcode = (rec.get("qualitaet_code") or "PREMIUM").strip() or "PREMIUM"
-                conn.execute(
-                    "UPDATE kunden SET qualitaet_code = ? WHERE id = ?",
-                    (qcode, kid),
-                )
-
-            for kid, recs in grouped.items():
-                conn.execute("DELETE FROM kunden_preise WHERE kunde_id = ?", (kid,))
-                total = Decimal("0.00")
-                for idx, rec in enumerate(recs, start=1):
-                    lbl = (rec.get("position_label") or f"Preis {idx}").strip()
-                    price_q = to_decimal(rec.get("base_price") or rec.get("alter_preis")).quantize(
-                        EUR_QUANT, rounding=ROUND_HALF_UP
-                    )
-                    mode = (rec.get("override_mode") or "inherit").strip()
-                    raw = (rec.get("override_raw") or "").strip()
-                    total += price_q
-                    conn.execute(
-                        """
-                        INSERT INTO kunden_preise(kunde_id, position_label, base_price, override_mode, override_raw, sort_order)
-                        VALUES(?, ?, ?, ?, ?, ?)
-                        """,
-                        (kid, lbl, float(price_q), mode, raw, idx * 10),
-                    )
-                conn.execute(
-                    "UPDATE kunden SET alter_preis = ?, aktualisiert_am = datetime('now','localtime') WHERE id = ?",
-                    (float(total), kid),
-                )
-    finally:
-        conn.close()
-    return len(grouped)
-
-
 def execute_four_phase_precalc(
     db_path: Path,
     target_year: int,
@@ -597,10 +452,11 @@ def execute_four_phase_precalc(
     """
     4-Phasen-Lauf:
     1/4 Backup nach %TEMP%\\DokuDings\\precalc_backup\\
-    2/4 Neuberechnung prüfen (Decimal / Fraction)
-    3/4 Schreibe Daten (nur freigegebene Kunden)
-    4/4 Feeding the toilet
+    2/4 Neuberechnung prüfen
+    3/4 Schreibe Daten (behält ursprünglichen base_price in last_base_price für Nachvollziehbarkeit)
+    4/4 Abschluss
     """
+
     def report(phase: int, text: str) -> None:
         if on_phase:
             on_phase(phase, text)
@@ -612,8 +468,7 @@ def execute_four_phase_precalc(
     approved = [r for r in preview_rows if r.pass_through]
 
     report(3, "Phase 3/4: Schreibe Daten in data.db…")
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = connect_sqlite(db_path, read_only=False)
     updated = 0
     try:
         with conn:
@@ -636,13 +491,16 @@ def execute_four_phase_precalc(
                     pct_values.append(eff_pct)
                     conn.execute(
                         """
-                        INSERT INTO kunden_preise(kunde_id, position_label, base_price, override_mode, override_raw, sort_order)
-                        VALUES(?, ?, ?, ?, ?, ?)
+                        INSERT INTO kunden_preise(
+                            kunde_id, position_label, base_price, last_base_price, override_mode, override_raw, sort_order
+                        )
+                        VALUES(?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             row.kunde_id,
                             it.position_label,
                             float(new_p),
+                            float(it.base_price),
                             it.override_mode,
                             it.override_raw,
                             idx * 10,
@@ -692,5 +550,5 @@ def execute_four_phase_precalc(
     finally:
         conn.close()
 
-    report(4, "Phase 4/4: Feeding the toilet…")
+    report(4, "Phase 4/4: Fertig.")
     return backup_csv, updated
