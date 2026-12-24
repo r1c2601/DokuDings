@@ -46,8 +46,8 @@ jobs:
       - name: Syntax- & Modul-Check
         shell: pwsh
         run: |
-          python -m py_compile main_dokudings.py preise_anpassungen_tab.py price_calc_engine.py price_recalc_dialog.py stammdaten_view.py
-          python -c "import importlib; [importlib.import_module(m) for m in ('preise_anpassungen_tab', 'price_calc_engine', 'price_recalc_dialog', 'stammdaten_view')]"
+          python -m py_compile main_dokudings.py setup_wizard.py preise_anpassungen_tab.py price_calc_engine.py ui_dialogs.py db_core.py main_dokudings_bootstrap_hook.py
+          python -c "import importlib; [importlib.import_module(m) for m in ('setup_wizard', 'preise_anpassungen_tab', 'price_calc_engine', 'ui_dialogs', 'db_core', 'main_dokudings_bootstrap_hook')]"
 
       - name: Alte Build-Artefakte & Cache aufräumen
         if: inputs.clean_build
@@ -90,10 +90,10 @@ jobs:
             --hidden-import "PIL._tkinter_finder" `
             --hidden-import "win32com.client" `
             --hidden-import "pypdf" `
+            --hidden-import "setup_wizard" `
             --hidden-import "preise_anpassungen_tab" `
             --hidden-import "price_calc_engine" `
-            --hidden-import "price_recalc_dialog" `
-            --hidden-import "stammdaten_view" `
+            --hidden-import "ui_dialogs" `
             --exclude-module "matplotlib" `
             --exclude-module "scipy" `
             --exclude-module "pandas" `
