@@ -77,7 +77,7 @@ jobs:
             --clean `
             --noconfirm `
             --onedir `
-            --console `
+            --windowed `
             --name "DokuDings" `
             --paths "." `
             --hidden-import "PIL._tkinter_finder" `
