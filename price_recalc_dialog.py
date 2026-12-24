@@ -13,10 +13,12 @@ from tkinter import messagebox, ttk
 from types import SimpleNamespace
 from typing import Callable, Optional
 
+from db_core import connect_sqlite
 from price_calc_engine import (
     CustomerPriceItem,
     QualityTier,
     compute_item_effective_pct,
+    ensure_price_schema,
     load_customer_prices,
     to_decimal,
 )
@@ -56,10 +58,6 @@ def _make_quality_tier(
             kwargs["mode"] = mode
         if "value_raw" in params:
             kwargs["value_raw"] = value_raw
-        elif "raw_value" in params:
-            kwargs["raw_value"] = value_raw
-        elif "wert" in params:
-            kwargs["wert"] = value_raw
         if "sort_order" in params:
             kwargs["sort_order"] = sort_order
         return QualityTier(**kwargs)
@@ -385,136 +383,13 @@ class PriceRecalcDialog(tk.Toplevel):
         self.update_idletasks()
 
     def _open_db(self, read_only: bool = False) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout = 30000")
-        except Exception:
-            pass
-        if read_only:
-            try:
-                conn.execute("PRAGMA query_only = ON")
-            except Exception:
-                pass
-        return conn
+        return connect_sqlite(self.db_path, read_only=read_only)
 
     def _ensure_schema_ready(self) -> None:
         conn = self._open_db(read_only=False)
         try:
             with conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS qualitaets_stufen (
-                        code TEXT PRIMARY KEY,
-                        label TEXT NOT NULL,
-                        description TEXT NOT NULL DEFAULT '',
-                        mode TEXT NOT NULL DEFAULT 'inherit',
-                        value_raw TEXT NOT NULL DEFAULT '',
-                        value_pct REAL NOT NULL DEFAULT 0,
-                        ratio_num REAL NOT NULL DEFAULT 0,
-                        ratio_den REAL NOT NULL DEFAULT 1,
-                        cap_pct REAL NOT NULL DEFAULT 0,
-                        sort_order INTEGER NOT NULL DEFAULT 0
-                    )
-                    """
-                )
-                tier_cols = {
-                    str(r["name"])
-                    for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
-                }
-                for col, ddl in (
-                    ("description", "TEXT NOT NULL DEFAULT ''"),
-                    ("mode", "TEXT NOT NULL DEFAULT 'inherit'"),
-                    ("value_raw", "TEXT NOT NULL DEFAULT ''"),
-                    ("value_pct", "REAL NOT NULL DEFAULT 0"),
-                    ("ratio_num", "REAL NOT NULL DEFAULT 0"),
-                    ("ratio_den", "REAL NOT NULL DEFAULT 1"),
-                    ("cap_pct", "REAL NOT NULL DEFAULT 0"),
-                    ("sort_order", "INTEGER NOT NULL DEFAULT 0"),
-                ):
-                    if col not in tier_cols:
-                        conn.execute(f"ALTER TABLE qualitaets_stufen ADD COLUMN {col} {ddl}")
-
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS kunden_preise (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        kunde_id INTEGER NOT NULL,
-                        position_label TEXT NOT NULL,
-                        base_price REAL NOT NULL DEFAULT 0,
-                        override_mode TEXT NOT NULL DEFAULT 'inherit',
-                        override_raw TEXT NOT NULL DEFAULT '',
-                        sort_order INTEGER NOT NULL DEFAULT 0
-                    )
-                    """
-                )
-                price_cols = {
-                    str(r["name"])
-                    for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()
-                }
-                for col, ddl in (
-                    ("position_label", "TEXT NOT NULL DEFAULT 'Position'"),
-                    ("base_price", "REAL NOT NULL DEFAULT 0"),
-                    ("override_mode", "TEXT NOT NULL DEFAULT 'inherit'"),
-                    ("override_raw", "TEXT NOT NULL DEFAULT ''"),
-                    ("sort_order", "INTEGER NOT NULL DEFAULT 0"),
-                ):
-                    if col not in price_cols:
-                        conn.execute(f"ALTER TABLE kunden_preise ADD COLUMN {col} {ddl}")
-
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS preis_historie (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        kunde_id INTEGER NOT NULL,
-                        jahr INTEGER NOT NULL DEFAULT 0,
-                        klasse_code INTEGER NOT NULL DEFAULT 0,
-                        basis_preis REAL NOT NULL DEFAULT 0,
-                        neuer_preis REAL NOT NULL DEFAULT 0,
-                        prozent_angewendet REAL NOT NULL DEFAULT 0,
-                        quelle TEXT NOT NULL DEFAULT ''
-                    )
-                    """
-                )
-                hist_cols = {
-                    str(r["name"])
-                    for r in conn.execute("PRAGMA table_info(preis_historie)").fetchall()
-                }
-                for col, ddl in (
-                    ("jahr", "INTEGER NOT NULL DEFAULT 0"),
-                    ("klasse_code", "INTEGER NOT NULL DEFAULT 0"),
-                    ("basis_preis", "REAL NOT NULL DEFAULT 0"),
-                    ("neuer_preis", "REAL NOT NULL DEFAULT 0"),
-                    ("prozent_angewendet", "REAL NOT NULL DEFAULT 0"),
-                    ("quelle", "TEXT NOT NULL DEFAULT ''"),
-                ):
-                    if col not in hist_cols:
-                        conn.execute(f"ALTER TABLE preis_historie ADD COLUMN {col} {ddl}")
-
-                kunden_cols = {
-                    str(r["name"])
-                    for r in conn.execute("PRAGMA table_info(kunden)").fetchall()
-                }
-                if "qualitaet_code" not in kunden_cols:
-                    conn.execute(
-                        "ALTER TABLE kunden ADD COLUMN qualitaet_code TEXT DEFAULT 'PREMIUM'"
-                    )
-
-                defaults = [
-                    ("PREMIUM", "Premium-Kunde", "", "pct", "0", 0.0, 0.0, 1.0, 0.0, 10),
-                    ("STANDARD", "Standard-Kunde", "", "inherit", "", 0.0, 0.0, 1.0, 0.0, 20),
-                    ("VOLL", "Volle Weitergabe", "", "pct", "100", 100.0, 0.0, 1.0, 0.0, 30),
-                ]
-                for code, label, desc, mode, raw, pct, r_num, r_den, cap_pct, order in defaults:
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO qualitaets_stufen(
-                            code, label, description, mode, value_raw, value_pct, ratio_num, ratio_den, cap_pct, sort_order
-                        )
-                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (code, label, desc, mode, raw, pct, r_num, r_den, cap_pct, order),
-                    )
+                ensure_price_schema(conn)
         finally:
             conn.close()
 
@@ -556,9 +431,9 @@ class PriceRecalcDialog(tk.Toplevel):
                     conn.execute(
                         """
                         INSERT INTO kunden_preise(
-                            kunde_id, position_label, base_price, override_mode, override_raw, sort_order
+                            kunde_id, position_label, base_price, last_base_price, override_mode, override_raw, sort_order
                         )
-                        VALUES(?, ?, ?, ?, ?, ?)
+                        VALUES(?, ?, ?, NULL, ?, ?, ?)
                         """,
                         (
                             kunde_id,
@@ -584,7 +459,6 @@ class PriceRecalcDialog(tk.Toplevel):
             anchor="w",
         ).pack(fill=tk.X)
 
-        # Zeile 1: Parameter, Aktualisieren, Vorschau, Optionen, Alle Filter löschen
         row1 = ttk.Frame(self, padding=(10, 8, 10, 4))
         row1.pack(fill=tk.X)
 
@@ -600,6 +474,9 @@ class PriceRecalcDialog(tk.Toplevel):
             side=tk.LEFT, padx=(0, 6)
         )
         ttk.Button(row1, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row1, text="Geänderte vormerken", command=self._bookmark_changed_customers).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
 
         opts_btn = ttk.Menubutton(row1, text="Optionen ▾")
         opts_menu = tk.Menu(opts_btn, tearoff=False)
@@ -620,7 +497,6 @@ class PriceRecalcDialog(tk.Toplevel):
         self.v_year.trace_add("write", lambda *_a: self._refresh_start_ampel())
         self.v_tariff.trace_add("write", lambda *_a: self._refresh_start_ampel())
 
-        # Zeile 2: Massenaktionen für markierte Zeilen + Schließen / Start
         row2 = ttk.Frame(self, padding=(10, 2, 10, 6))
         row2.pack(fill=tk.X)
 
@@ -664,7 +540,6 @@ class PriceRecalcDialog(tk.Toplevel):
 
         ttk.Button(row2, text="Schließen", command=self.destroy).pack(side=tk.RIGHT)
 
-        # Haupttabelle + Positions-Detailbereich
         pane = ttk.PanedWindow(self, orient=tk.VERTICAL)
         pane.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
 
@@ -731,7 +606,6 @@ class PriceRecalcDialog(tk.Toplevel):
         xsb.grid(row=1, column=0, sticky="ew")
         pane.add(wrap, weight=3)
 
-        # Detailbereich: Bestandspreise / Positionen des gewählten Kunden für Dokument-Übernahme
         pos_box = ttk.LabelFrame(pane, text="Positionen des gewählten Kunden (für Dokument-Übernahme)", padding=6)
         pos_box.columnconfigure(0, weight=1)
         pos_box.rowconfigure(1, weight=1)
@@ -773,6 +647,46 @@ class PriceRecalcDialog(tk.Toplevel):
         self.status_var = tk.StringVar(value="Bereit.")
         ttk.Label(self, textvariable=self.status_var, padding=(10, 2, 10, 8), foreground="#444444").pack(
             anchor=tk.W
+        )
+
+    def _changed_items_for_row(self, row: _CustomerPreviewRow, tariff: Decimal, tier: object) -> list[CustomerPriceItem]:
+        changed: list[CustomerPriceItem] = []
+        for it in self.prices_map.get(row.kunde_id, []):
+            eff = compute_item_effective_pct(it, tier, tariff)
+            neu = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            if (neu - it.base_price) != Decimal("0.00"):
+                changed.append(it)
+        return changed
+
+    def _bookmark_changed_customers(self) -> None:
+        if not self.on_positions_for_doc:
+            messagebox.showinfo("Hinweis", "Kein Versand-Puffer an diesen Dialog angebunden.", parent=self)
+            return
+        checked = self._checked_rows()
+        pool = checked if checked else list(self.rows_data)
+        tariff = to_decimal(self.v_tariff.get(), "0")
+        tiers = self._tiers_map()
+
+        bookmarked = 0
+        for r in pool:
+            tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
+            changed_items = self._changed_items_for_row(r, tariff, tier)
+            if r.differenz != Decimal("0.00") or changed_items:
+                self.on_positions_for_doc(r.kunde_id, changed_items)
+                bookmarked += 1
+
+        if bookmarked == 0:
+            messagebox.showinfo("Hinweis", "Keine geänderten Kunden zum Vormerken gefunden.", parent=self)
+            return
+
+        scope = "markierten" if checked else "allen"
+        self.status_var.set(f"{bookmarked} geänderte Kunden ({scope}) für Preis-Serienbrief vorgemerkt.")
+        messagebox.showinfo(
+            "Vorgemerkt",
+            f"{bookmarked} geänderte Kunde(n) wurden in den Preisänderungs-Puffer übernommen.",
+            parent=self,
         )
 
     def _row_to_display_dict(self, r: _CustomerPreviewRow) -> dict[str, str]:
@@ -884,17 +798,8 @@ class PriceRecalcDialog(tk.Toplevel):
     def _load_tiers(self) -> None:
         conn = self._open_db(read_only=True)
         try:
-            cols = {
-                str(r["name"])
-                for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
-            }
-            order_expr = "sort_order, code" if "sort_order" in cols else "code"
-            raw_expr = "value_raw" if "value_raw" in cols else ("raw_value" if "raw_value" in cols else "''")
-            sort_expr = "sort_order" if "sort_order" in cols else "0"
-            mode_expr = "mode" if "mode" in cols else "'inherit'"
             rows = conn.execute(
-                f"SELECT code, label, {mode_expr} AS mode, {raw_expr} AS value_raw, {sort_expr} AS sort_order "
-                f"FROM qualitaets_stufen ORDER BY {order_expr}"
+                "SELECT code, label, mode, value_raw, sort_order FROM qualitaets_stufen ORDER BY sort_order, code"
             ).fetchall()
             self.tiers_cache = [
                 _make_quality_tier(
@@ -1175,15 +1080,7 @@ class PriceRecalcDialog(tk.Toplevel):
             return
         tariff = to_decimal(self.v_tariff.get(), "0")
         tier = self._tiers_map().get(row.tier_code) or _make_quality_tier(code=row.tier_code, label=row.tier_code)
-        items = self.prices_map.get(row.kunde_id, [])
-        changed: list[CustomerPriceItem] = []
-        for it in items:
-            eff = compute_item_effective_pct(it, tier, tariff)
-            neu = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
-            if (neu - it.base_price) != Decimal("0.00"):
-                changed.append(it)
+        changed = self._changed_items_for_row(row, tariff, tier)
 
         if not changed:
             messagebox.showinfo("Hinweis", "Bei diesem Kunden gibt es aktuell keine geänderten Positionen.", parent=self)
@@ -1306,31 +1203,17 @@ class PriceRecalcDialog(tk.Toplevel):
             pct_val = float(to_decimal(raw, "0"))
             conn = self._open_db(read_only=False)
             try:
-                cols_info = {
-                    str(r["name"]) for r in conn.execute("PRAGMA table_info(qualitaets_stufen)").fetchall()
-                }
                 with conn:
-                    if "value_pct" in cols_info:
-                        conn.execute(
-                            """
-                            INSERT INTO qualitaets_stufen(code, label, mode, value_raw, value_pct, sort_order)
-                            VALUES(?, ?, ?, ?, ?, 50)
-                            ON CONFLICT(code) DO UPDATE SET
-                                label=excluded.label, mode=excluded.mode,
-                                value_raw=excluded.value_raw, value_pct=excluded.value_pct
-                            """,
-                            (code, label, mode, raw, pct_val),
-                        )
-                    else:
-                        conn.execute(
-                            """
-                            INSERT INTO qualitaets_stufen(code, label, mode, value_raw, sort_order)
-                            VALUES(?, ?, ?, ?, 50)
-                            ON CONFLICT(code) DO UPDATE SET
-                                label=excluded.label, mode=excluded.mode, value_raw=excluded.value_raw
-                            """,
-                            (code, label, mode, raw),
-                        )
+                    conn.execute(
+                        """
+                        INSERT INTO qualitaets_stufen(code, label, mode, value_raw, value_pct, sort_order)
+                        VALUES(?, ?, ?, ?, ?, 50)
+                        ON CONFLICT(code) DO UPDATE SET
+                            label=excluded.label, mode=excluded.mode,
+                            value_raw=excluded.value_raw, value_pct=excluded.value_pct
+                        """,
+                        (code, label, mode, raw, pct_val),
+                    )
             finally:
                 conn.close()
             dlg.destroy()
