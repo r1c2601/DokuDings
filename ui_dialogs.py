@@ -81,10 +81,16 @@ def run_first_start_wizard(parent: tk.Misc) -> bool:
 
     dlg = tk.Toplevel(parent)
     dlg.title(f"{APP_NAME} {APP_VERSION} – Ersteinrichtung")
-    dlg.transient(parent)
-    dlg.grab_set()
     dlg.resizable(False, False)
     dlg.geometry("680x360")
+    dlg.deiconify()
+    dlg.lift()
+    dlg.update_idletasks()
+    try:
+        dlg.focus_force()
+        dlg.grab_set()
+    except tk.TclError:
+        pass
 
     result = {"ok": False}
 
