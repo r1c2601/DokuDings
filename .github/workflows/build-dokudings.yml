@@ -46,8 +46,22 @@ jobs:
       - name: Syntax- & Modul-Check
         shell: pwsh
         run: |
-          python -m py_compile main_dokudings.py setup_wizard.py preise_anpassungen_tab.py price_calc_engine.py ui_dialogs.py db_core.py main_dokudings_bootstrap_hook.py
-          python -c "import importlib; [importlib.import_module(m) for m in ('setup_wizard', 'preise_anpassungen_tab', 'price_calc_engine', 'ui_dialogs', 'db_core', 'main_dokudings_bootstrap_hook')]"
+          $modules = @(
+            "main_dokudings.py",
+            "brief_engine.py",
+            "image_utils.py",
+            "stammdaten_view.py",
+            "price_recalc_dialog.py",
+            "setup_wizard.py",
+            "preise_anpassungen_tab.py",
+            "price_calc_engine.py",
+            "ui_dialogs.py",
+            "db_core.py",
+            "main_dokudings_bootstrap_hook.py",
+            "runtime_boot_hook.py"
+          )
+          python -m py_compile @modules
+          python -c "import importlib; [importlib.import_module(m[:-3]) for m in ('brief_engine.py','image_utils.py','stammdaten_view.py','price_recalc_dialog.py','setup_wizard.py','preise_anpassungen_tab.py','price_calc_engine.py','ui_dialogs.py','db_core.py','main_dokudings_bootstrap_hook.py')]"
 
       - name: Alte Build-Artefakte & Cache aufräumen
         if: inputs.clean_build
@@ -63,14 +77,10 @@ jobs:
         shell: pwsh
         run: |
           $addDataArgs = @()
-          if (Test-Path "piepmatz_button.ico") {
-            $addDataArgs += @("--add-data", "piepmatz_button.ico;.")
-          }
-          if (Test-Path "mailvorlage.oft") {
-            $addDataArgs += @("--add-data", "mailvorlage.oft;.")
-          }
-          if (Test-Path "placeholders.json") {
-            $addDataArgs += @("--add-data", "placeholders.json;.")
+          foreach ($f in @("piepmatz_button.ico", "mailvorlage.oft", "placeholders.json")) {
+            if (Test-Path $f) {
+              $addDataArgs += @("--add-data", "$f;.")
+            }
           }
 
           $iconArgs = @()
@@ -87,12 +97,17 @@ jobs:
             $modeFlag `
             --name "DokuDings" `
             --paths "." `
-            --hidden-import "PIL._tkinter_finder" `
+            --runtime-hook "runtime_boot_hook.py" `
+            --collect-all "PIL" `
             --hidden-import "win32com.client" `
+            --hidden-import "win32print" `
+            --hidden-import "win32api" `
             --hidden-import "pypdf" `
             --hidden-import "setup_wizard" `
             --hidden-import "preise_anpassungen_tab" `
             --hidden-import "price_calc_engine" `
+            --hidden-import "price_recalc_dialog" `
+            --hidden-import "stammdaten_view" `
             --hidden-import "ui_dialogs" `
             --exclude-module "matplotlib" `
             --exclude-module "scipy" `
