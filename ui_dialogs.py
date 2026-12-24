@@ -16,6 +16,45 @@ def add_footer(parent: tk.Widget) -> ttk.Frame:
     return bar
 
 
+def confirm_unsaved_changes(parent: tk.Misc, action_label: str = "Fortfahren") -> str:
+    result = {"choice": "cancel"}
+    dlg = tk.Toplevel(parent)
+    dlg.title(f"{APP_NAME} – Ungespeicherte Änderungen")
+    dlg.transient(parent)
+    dlg.grab_set()
+    dlg.resizable(False, False)
+
+    frame = ttk.Frame(dlg, padding=16)
+    frame.pack(fill=tk.BOTH, expand=True)
+    msg = (
+        f"Es liegen ungespeicherte Änderungen vor.\n\n"
+        f"Wie möchtest du vor „{action_label}“ verfahren?"
+    )
+    ttk.Label(frame, text=msg, justify=tk.LEFT, wraplength=380).pack(
+        anchor=tk.W, pady=(0, 14)
+    )
+
+    btns = ttk.Frame(frame)
+    btns.pack(fill=tk.X)
+
+    def choose(val: str) -> None:
+        result["choice"] = val
+        dlg.destroy()
+
+    ttk.Button(btns, text="Speichern & weiter", command=lambda: choose("save")).pack(
+        side=tk.LEFT, padx=(0, 6)
+    )
+    ttk.Button(btns, text="Verwerfen", command=lambda: choose("discard")).pack(
+        side=tk.LEFT, padx=(0, 6)
+    )
+    ttk.Button(btns, text="Abbrechen", command=lambda: choose("cancel")).pack(
+        side=tk.RIGHT
+    )
+    dlg.protocol("WM_DELETE_WINDOW", lambda: choose("cancel"))
+    dlg.wait_window()
+    return result["choice"]
+
+
 def confirm_disconnect_db(parent: tk.Misc, db_name: str) -> bool:
     return messagebox.askyesno(
         "Datenbank trennen",
