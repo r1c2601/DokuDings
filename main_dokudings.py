@@ -17,7 +17,21 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any, Callable
 
+
+def _trace_boot(msg: str) -> None:
+    try:
+        base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "DokuDings"
+        base.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with (base / "boot_trace.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+_trace_boot("MAIN_START")
 from PIL import Image, ImageDraw, ImageTk
+_trace_boot("IMPORT_PIL_OK")
 
 from brief_engine import (
     DEFAULT_LOGO_HEIGHT_PT,
@@ -45,6 +59,8 @@ from brief_engine import (
     win32com,
     write_log,
 )
+_trace_boot("IMPORT_BRIEF_ENGINE_OK")
+
 from db_core import (
     APP_VERSION,
     DEFAULT_LOCK_HEARTBEAT_SECONDS,
@@ -68,6 +84,8 @@ from db_core import (
     resolve_me_db_path,
     save_bootstrap,
 )
+_trace_boot("IMPORT_DB_CORE_OK")
+
 from image_utils import remove_white_background
 from preise_anpassungen_tab import PreiseAnpassungenTab, VersandPuffer
 from stammdaten_view import StammdatenView
@@ -77,6 +95,7 @@ from ui_dialogs import (
     confirm_unsaved_changes,
     run_first_start_wizard,
 )
+_trace_boot("IMPORT_UI_MODULES_OK")
 
 SYSTEM_DEFAULT_PRINTER_LABEL = "(Systemstandarddrucker)"
 PERSONAL_PROFILE_LABEL = "[Privat] Eigene Absenderzeile"
@@ -462,6 +481,7 @@ class DokuDingsApp(tk.Tk):
         self.title(f"DokuDings {APP_VERSION}")
         self.geometry("1280x900")
         self.minsize(1060, 760)
+        _trace_boot("APP_INIT_START")
 
         removed_prev, locked_prev = cleanup_preview_dir(max_age_hours=PREVIEW_MAX_AGE_HOURS)
         if removed_prev or locked_prev:
@@ -474,9 +494,13 @@ class DokuDingsApp(tk.Tk):
             except Exception as exc:
                 write_log("WARN", f"ICO-Icon konnte nicht geladen werden ({self.ico_file}): {exc}")
 
-        if needs_first_run():
+        first_run = needs_first_run()
+        _trace_boot(f"FIRST_RUN_CHECK needs={first_run}")
+        if first_run:
             self.withdraw()
+            self.update_idletasks()
             ok = run_first_start_wizard(self)
+            _trace_boot(f"FIRST_RUN_WIZARD_DONE ok={ok}")
             if not ok:
                 self.destroy()
                 return
@@ -551,6 +575,7 @@ class DokuDingsApp(tk.Tk):
         self.after(100, self._poll_job_queue)
         self.bind("<F4>", lambda _e: self._on_exit())
         self.protocol("WM_DELETE_WINDOW", self._on_exit)
+        _trace_boot("APP_INIT_DONE")
         write_log(
             "INFO",
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
@@ -4360,11 +4385,14 @@ class DokuDingsApp(tk.Tk):
 
 if __name__ == "__main__":
     try:
+        _trace_boot("MAIN_LOOP_ENTER")
         app = DokuDingsApp()
         app.mainloop()
+        _trace_boot("MAIN_LOOP_EXIT")
     except Exception as exc:
         log_file = get_log_path()
         tb = traceback.format_exc()
+        _trace_boot(f"FATAL: {exc}")
         write_log("FATAL", f"{exc}\n{tb}", log_path=log_file)
         try:
             root = tk.Tk()
