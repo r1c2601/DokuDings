@@ -677,6 +677,7 @@ class DokuDingsApp(tk.Tk):
         ttk.Label(
             status_box,
             textvariable=self.status_var,
+            foreground=PALETTE["accent"],
             font=("Segoe UI", 9, "bold"),
         ).pack(anchor=tk.W)
 
@@ -846,9 +847,12 @@ class DokuDingsApp(tk.Tk):
             side="left"
         )
         ttk.Button(body_hdr, text="Platzhalter verwalten…", command=self._open_placeholder_manager).pack(side="right")
-        ttk.Button(body_hdr, text="Platzhalter einfügen…", command=self._open_placeholder_menu).pack(
-            side="right", padx=(0, 6)
-        )
+        ttk.Button(
+            body_hdr,
+            text="Platzhalter einfügen…",
+            style="SoftAccent.TButton",
+            command=self._open_placeholder_menu,
+        ).pack(side="right", padx=(0, 6))
 
         tool_bar = ttk.Frame(body_box)
         tool_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
@@ -4140,28 +4144,3 @@ class DokuDingsApp(tk.Tk):
                 return
             if choice == "save":
                 self._save_settings_from_ui()
-        self._release_data_db_lock()
-        removed_prev, locked_prev = cleanup_preview_dir(max_age_hours=PREVIEW_MAX_AGE_HOURS)
-        if removed_prev or locked_prev:
-            write_log("INFO", f"Preview-Cleanup beim Beenden: {removed_prev} gelöscht, {locked_prev} gesperrt.")
-        self.destroy()
-
-
-if __name__ == "__main__":
-    try:
-        _trace_boot("MAIN_LOOP_ENTER")
-        app = DokuDingsApp()
-        app.mainloop()
-        _trace_boot("MAIN_LOOP_EXIT")
-    except Exception as exc:
-        log_file = get_log_path()
-        tb = traceback.format_exc()
-        _trace_boot(f"FATAL: {exc}")
-        write_log("FATAL", f"{exc}\n{tb}", log_path=log_file)
-        try:
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showerror("Startfehler", f"{exc}\n\nDetails in:\n{log_file}")
-            root.destroy()
-        except Exception:
-            pass
