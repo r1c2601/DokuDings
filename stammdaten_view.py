@@ -374,13 +374,16 @@ class StammdatenView(ttk.Frame):
     def __init__(
         self,
         parent: tk.Misc,
-        db_path: Path,
+        db_path: Optional[Path] = None,
+        get_db_path: Optional[Callable[[], Path]] = None,
         on_data_changed: Optional[Callable[[], None]] = None,
         on_positions_for_doc: Optional[Callable[[int, list[CustomerPriceItem]], None]] = None,
+        **kwargs,
     ) -> None:
         super().__init__(parent, padding=8)
-        self.db_path = Path(db_path)
-        self.on_data_changed = on_data_changed
+        self._static_db_path = Path(db_path) if db_path is not None else None
+        self._get_db_path = get_db_path
+        self.on_data_changed = on_data_changed or kwargs.get("on_changed")
         self.on_positions_for_doc = on_positions_for_doc
         self.read_only = False
 
@@ -390,6 +393,19 @@ class StammdatenView(ttk.Frame):
 
         self._ensure_schema_safe()
         self._build_ui()
+        self.reload()
+
+    @property
+    def db_path(self) -> Path:
+        if callable(self._get_db_path):
+            return Path(self._get_db_path())
+        if self._static_db_path is not None:
+            return self._static_db_path
+        raise ValueError("Kein Datenbankpfad (db_path oder get_db_path) übergeben.")
+
+    def set_db_path(self, db_path: Path) -> None:
+        self._static_db_path = Path(db_path)
+        self._get_db_path = None
         self.reload()
 
     def _connect(self, read_only: bool = False) -> sqlite3.Connection:
