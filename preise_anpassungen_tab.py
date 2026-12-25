@@ -10,7 +10,7 @@ from typing import Callable, Optional
 
 from brief_engine import write_log
 from db_core import connect_sqlite
-from price_calc_engine import ensure_price_schema
+from price_calc_engine import CustomerPriceItem, ensure_price_schema
 from price_recalc_dialog import PriceRecalcDialog
 
 
@@ -23,6 +23,21 @@ class VersandPuffer:
 
     def set_price_change(self, customers: list[dict[str, object]]) -> None:
         self.price_change_customers = list(customers)
+        self.mode = "price_change" if self.price_change_customers else "standard"
+
+    def upsert_price_change_entry(self, entry: dict[str, object]) -> None:
+        kid = entry.get("id")
+        if kid is None:
+            self.price_change_customers.append(entry)
+        else:
+            replaced = False
+            for idx, existing in enumerate(self.price_change_customers):
+                if existing.get("id") == kid:
+                    self.price_change_customers[idx] = entry
+                    replaced = True
+                    break
+            if not replaced:
+                self.price_change_customers.append(entry)
         self.mode = "price_change" if self.price_change_customers else "standard"
 
     def clear_price_change(self) -> None:
@@ -110,6 +125,10 @@ class PreiseAnpassungenTab(ttk.Frame):
         actions_menu.add_command(label="Geänderte vormerken", command=self._stage_changed)
         actions_menu.add_command(label="Markierte vormerken", command=self._stage_selected)
         actions_menu.add_command(label="Auswahl leeren", command=self._clear_buffer)
+        actions_menu.add_separator()
+        actions_menu.add_command(label="Katalog verwalten…", command=lambda: self._open_recalc("catalog"))
+        actions_menu.add_command(label="PG / DG-Gruppen verwalten…", command=lambda: self._open_recalc("groups"))
+        actions_menu.add_command(label="MwSt.-Sätze verwalten…", command=lambda: self._open_recalc("vat"))
         actions_menu.add_separator()
         actions_menu.add_command(label="Neu laden", command=self.reload_data)
         actions_btn["menu"] = actions_menu
@@ -322,6 +341,34 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.puffer.set_price_change(candidates)
         self.refresh_buffer_status()
 
+    def _stage_positions_from_dialog(self, kunde_id: int, items: list[CustomerPriceItem]) -> None:
+        base_row = next((dict(r) for r in self._rows if int(r["id"]) == int(kunde_id)), None)
+        if base_row is None:
+            base_row = {
+                "id": int(kunde_id),
+                "firma": f"Kunde #{kunde_id}",
+                "klasse": "",
+                "alt": 0.0,
+                "steigerung": 0.0,
+                "neu": 0.0,
+                "diff": 0.0,
+            }
+        base_row["positions"] = [
+            {
+                "id": it.id,
+                "label": it.position_label,
+                "gruppe_code": it.gruppe_code,
+                "katalog_id": it.katalog_id,
+                "base_price": str(it.base_price),
+                "kunden_delta_pct": str(it.kunden_delta_pct),
+                "mwst_pct": str(it.mwst_pct),
+                "brutto_aktiv": it.brutto_aktiv,
+            }
+            for it in items
+        ]
+        self.puffer.upsert_price_change_entry(base_row)
+        self.refresh_buffer_status()
+
     def _clear_buffer(self) -> None:
         if self.get_read_only():
             messagebox.showinfo(
@@ -333,7 +380,7 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.puffer.clear_price_change()
         self.refresh_buffer_status()
 
-    def _open_recalc(self) -> None:
+    def _open_recalc(self, subview: Optional[str] = None) -> None:
         if self.get_read_only():
             messagebox.showinfo(
                 "Nur lesend",
@@ -353,20 +400,20 @@ class PreiseAnpassungenTab(ttk.Frame):
                 "INFO",
                 f"Öffne PriceRecalcDialog | db={db_path} | jahr={target_year} | tarif={tarif}",
             )
-            try:
-                dlg = PriceRecalcDialog(
-                    parent=self.winfo_toplevel(),
-                    db_path=db_path,
-                    default_tarif_pct=tarif,
-                    target_year=target_year,
-                    on_completed=self._after_recalc,
-                )
-            except TypeError:
-                dlg = PriceRecalcDialog(
-                    self.winfo_toplevel(),
-                    db_path=db_path,
-                    on_completed=self._after_recalc,
-                )
+            dlg = PriceRecalcDialog(
+                parent=self.winfo_toplevel(),
+                db_path=db_path,
+                default_tarif_pct=tarif,
+                target_year=target_year,
+                on_completed=self._after_recalc,
+                on_positions_for_doc=self._stage_positions_from_dialog,
+            )
+            if subview == "catalog" and hasattr(dlg, "_open_catalog_dialog"):
+                dlg.after(60, dlg._open_catalog_dialog)
+            elif subview == "groups" and hasattr(dlg, "_open_groups_dialog"):
+                dlg.after(60, dlg._open_groups_dialog)
+            elif subview == "vat" and hasattr(dlg, "_open_vat_rates_dialog"):
+                dlg.after(60, dlg._open_vat_rates_dialog)
             dlg.wait_window()
         except Exception as exc:
             tb = traceback.format_exc()
