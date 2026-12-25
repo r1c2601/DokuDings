@@ -13,11 +13,6 @@ on:
         required: false
         default: true
         type: boolean
-      # console_mode:
-      #   description: "Konsolenfenster für Diagnose aktivieren (--console statt --windowed)"
-      #   required: false
-      #   default: false
-      #   type: boolean
 
 concurrency:
   group: build-dokudings-${{ github.ref }}
@@ -89,7 +84,6 @@ jobs:
             $iconArgs = @("--icon", "piepmatz_button.ico")
           }
 
-          # Für Diagnose bei Bedarf temporär auf "--console" umstellen:
           $modeFlag = "--windowed"
 
           pyinstaller `
