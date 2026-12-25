@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import sqlite3
 import tkinter as tk
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Callable, Optional
 
+from brief_engine import write_log
 from db_core import connect_sqlite
 from price_calc_engine import ensure_price_schema
 from price_recalc_dialog import PriceRecalcDialog
@@ -280,6 +282,11 @@ class PreiseAnpassungenTab(ttk.Frame):
 
     def _stage_changed(self) -> None:
         if self.get_read_only():
+            messagebox.showinfo(
+                "Nur lesend",
+                "Bitte data.db im Tab „Profil, Pfade & Logos“ für diese Sitzung entsperren.",
+                parent=self.winfo_toplevel(),
+            )
             return
         selected = {int(iid) for iid in self.tree.selection()}
         if selected:
@@ -301,6 +308,11 @@ class PreiseAnpassungenTab(ttk.Frame):
 
     def _stage_selected(self) -> None:
         if self.get_read_only():
+            messagebox.showinfo(
+                "Nur lesend",
+                "Bitte data.db im Tab „Profil, Pfade & Logos“ für diese Sitzung entsperren.",
+                parent=self.winfo_toplevel(),
+            )
             return
         selected = {int(iid) for iid in self.tree.selection()}
         if not selected:
@@ -312,26 +324,47 @@ class PreiseAnpassungenTab(ttk.Frame):
 
     def _clear_buffer(self) -> None:
         if self.get_read_only():
+            messagebox.showinfo(
+                "Nur lesend",
+                "Bitte data.db im Tab „Profil, Pfade & Logos“ für diese Sitzung entsperren.",
+                parent=self.winfo_toplevel(),
+            )
             return
         self.puffer.clear_price_change()
         self.refresh_buffer_status()
 
     def _open_recalc(self) -> None:
         if self.get_read_only():
+            messagebox.showinfo(
+                "Nur lesend",
+                "Bitte data.db im Tab „Profil, Pfade & Logos“ für diese Sitzung entsperren.",
+                parent=self.winfo_toplevel(),
+            )
             return
         try:
             tarif = float((self.var_tarif.get() or "0").replace(",", "."))
         except ValueError:
             tarif = 0.0
 
-        dlg = PriceRecalcDialog(
-            parent=self.winfo_toplevel(),
-            db_path=Path(self.get_db_path()),
-            default_tarif_pct=tarif,
-            target_year=self.var_jahr.get().strip(),
-            on_completed=self._after_recalc,
-        )
-        dlg.wait_window()
+        try:
+            db_path = Path(self.get_db_path())
+            write_log("INFO", f"Öffne PriceRecalcDialog | db={db_path} | jahr={self.var_jahr.get().strip()} | tarif={tarif}")
+            dlg = PriceRecalcDialog(
+                parent=self.winfo_toplevel(),
+                db_path=db_path,
+                default_tarif_pct=tarif,
+                target_year=self.var_jahr.get().strip(),
+                on_completed=self._after_recalc,
+            )
+            dlg.wait_window()
+        except Exception as exc:
+            tb = traceback.format_exc()
+            write_log("ERROR", f"PriceRecalcDialog konnte nicht geöffnet werden: {exc}\n{tb}")
+            messagebox.showerror(
+                "Fehler bei Neuberechnung",
+                f"Der Dialog konnte nicht geöffnet werden:\n{exc}\n\nDetails stehen in pc.log.",
+                parent=self.winfo_toplevel(),
+            )
 
     def _after_recalc(self) -> None:
         self.reload_data()
