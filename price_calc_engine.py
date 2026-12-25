@@ -10,6 +10,7 @@ from typing import Any, Optional
 from db_core import connect_sqlite
 
 EUR_QUANT = Decimal("0.01")
+CALC_EUR_QUANT = Decimal("0.0001")
 PCT_QUANT = Decimal("0.01")
 RATE_PCT_QUANT = Decimal("0.0001")
 RATIO_PCT_QUANT = Decimal("0.0001")
@@ -100,6 +101,29 @@ class PriceGroup:
 
 
 @dataclass
+class VatRate:
+    code: str
+    label: str
+    rate_pct: Decimal = Decimal("0.00")
+    land: str = ""
+    aktiv: bool = True
+    sort_order: int = 100
+
+
+@dataclass
+class CatalogItem:
+    id: Optional[int]
+    code: str
+    bezeichnung: str
+    art: str = "produkt"  # "produkt" | "dienstleistung"
+    gruppe_code: Optional[str] = None
+    basis_preis: Decimal = Decimal("0.0000")
+    mwst_pct: Decimal = Decimal("19.00")
+    aktiv: bool = True
+    sort_order: int = 100
+
+
+@dataclass
 class QualityTier:
     code: str
     label: str
@@ -146,6 +170,26 @@ class CustomerPriceItem:
     override_raw: str = ""
     sort_order: int = 10
     gruppe_code: Optional[str] = None
+    katalog_id: Optional[int] = None
+    katalog_preis_snapshot: Optional[Decimal] = None
+    kunden_delta_pct: Decimal = Decimal("0.0000")
+    mwst_pct: Decimal = Decimal("0.00")
+    brutto_aktiv: Optional[bool] = None  # None = Kunden-Standard erben
+
+
+@dataclass
+class PositionPricingResult:
+    group_pct: Decimal
+    after_group_net_4: Decimal
+    kunden_delta_pct: Decimal
+    after_customer_net_4: Decimal
+    vat_applied: bool
+    vat_pct: Decimal
+    vat_amount_4: Decimal
+    final_4: Decimal
+    net_display: Decimal
+    gross_display: Decimal
+    output_display: Decimal
 
 
 @dataclass
@@ -161,6 +205,14 @@ class CalcPreviewRow:
     diff_eur: Decimal = Decimal("0.00")
     rule_summary: str = ""
     pass_through: bool = False
+
+
+def _ensure_column(
+    conn: sqlite3.Connection, table: str, column: str, definition: str
+) -> None:
+    cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def ensure_price_schema(conn: sqlite3.Connection) -> None:
@@ -214,6 +266,43 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS mwst_saetze (
+            code TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            rate_pct REAL NOT NULL DEFAULT 0,
+            land TEXT NOT NULL DEFAULT '',
+            aktiv INTEGER NOT NULL DEFAULT 1,
+            sort_order INTEGER NOT NULL DEFAULT 100
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO mwst_saetze
+            (code, label, rate_pct, land, aktiv, sort_order)
+        VALUES
+            ('DE19', 'Regelsatz 19 %', 19.0, 'DE', 1, 10),
+            ('DE7', 'Ermäßigt 7 %', 7.0, 'DE', 1, 20),
+            ('ZERO0', 'Steuerfrei / 0 %', 0.0, '', 1, 30)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS katalog (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
+            bezeichnung TEXT NOT NULL,
+            art TEXT NOT NULL DEFAULT 'produkt',
+            gruppe_code TEXT,
+            basis_preis REAL NOT NULL DEFAULT 0,
+            mwst_pct REAL NOT NULL DEFAULT 19.0,
+            aktiv INTEGER NOT NULL DEFAULT 1,
+            sort_order INTEGER NOT NULL DEFAULT 100
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS kunden_preise (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             kunde_id INTEGER NOT NULL,
@@ -223,18 +312,25 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
             override_mode TEXT NOT NULL DEFAULT 'inherit',
             override_raw TEXT NOT NULL DEFAULT '',
             gruppe_code TEXT,
+            katalog_id INTEGER,
+            katalog_preis_snapshot REAL,
+            kunden_delta_pct REAL NOT NULL DEFAULT 0,
+            mwst_pct REAL NOT NULL DEFAULT 0,
+            brutto_aktiv INTEGER,
             sort_order INTEGER NOT NULL DEFAULT 10,
             FOREIGN KEY(kunde_id) REFERENCES kunden(id) ON DELETE CASCADE
         )
         """
     )
-    price_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()}
-    if "gruppe_code" not in price_cols:
-        conn.execute("ALTER TABLE kunden_preise ADD COLUMN gruppe_code TEXT")
+    _ensure_column(conn, "kunden_preise", "gruppe_code", "TEXT")
+    _ensure_column(conn, "kunden_preise", "katalog_id", "INTEGER")
+    _ensure_column(conn, "kunden_preise", "katalog_preis_snapshot", "REAL")
+    _ensure_column(conn, "kunden_preise", "kunden_delta_pct", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "kunden_preise", "mwst_pct", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "kunden_preise", "brutto_aktiv", "INTEGER")
 
-    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
-    if "qualitaet_code" not in cols:
-        conn.execute("ALTER TABLE kunden ADD COLUMN qualitaet_code TEXT DEFAULT 'PREMIUM'")
+    _ensure_column(conn, "kunden", "qualitaet_code", "TEXT DEFAULT 'PREMIUM'")
+    _ensure_column(conn, "kunden", "brutto_aktiv", "INTEGER NOT NULL DEFAULT 0")
 
 
 def load_price_groups(db_path: Path, only_active: bool = True) -> list[PriceGroup]:
@@ -264,6 +360,65 @@ def load_price_groups(db_path: Path, only_active: bool = True) -> list[PriceGrou
         conn.close()
 
 
+def load_vat_rates(db_path: Path, only_active: bool = True) -> list[VatRate]:
+    conn = connect_sqlite(db_path, read_only=False)
+    try:
+        with conn:
+            ensure_price_schema(conn)
+        sql = "SELECT code, label, rate_pct, land, aktiv, sort_order FROM mwst_saetze"
+        if only_active:
+            sql += " WHERE aktiv = 1"
+        sql += " ORDER BY sort_order, code"
+        rows = conn.execute(sql).fetchall()
+        return [
+            VatRate(
+                code=str(r["code"]),
+                label=str(r["label"] or r["code"]),
+                rate_pct=to_decimal(r["rate_pct"], "0").quantize(
+                    PCT_QUANT, rounding=ROUND_HALF_UP
+                ),
+                land=str(r["land"] or ""),
+                aktiv=bool(r["aktiv"]),
+                sort_order=int(r["sort_order"] or 100),
+            )
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def load_catalog_items(db_path: Path, only_active: bool = True) -> list[CatalogItem]:
+    conn = connect_sqlite(db_path, read_only=False)
+    try:
+        with conn:
+            ensure_price_schema(conn)
+        sql = "SELECT id, code, bezeichnung, art, gruppe_code, basis_preis, mwst_pct, aktiv, sort_order FROM katalog"
+        if only_active:
+            sql += " WHERE aktiv = 1"
+        sql += " ORDER BY sort_order, code"
+        rows = conn.execute(sql).fetchall()
+        return [
+            CatalogItem(
+                id=int(r["id"]),
+                code=str(r["code"]),
+                bezeichnung=str(r["bezeichnung"] or r["code"]),
+                art=str(r["art"] or "produkt"),
+                gruppe_code=(str(r["gruppe_code"]).strip().upper() if r["gruppe_code"] else None),
+                basis_preis=to_decimal(r["basis_preis"], "0").quantize(
+                    CALC_EUR_QUANT, rounding=ROUND_HALF_UP
+                ),
+                mwst_pct=to_decimal(r["mwst_pct"], "0").quantize(
+                    PCT_QUANT, rounding=ROUND_HALF_UP
+                ),
+                aktiv=bool(r["aktiv"]),
+                sort_order=int(r["sort_order"] or 100),
+            )
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
 def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem]:
     conn = connect_sqlite(db_path, read_only=False)
     try:
@@ -276,19 +431,46 @@ def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem
         result: list[CustomerPriceItem] = []
         for r in rows:
             keys = set(r.keys())
-            grp = str(r["gruppe_code"]).strip() if ("gruppe_code" in keys and r["gruppe_code"]) else None
+            grp = str(r["gruppe_code"]).strip().upper() if ("gruppe_code" in keys and r["gruppe_code"]) else None
+            kat_id = int(r["katalog_id"]) if ("katalog_id" in keys and r["katalog_id"] is not None) else None
+            snap = (
+                to_decimal(r["katalog_preis_snapshot"]).quantize(
+                    CALC_EUR_QUANT, rounding=ROUND_HALF_UP
+                )
+                if ("katalog_preis_snapshot" in keys and r["katalog_preis_snapshot"] is not None)
+                else None
+            )
+            delta = (
+                to_decimal(r["kunden_delta_pct"]).quantize(
+                    RATE_PCT_QUANT, rounding=ROUND_HALF_UP
+                )
+                if "kunden_delta_pct" in keys
+                else Decimal("0.0000")
+            )
+            mwst = (
+                to_decimal(r["mwst_pct"]).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+                if "mwst_pct" in keys
+                else Decimal("0.00")
+            )
+            brutto_raw = r["brutto_aktiv"] if "brutto_aktiv" in keys else None
+            brutto_flag = None if brutto_raw is None else bool(brutto_raw)
             result.append(
                 CustomerPriceItem(
                     id=int(r["id"]),
                     kunde_id=int(r["kunde_id"]),
                     position_label=str(r["position_label"] or "Position"),
                     base_price=to_decimal(r["base_price"]).quantize(
-                        EUR_QUANT, rounding=ROUND_HALF_UP
+                        CALC_EUR_QUANT, rounding=ROUND_HALF_UP
                     ),
                     override_mode=str(r["override_mode"] or "inherit"),
                     override_raw=str(r["override_raw"] or ""),
                     sort_order=int(r["sort_order"] or 10),
                     gruppe_code=grp,
+                    katalog_id=kat_id,
+                    katalog_preis_snapshot=snap,
+                    kunden_delta_pct=delta,
+                    mwst_pct=mwst,
+                    brutto_aktiv=brutto_flag,
                 )
             )
         return result
@@ -302,13 +484,7 @@ def compute_item_effective_pct(
     tariff_pct: Decimal,
     group_rates_pct: Optional[dict[str, Decimal]] = None,
 ) -> Decimal:
-    """Liefert den direkten %-Satz für eine Position.
-
-    Priorität in v2.2:
-    1. Explizite Position-Overrides (pct / ratio)
-    2. Direkter Gruppen-Prozentsatz aus `group_rates_pct` (z. B. PG1: 1.5663, DG1: 2.4563)
-    3. Fallback auf Tier/Tarif-Logik (Abwärtskompatibilität)
-    """
+    """Liefert den Gruppen-/Positions-Prozentsatz vor Kunden-Aufschlag und MwSt."""
     mode = (item.override_mode or "inherit").strip().lower()
     if mode in ("pct", "ratio") and item.override_raw.strip():
         try:
@@ -329,6 +505,75 @@ def compute_item_effective_pct(
             return group_rates_pct[code]
 
     return tier.effective_pct(tariff_pct)
+
+
+def compute_position_pricing_decimal(
+    item: CustomerPriceItem,
+    tier: QualityTier,
+    fallback_pct: Decimal,
+    group_rates_pct: Optional[dict[str, Decimal]] = None,
+    customer_brutto_aktiv: bool = False,
+) -> PositionPricingResult:
+    """Berechnet die vollständige v2.2-Kette mit 4 Nachkommastellen intern.
+
+    1. Basis (Snapshot falls vorhanden, sonst base_price) + Gruppen-/Override-%
+    2. Optionaler Kunden-Aufschlag (kunden_delta_pct)
+    3. Optionale MwSt. (nur wenn brutto_aktiv greift)
+    4. Ausgabe auf 0.01 EUR gerundet
+    """
+    basis = (
+        item.katalog_preis_snapshot
+        if item.katalog_preis_snapshot is not None
+        else item.base_price
+    )
+    basis_4 = to_decimal(basis, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+
+    group_pct = compute_item_effective_pct(
+        item, tier, fallback_pct, group_rates_pct=group_rates_pct
+    )
+    after_group_net_4 = (
+        basis_4 * (Decimal("1") + (group_pct / Decimal("100")))
+    ).quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+
+    delta_pct = to_decimal(item.kunden_delta_pct, "0")
+    after_customer_net_4 = (
+        after_group_net_4 * (Decimal("1") + (delta_pct / Decimal("100")))
+    ).quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+
+    vat_applied = (
+        customer_brutto_aktiv
+        if item.brutto_aktiv is None
+        else bool(item.brutto_aktiv)
+    )
+    vat_pct = to_decimal(item.mwst_pct, "0") if vat_applied else Decimal("0")
+    vat_amount_4 = (
+        (after_customer_net_4 * (vat_pct / Decimal("100"))).quantize(
+            CALC_EUR_QUANT, rounding=ROUND_HALF_UP
+        )
+        if vat_applied
+        else Decimal("0.0000")
+    )
+    final_4 = (after_customer_net_4 + vat_amount_4).quantize(
+        CALC_EUR_QUANT, rounding=ROUND_HALF_UP
+    )
+
+    net_display = after_customer_net_4.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+    gross_display = final_4.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+    output_display = gross_display if vat_applied else net_display
+
+    return PositionPricingResult(
+        group_pct=group_pct,
+        after_group_net_4=after_group_net_4,
+        kunden_delta_pct=delta_pct,
+        after_customer_net_4=after_customer_net_4,
+        vat_applied=vat_applied,
+        vat_pct=vat_pct,
+        vat_amount_4=vat_amount_4,
+        final_4=final_4,
+        net_display=net_display,
+        gross_display=gross_display,
+        output_display=output_display,
+    )
 
 
 def compute_item_new_price_decimal(
