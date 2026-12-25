@@ -1180,7 +1180,7 @@ class DokuDingsApp(tk.Tk):
 
     def _open_serie_for_mode(self, mode: str = "price_change") -> None:
         if mode == "price_change":
-            self.versand_puffer.mode = "price_change"
+            self.versand_puffer.mode = "price_change" if self.versand_puffer.price_change_customers else "standard"
         self._refresh_versand_mode_banner()
         self.notebook.select(self.tab_serie)
 
@@ -3525,7 +3525,7 @@ class DokuDingsApp(tk.Tk):
         info = (
             "Trennung der Daten:\n"
             "• me.db: Persönliche Einstellungen, Standard-Profil, eigene Absenderzeile ([Privat]), Standard-Drucker, eigene Textbausteine.\n"
-            "• data.db: Gemeinsame Kunden, Gruppen, Team-Absenderprofile (mit Dublettenprüfung & Lease-Schreibsperre).\n"
+            "• data.db: Gemeinsame Kunden, Rabatt-/Skontogruppen, Team-Absenderprofile (mit Dublettenprüfung & Lease-Schreibsperre).\n"
             "• company_images/: Zentrale Firmenlogos (Word + Outlook inline per cid).\n"
             "• [bm_Absenderzeile] & [bm_Fuss_Links/Mitte/Rechts]: Leere Blöcke werden sauber entfernt."
         )
@@ -3547,6 +3547,31 @@ class DokuDingsApp(tk.Tk):
             return "Adobe Acrobat"
         return prog_id or "Standard-Betrachter"
 
+    def _staged_price_change_map(self) -> dict[int, dict[str, Any]]:
+        """Normalisiert VersandPuffer.price_change_customers (list[dict]) auf {kunde_id: entry}."""
+        staged_map: dict[int, dict[str, Any]] = {}
+        raw = self.versand_puffer.price_change_customers
+        if isinstance(raw, list):
+            for entry in raw:
+                if not isinstance(entry, dict) or "id" not in entry:
+                    continue
+                try:
+                    kid = int(entry["id"])
+                except (TypeError, ValueError):
+                    continue
+                staged_map[kid] = entry
+        elif isinstance(raw, dict):
+            for k, v in raw.items():
+                try:
+                    kid = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(v, dict):
+                    staged_map[kid] = v
+                else:
+                    staged_map[kid] = {"id": kid, "positions": v if isinstance(v, list) else []}
+        return staged_map
+
     def _format_changed_positions_text(self, kunde_id: Any) -> str:
         if self.versand_puffer.mode != "price_change":
             return ""
@@ -3554,11 +3579,23 @@ class DokuDingsApp(tk.Tk):
             kid = int(kunde_id)
         except (TypeError, ValueError):
             return ""
-        items = self.versand_puffer.price_change_customers
-        if isinstance(items, dict):
-            pos = items.get(kid) or []
-            return "\n".join(f"- {it.position_label} ({it.base_price:.2f} €)" for it in pos)
-        return ""
+        entry = self._staged_price_change_map().get(kid)
+        if not entry:
+            return ""
+        positions = entry.get("positions")
+        if not isinstance(positions, list) or not positions:
+            return ""
+        lines: list[str] = []
+        for pos in positions:
+            if isinstance(pos, dict):
+                label = str(pos.get("label") or pos.get("position_label") or "Position").strip()
+                price = str(pos.get("base_price") or "").strip()
+                lines.append(f"- {label} ({format_eur(price)})" if price else f"- {label}")
+            else:
+                label = str(getattr(pos, "position_label", "") or "Position").strip()
+                price = str(getattr(pos, "base_price", "") or "").strip()
+                lines.append(f"- {label} ({format_eur(price)})" if price else f"- {label}")
+        return "\n".join(lines)
 
     def _build_base_and_sample_job(self) -> tuple[str, dict[str, str], str, int, bool] | None:
         logo_height_pt = self._get_logo_height_pt()
@@ -3593,15 +3630,26 @@ class DokuDingsApp(tk.Tk):
 
         is_serie = not self.v_einzel_aktiv.get()
         if is_serie:
-            if self.versand_puffer.mode == "price_change" and self.versand_puffer.price_change_customers:
-                raw_staged = self.versand_puffer.price_change_customers
-                if isinstance(raw_staged, dict):
-                    ids = list(raw_staged.keys())
-                else:
-                    ids = [int(x["id"]) for x in raw_staged if isinstance(x, dict) and "id" in x]
-                chosen = [rec for rec in self.records if int(rec.get("id") or -1) in set(ids)]
-                if not chosen:
-                    chosen = [{"id": kid, "Firma": f"Kunde #{kid}"} for kid in ids]
+            staged_map = self._staged_price_change_map()
+            if self.versand_puffer.mode == "price_change" and staged_map:
+                records_by_id = {
+                    int(rec["id"]): rec
+                    for rec in self.records
+                    if rec.get("id") is not None and str(rec.get("id")).isdigit()
+                }
+                chosen: list[dict[str, Any]] = []
+                for kid, entry in staged_map.items():
+                    rec = dict(records_by_id.get(kid) or {})
+                    rec.setdefault("id", kid)
+                    if entry.get("firma") and not rec.get("Firma"):
+                        rec["Firma"] = entry["firma"]
+                    if "alt" in entry and not rec.get("AlterPreis"):
+                        rec["AlterPreis"] = entry["alt"]
+                    if "neu" in entry and not rec.get("NeuerPreis"):
+                        rec["NeuerPreis"] = entry["neu"]
+                    if "steigerung" in entry and not rec.get("Steigerung_Prozent"):
+                        rec["Steigerung_Prozent"] = entry["steigerung"]
+                    chosen.append(rec)
             else:
                 self._sync_selected_indices_from_keys()
                 chosen = [rec for i, rec in enumerate(self.records) if i in self.selected_indices]
@@ -3685,9 +3733,10 @@ class DokuDingsApp(tk.Tk):
         sig_label = sig.name if sig else ("(deaktiviert)" if not self.v_sign_enabled.get() else "(keine)")
         betreff = self.v_betreff.get().strip() or "(leer – Fallback greift)"
         printer_lbl = self._get_active_printer_name() or SYSTEM_DEFAULT_PRINTER_LABEL
+        staged_cnt = len(self._staged_price_change_map())
         mode_lbl = (
-            f"Preisänderung ({len(self.versand_puffer.price_change_customers)} vorgemerkt)"
-            if (is_serie and self.versand_puffer.mode == "price_change" and self.versand_puffer.price_change_customers)
+            f"Preisänderung ({staged_cnt} vorgemerkt)"
+            if (is_serie and self.versand_puffer.mode == "price_change" and staged_cnt > 0)
             else ("Serienbrief" if is_serie else "Einzelbrief")
         )
 
@@ -4333,19 +4382,27 @@ class DokuDingsApp(tk.Tk):
         is_serie = not self.v_einzel_aktiv.get()
 
         if is_serie:
-            use_price_change = (
-                self.versand_puffer.mode == "price_change"
-                and bool(self.versand_puffer.price_change_customers)
-            )
+            staged_map = self._staged_price_change_map()
+            use_price_change = self.versand_puffer.mode == "price_change" and bool(staged_map)
             if use_price_change:
-                raw_staged = self.versand_puffer.price_change_customers
-                if isinstance(raw_staged, dict):
-                    target_ids = set(raw_staged.keys())
-                else:
-                    target_ids = {int(x["id"]) for x in raw_staged if isinstance(x, dict) and "id" in x}
-                chosen = [rec for rec in self.records if int(rec.get("id") or -1) in target_ids]
-                if not chosen:
-                    chosen = [{"id": kid, "Firma": f"Kunde #{kid}"} for kid in target_ids]
+                records_by_id = {
+                    int(rec["id"]): rec
+                    for rec in self.records
+                    if rec.get("id") is not None and str(rec.get("id")).isdigit()
+                }
+                chosen: list[dict[str, Any]] = []
+                for kid, entry in staged_map.items():
+                    rec = dict(records_by_id.get(kid) or {})
+                    rec.setdefault("id", kid)
+                    if entry.get("firma") and not rec.get("Firma"):
+                        rec["Firma"] = entry["firma"]
+                    if "alt" in entry and not rec.get("AlterPreis"):
+                        rec["AlterPreis"] = entry["alt"]
+                    if "neu" in entry and not rec.get("NeuerPreis"):
+                        rec["NeuerPreis"] = entry["neu"]
+                    if "steigerung" in entry and not rec.get("Steigerung_Prozent"):
+                        rec["Steigerung_Prozent"] = entry["steigerung"]
+                    chosen.append(rec)
             else:
                 if not self.records:
                     messagebox.showwarning(
