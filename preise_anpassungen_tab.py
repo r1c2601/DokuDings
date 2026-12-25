@@ -3,293 +3,259 @@ from __future__ import annotations
 import sqlite3
 import tkinter as tk
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
-from price_calc_engine import CustomerPriceItem
+from db_core import connect_sqlite
+from price_calc_engine import ensure_price_schema
 from price_recalc_dialog import PriceRecalcDialog
 
 
 @dataclass
 class VersandPuffer:
-    """Getrennter Puffer für Standard-Serienbrief vs. Preisänderungs-Serienbrief."""
+    """Trennung zwischen normalem Serienbrief ('standard') und Preisänderungs-Versand ('price_change')."""
 
-    mode: str = "standard"  # "standard" | "price_change"
-    price_change_customers: dict[int, list[CustomerPriceItem]] = field(default_factory=dict)
+    mode: str = "standard"
+    price_change_customers: list[dict[str, object]] = field(default_factory=list)
 
-    def set_price_change_batch(self, batch: dict[int, list[CustomerPriceItem]]) -> None:
-        self.price_change_customers = {int(k): list(v) for k, v in batch.items()}
-        self.mode = "price_change"
+    def set_price_change(self, customers: list[dict[str, object]]) -> None:
+        self.price_change_customers = list(customers)
+        self.mode = "price_change" if self.price_change_customers else "standard"
 
     def clear_price_change(self) -> None:
         self.price_change_customers.clear()
-        if self.mode == "price_change":
-            self.mode = "standard"
+        self.mode = "standard"
 
 
 class PreiseAnpassungenTab(ttk.Frame):
-    """Eigener Reiter (leicht grün) für globale Einstellungen, Neuberechnung, Tabelle und Puffer."""
+    """Eigener Tab für Preisberechnung, Vormerken in den VersandPuffer und Sprung zum Preis-Serienbrief."""
+
+    COLUMNS = ["id", "firma", "klasse", "alt", "steigerung", "neu", "diff", "vorgemerkt"]
+    HEADERS = {
+        "id": "ID",
+        "firma": "Firma / Kunde",
+        "klasse": "Klasse",
+        "alt": "Alt (€)",
+        "steigerung": "Steigerung %",
+        "neu": "Neu (€)",
+        "diff": "Diff (€)",
+        "vorgemerkt": "Vorgemerkt",
+    }
 
     def __init__(
         self,
         parent: tk.Misc,
-        get_db_path: Callable[[], Optional[Path]],
-        get_read_only: Callable[[], bool],
-        puffer: VersandPuffer,
+        get_db_path: Callable[[], Path],
+        get_read_only: Optional[Callable[[], bool]] = None,
+        puffer: Optional[VersandPuffer] = None,
         on_after_recalc: Optional[Callable[[], None]] = None,
-        on_open_mail_tab: Optional[Callable[[str], None]] = None,
+        on_open_mail_tab: Optional[Callable[[], None]] = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, padding=8)
         self.get_db_path = get_db_path
-        self.get_read_only = get_read_only
-        self.puffer = puffer
+        self.get_read_only = get_read_only or (lambda: False)
+        self.puffer = puffer if puffer is not None else VersandPuffer()
         self.on_after_recalc = on_after_recalc
         self.on_open_mail_tab = on_open_mail_tab
 
-        self._rows_cache: list[dict[str, Any]] = []
-        self._filter_after_id: Optional[str] = None
+        self._rows: list[dict[str, object]] = []
+        self._write_widgets: list[tk.Widget] = []
 
         self._build_ui()
-        self.reload_table()
-        self.refresh_buffer_status()
+        self.reload_data()
+
+    def _connect(self, read_only: bool = False) -> sqlite3.Connection:
+        return connect_sqlite(Path(self.get_db_path()), read_only=read_only)
+
+    def _register_write(self, widget: tk.Widget) -> tk.Widget:
+        self._write_widgets.append(widget)
+        return widget
+
+    def set_read_only(self, read_only: bool) -> None:
+        state = tk.DISABLED if read_only else tk.NORMAL
+        for w in self._write_widgets:
+            try:
+                w.configure(state=state)
+            except tk.TclError:
+                pass
 
     def _build_ui(self) -> None:
-        style = ttk.Style(self)
-        style.configure("GreenArea.TFrame", background="#f4fbf6")
-        style.configure("GreenCard.TLabelframe", background="#eef8f1")
-        style.configure(
-            "GreenCard.TLabelframe.Label",
-            background="#eef8f1",
-            foreground="#166534",
-            font=("Segoe UI", 9, "bold"),
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        header = ttk.Frame(self)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        header.columnconfigure(0, weight=1)
+
+        ttk.Label(header, text="Preise & Anpassungen", font=("Segoe UI", 12, "bold")).grid(
+            row=0, column=0, sticky="w"
         )
+        self.mode_var = tk.StringVar(value="Modus: Standard (standard) · Vorgemerkt: 0")
+        ttk.Label(header, textvariable=self.mode_var, foreground="#334155").grid(row=0, column=1, sticky="e")
 
-        root = ttk.Frame(self, style="GreenArea.TFrame", padding=12)
-        root.pack(fill=tk.BOTH, expand=True)
-        root.columnconfigure(0, weight=1)
-        root.rowconfigure(2, weight=1)
+        bar = ttk.LabelFrame(self, text="Aktionen & Versand-Puffer", padding=8)
+        bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        bar.columnconfigure(4, weight=1)
 
-        # Kopfzeile
-        hdr = ttk.Frame(root, style="GreenArea.TFrame")
-        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(
-            hdr,
-            text="Preise & Anpassungen",
-            font=("Segoe UI", 13, "bold"),
-            background="#f4fbf6",
-            foreground="#14532d",
-        ).pack(side=tk.LEFT)
+        ttk.Label(bar, text="Zieljahr:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        self.var_jahr = tk.StringVar(value="2027")
+        ttk.Entry(bar, textvariable=self.var_jahr, width=7).grid(row=0, column=1, sticky="w", padx=(0, 10))
 
-        self.lbl_status = ttk.Label(
-            hdr,
-            text="",
-            background="#f4fbf6",
-            foreground="#166534",
-            font=("Segoe UI", 9, "bold"),
-        )
-        self.lbl_status.pack(side=tk.RIGHT)
+        ttk.Label(bar, text="Tarif (%):").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        self.var_tarif = tk.StringVar(value="5.0")
+        ttk.Entry(bar, textvariable=self.var_tarif, width=7).grid(row=0, column=3, sticky="w", padx=(0, 14))
 
-        # Globale Einstellungen + Aktionen
-        top_grid = ttk.Frame(root, style="GreenArea.TFrame")
-        top_grid.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        top_grid.columnconfigure(1, weight=1)
+        left_btns = ttk.Frame(bar)
+        left_btns.grid(row=0, column=4, sticky="w")
 
-        cfg = ttk.LabelFrame(
-            top_grid,
-            text="Globale Einstellungen",
-            style="GreenCard.TLabelframe",
-            padding=10,
-        )
-        cfg.grid(row=0, column=0, sticky="ns", padx=(0, 8))
+        btn_recalc = ttk.Button(left_btns, text="Neuberechnung öffnen…", command=self._open_recalc)
+        btn_recalc.pack(side=tk.LEFT, padx=(0, 6))
+        self._register_write(btn_recalc)
 
-        self.v_jahr = tk.StringVar(value=str(datetime.now().year + 1))
-        self.v_tarif = tk.StringVar(value="5.0")
+        actions_btn = ttk.Menubutton(left_btns, text="Aktionen ▾")
+        actions_menu = tk.Menu(actions_btn, tearoff=False)
+        actions_menu.add_command(label="Geänderte vormerken", command=self._stage_changed)
+        actions_menu.add_command(label="Markierte vormerken", command=self._stage_selected)
+        actions_menu.add_command(label="Auswahl leeren", command=self._clear_buffer)
+        actions_menu.add_separator()
+        actions_menu.add_command(label="Neu laden", command=self.reload_data)
+        actions_btn["menu"] = actions_menu
+        actions_btn.pack(side=tk.LEFT)
+        self._register_write(actions_btn)
 
-        ttk.Label(cfg, text="Zieljahr:", background="#eef8f1").grid(row=0, column=0, sticky=tk.W, padx=(0, 6))
-        ttk.Entry(cfg, textvariable=self.v_jahr, width=8).grid(row=0, column=1, sticky=tk.W, padx=(0, 12))
-        ttk.Label(cfg, text="Tarif (%):", background="#eef8f1").grid(row=0, column=2, sticky=tk.W, padx=(0, 6))
-        ttk.Entry(cfg, textvariable=self.v_tarif, width=8).grid(row=0, column=3, sticky=tk.W)
+        btn_mail = ttk.Button(bar, text="Zum Preis-Serienbrief", command=self._go_to_mail_tab)
+        btn_mail.grid(row=0, column=5, sticky="e")
 
-        actions = ttk.LabelFrame(
-            top_grid,
-            text="Aktionen & Versand-Puffer",
-            style="GreenCard.TLabelframe",
-            padding=10,
-        )
-        actions.grid(row=0, column=1, sticky="ew")
+        table_frame = ttk.LabelFrame(self, text="Kundenpreis-Übersicht", padding=6)
+        table_frame.grid(row=2, column=0, sticky="nsew")
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(1, weight=1)
 
-        ttk.Button(
-            actions,
-            text="Neuberechnung öffnen…",
-            command=self.open_recalc,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            actions,
-            text="Geänderte vormerken",
-            command=self.stage_changed_customers,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            actions,
-            text="Markierte vormerken",
-            command=self.stage_selected_customers,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            actions,
-            text="Auswahl leeren",
-            command=self.clear_buffer,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            actions,
-            text="Neu laden",
-            command=self.reload_table,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        if self.on_open_mail_tab:
-            ttk.Button(
-                actions,
-                text="Zum Preis-Serienbrief",
-                command=lambda: self.on_open_mail_tab("price_change"),
-            ).pack(side=tk.RIGHT)
+        filter_row = ttk.Frame(table_frame)
+        filter_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
-        # Tabelle + Filter
-        table_box = ttk.LabelFrame(
-            root,
-            text="Kundenpreis-Übersicht (geänderte Preise hervorgehoben)",
-            style="GreenCard.TLabelframe",
-            padding=8,
-        )
-        table_box.grid(row=2, column=0, sticky="nsew")
-        table_box.columnconfigure(0, weight=1)
-        table_box.rowconfigure(1, weight=1)
+        ttk.Label(filter_row, text="Suche:").pack(side=tk.LEFT, padx=(0, 4))
+        self.var_search = tk.StringVar()
+        ent_search = ttk.Entry(filter_row, textvariable=self.var_search, width=28)
+        ent_search.pack(side=tk.LEFT, padx=(0, 10))
+        ent_search.bind("<KeyRelease>", lambda _e: self._render_tree())
 
-        flt = ttk.Frame(table_box, style="GreenArea.TFrame")
-        flt.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        self.v_search = tk.StringVar()
-        self.v_only_changed = tk.BooleanVar(value=False)
-
-        ttk.Label(flt, text="Suche:", background="#f4fbf6").pack(side=tk.LEFT, padx=(0, 6))
-        ent = ttk.Entry(flt, textvariable=self.v_search, width=32)
-        ent.pack(side=tk.LEFT, padx=(0, 10))
-        ent.bind("<KeyRelease>", lambda _e: self._schedule_filter())
-
+        self.var_only_changed = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            flt,
+            filter_row,
             text="Nur geänderte Kunden (Differenz ≠ 0)",
-            variable=self.v_only_changed,
-            command=self._apply_filter,
-        ).pack(side=tk.LEFT, padx=(0, 10))
+            variable=self.var_only_changed,
+            command=self._render_tree,
+        ).pack(side=tk.LEFT, padx=(0, 8))
 
-        ttk.Button(flt, text="Filter zurücksetzen", command=self._reset_filter).pack(side=tk.LEFT)
+        ttk.Button(filter_row, text="Filter zurücksetzen", command=self._reset_filters).pack(side=tk.LEFT)
 
-        cols = ("id", "firma", "klasse", "alter_preis", "steigerung", "neuer_preis", "differenz", "puffer")
-        self.tree = ttk.Treeview(table_box, columns=cols, show="headings", selectmode="extended", height=12)
-        headers = {
-            "id": ("ID", 58, "e"),
-            "firma": ("Firma / Kunde", 260, "w"),
-            "klasse": ("Klasse", 95, "w"),
-            "alter_preis": ("Alt (€)", 105, "e"),
-            "steigerung": ("Steigerung %", 110, "e"),
-            "neuer_preis": ("Neu (€)", 105, "e"),
-            "differenz": ("Diff (€)", 105, "e"),
-            "puffer": ("Vorgemerkt", 105, "center"),
+        self.tree = ttk.Treeview(
+            table_frame,
+            columns=self.COLUMNS,
+            show="headings",
+            selectmode="extended",
+        )
+        widths = {
+            "id": 65,
+            "firma": 280,
+            "klasse": 70,
+            "alt": 100,
+            "steigerung": 105,
+            "neu": 100,
+            "diff": 100,
+            "vorgemerkt": 95,
         }
-        for c, (title, w, anchor) in headers.items():
-            self.tree.heading(c, text=title)
-            self.tree.column(c, width=w, anchor=anchor)
+        for col in self.COLUMNS:
+            anchor = tk.W if col in ("firma",) else tk.E if col in ("alt", "steigerung", "neu", "diff") else tk.CENTER
+            self.tree.heading(col, text=self.HEADERS[col])
+            self.tree.column(col, width=widths[col], anchor=anchor, stretch=(col == "firma"))
 
-        self.tree.tag_configure("changed", background="#dcfce7", foreground="#14532d")
-        self.tree.tag_configure("staged", background="#fef9c3", foreground="#713f12")
-
-        ysb = ttk.Scrollbar(table_box, orient=tk.VERTICAL, command=self.tree.yview)
-        xsb = ttk.Scrollbar(table_box, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.tag_configure("changed", background="#ecfdf5")
+        self.tree.tag_configure("staged", background="#fef9c3")
 
         self.tree.grid(row=1, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        xsb = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         ysb.grid(row=1, column=1, sticky="ns")
         xsb.grid(row=2, column=0, sticky="ew")
 
-    def _schedule_filter(self) -> None:
-        if self._filter_after_id is not None:
-            self.after_cancel(self._filter_after_id)
-        self._filter_after_id = self.after(150, self._apply_filter)
+        self.refresh_buffer_status()
 
-    def _reset_filter(self) -> None:
-        self.v_search.set("")
-        self.v_only_changed.set(False)
-        self._apply_filter()
+    def refresh_buffer_status(self) -> None:
+        cnt = len(self.puffer.price_change_customers)
+        self.mode_var.set(f"Modus: {self.puffer.mode.capitalize()} ({self.puffer.mode}) · Vorgemerkt: {cnt}")
+        self._render_tree()
 
-    @staticmethod
-    def _fmt_num(val: Any) -> str:
-        try:
-            return f"{float(val):.2f}"
-        except (TypeError, ValueError):
-            return "0.00"
+    def _reset_filters(self) -> None:
+        self.var_search.set("")
+        self.var_only_changed.set(False)
+        self._render_tree()
 
-    def reload_table(self) -> None:
-        self._rows_cache.clear()
-        db_path = self.get_db_path()
-        if not db_path or not db_path.exists():
-            self._apply_filter()
+    def reload_data(self) -> None:
+        db_path = Path(self.get_db_path())
+        if not db_path.exists():
+            self._rows = []
+            self._render_tree()
             return
 
+        conn = self._connect(read_only=False)
         try:
-            conn = sqlite3.connect(str(db_path))
-            conn.row_factory = sqlite3.Row
-            try:
-                cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
-                expr_firma = "firma" if "firma" in cols else "''"
-                expr_klasse = "klasse_code" if "klasse_code" in cols else "''"
-                expr_alt = "alter_preis" if "alter_preis" in cols else "0"
-                expr_pct = "steigerung_prozent" if "steigerung_prozent" in cols else "0"
-                expr_neu = "neuer_preis" if "neuer_preis" in cols else "0"
-                expr_diff = "differenz" if "differenz" in cols else "0"
+            with conn:
+                ensure_price_schema(conn)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
+            steig_expr = "COALESCE(steigerung_prozent, 0)" if "steigerung_prozent" in cols else "0"
+            alt_expr = "COALESCE(alter_preis, 0)" if "alter_preis" in cols else "0"
+            neu_expr = "COALESCE(neuer_preis, 0)" if "neuer_preis" in cols else "0"
+            diff_expr = "COALESCE(differenz, 0)" if "differenz" in cols else "0"
+            klasse_expr = "COALESCE(klasse_code, '')" if "klasse_code" in cols else "''"
 
-                sql = f"""
-                    SELECT
-                        id,
-                        {expr_firma} AS firma,
-                        {expr_klasse} AS klasse,
-                        {expr_alt} AS alter_preis,
-                        {expr_pct} AS steigerung_prozent,
-                        {expr_neu} AS neuer_preis,
-                        {expr_diff} AS differenz
-                    FROM kunden
-                    ORDER BY firma COLLATE NOCASE, id
+            rows = conn.execute(
+                f"""
+                SELECT id, COALESCE(firma, '') AS firma,
+                       {klasse_expr} AS klasse,
+                       {alt_expr} AS alt_preis,
+                       {steig_expr} AS steigerung,
+                       {neu_expr} AS neuer_preis,
+                       {diff_expr} AS differenz
+                FROM kunden
+                ORDER BY firma COLLATE NOCASE, id
                 """
-                rows = conn.execute(sql).fetchall()
-                self._rows_cache = [dict(r) for r in rows]
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
-            messagebox.showerror("DB-Fehler", f"Kundenpreise konnten nicht geladen werden:\n{exc}", parent=self)
-            self._rows_cache = []
+            ).fetchall()
+        finally:
+            conn.close()
 
-        self._apply_filter()
+        self._rows = [
+            {
+                "id": int(r["id"]),
+                "firma": str(r["firma"]),
+                "klasse": str(r["klasse"]),
+                "alt": float(r["alt_preis"] or 0.0),
+                "steigerung": float(r["steigerung"] or 0.0),
+                "neu": float(r["neuer_preis"] or 0.0),
+                "diff": float(r["differenz"] or 0.0),
+            }
+            for r in rows
+        ]
+        self._render_tree()
 
-    def _apply_filter(self) -> None:
-        self._filter_after_id = None
+    def _render_tree(self) -> None:
+        staged_ids = {int(x["id"]) for x in self.puffer.price_change_customers if "id" in x}
+        needle = self.var_search.get().strip().lower()
+        only_changed = bool(self.var_only_changed.get())
+
         self.tree.delete(*self.tree.get_children())
-
-        needle = (self.v_search.get() or "").strip().lower()
-        only_changed = bool(self.v_only_changed.get())
-        staged_ids = set(self.puffer.price_change_customers.keys())
-
-        for r in self._rows_cache:
-            kid = int(r.get("id") or 0)
-            firma = str(r.get("firma") or "")
-            klasse = str(r.get("klasse") or "")
-            try:
-                diff = float(r.get("differenz") or 0.0)
-            except (TypeError, ValueError):
-                diff = 0.0
-
+        for r in self._rows:
+            kid = int(r["id"])
+            diff = float(r["diff"])
             is_changed = abs(diff) > 1e-6
             is_staged = kid in staged_ids
 
             if only_changed and not is_changed:
                 continue
-            if needle and needle not in firma.lower() and needle not in klasse.lower() and needle not in str(kid):
+            if needle and needle not in str(r["firma"]).lower() and needle not in str(kid):
                 continue
 
             tags: list[str] = []
@@ -304,98 +270,77 @@ class PreiseAnpassungenTab(ttk.Frame):
                 iid=str(kid),
                 values=(
                     kid,
-                    firma,
-                    klasse,
-                    self._fmt_num(r.get("alter_preis")),
-                    self._fmt_num(r.get("steigerung_prozent")),
-                    self._fmt_num(r.get("neuer_preis")),
-                    self._fmt_num(diff),
-                    "Ja" if is_staged else "",
+                    r["firma"],
+                    r["klasse"],
+                    f"{float(r['alt']):.2f}",
+                    f"{float(r['steigerung']):.2f}",
+                    f"{float(r['neu']):.2f}",
+                    f"{diff:+.2f}",
+                    "Ja" if is_staged else "Nein",
                 ),
                 tags=tags,
             )
 
-    def stage_changed_customers(self) -> None:
-        batch: dict[int, list[CustomerPriceItem]] = dict(self.puffer.price_change_customers)
-        added = 0
-        for r in self._rows_cache:
-            kid = int(r.get("id") or 0)
-            try:
-                diff = float(r.get("differenz") or 0.0)
-            except (TypeError, ValueError):
-                diff = 0.0
-            if abs(diff) > 1e-6 and kid not in batch:
-                batch[kid] = []
-                added += 1
-        if not batch:
-            messagebox.showinfo("Hinweis", "Keine geänderten Kunden (Differenz ≠ 0) gefunden.", parent=self)
+    def _stage_changed(self) -> None:
+        if self.get_read_only():
             return
-        self.puffer.set_price_change_batch(batch)
-        self.refresh_buffer_status()
-        self._apply_filter()
-        messagebox.showinfo("Vorgemerkt", f"{added} geänderte Kunden ergänzt (gesamt: {len(batch)}).", parent=self)
+        selected = {int(iid) for iid in self.tree.selection()}
+        if selected:
+            candidates = [r for r in self._rows if int(r["id"]) in selected and abs(float(r["diff"])) > 1e-6]
+        else:
+            candidates = [r for r in self._rows if abs(float(r["diff"])) > 1e-6]
 
-    def stage_selected_customers(self) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            messagebox.showinfo("Hinweis", "Bitte zuerst eine oder mehrere Zeilen markieren.", parent=self)
+        if not candidates:
+            messagebox.showinfo("Hinweis", "Keine geänderten Kunden zum Vormerken gefunden.", parent=self.winfo_toplevel())
             return
-        batch: dict[int, list[CustomerPriceItem]] = dict(self.puffer.price_change_customers)
-        for iid in sel:
-            try:
-                kid = int(iid)
-            except ValueError:
-                continue
-            batch.setdefault(kid, [])
-        self.puffer.set_price_change_batch(batch)
+
+        self.puffer.set_price_change(candidates)
         self.refresh_buffer_status()
-        self._apply_filter()
+        messagebox.showinfo(
+            "Vorgemerkt",
+            f"{len(candidates)} geänderte Kunden für den Preisänderungs-Serienbrief vorgemerkt.",
+            parent=self.winfo_toplevel(),
+        )
 
-    def refresh_buffer_status(self) -> None:
-        cnt = len(self.puffer.price_change_customers)
-        mode_txt = "Preisänderung (price_change)" if self.puffer.mode == "price_change" else "Standard (standard)"
-        self.lbl_status.configure(text=f"Modus: {mode_txt} · Vorgemerkt: {cnt}")
+    def _stage_selected(self) -> None:
+        if self.get_read_only():
+            return
+        selected = {int(iid) for iid in self.tree.selection()}
+        if not selected:
+            messagebox.showinfo("Hinweis", "Bitte zuerst mindestens einen Kunden markieren.", parent=self.winfo_toplevel())
+            return
+        candidates = [r for r in self._rows if int(r["id"]) in selected]
+        self.puffer.set_price_change(candidates)
+        self.refresh_buffer_status()
 
-    def clear_buffer(self) -> None:
+    def _clear_buffer(self) -> None:
+        if self.get_read_only():
+            return
         self.puffer.clear_price_change()
         self.refresh_buffer_status()
-        self._apply_filter()
 
-    def open_recalc(self) -> None:
-        db_path = self.get_db_path()
-        if not db_path or not db_path.exists():
-            messagebox.showwarning("Keine Datenbank", "Bitte zuerst eine data.db verbinden.", parent=self)
-            return
+    def _open_recalc(self) -> None:
         if self.get_read_only():
-            messagebox.showwarning(
-                "Nur lesend",
-                "Schreibende Aktionen sind im Read-Only-Modus gesperrt.",
-                parent=self,
-            )
             return
-
-        def _on_positions_for_doc(kunde_id: int, items: list[CustomerPriceItem]) -> None:
-            merged = dict(self.puffer.price_change_customers)
-            merged[int(kunde_id)] = list(items)
-            self.puffer.set_price_change_batch(merged)
-            self.refresh_buffer_status()
-            self._apply_filter()
-
-        def _on_done() -> None:
-            self.reload_table()
-            self.refresh_buffer_status()
-            if self.on_after_recalc:
-                self.on_after_recalc()
+        try:
+            tarif = float((self.var_tarif.get() or "0").replace(",", "."))
+        except ValueError:
+            tarif = 0.0
 
         dlg = PriceRecalcDialog(
-            self,
-            db_path=db_path,
-            on_completed=_on_done,
-            on_positions_for_doc=_on_positions_for_doc,
+            parent=self.winfo_toplevel(),
+            db_path=Path(self.get_db_path()),
+            default_tarif_pct=tarif,
+            target_year=self.var_jahr.get().strip(),
+            on_completed=self._after_recalc,
         )
-        try:
-            dlg.v_year.set(self.v_jahr.get().strip() or dlg.v_year.get())
-            dlg.v_tariff.set(self.v_tarif.get().strip() or dlg.v_tariff.get())
-            dlg._recalc_preview()
-        except Exception:
-            pass
+        dlg.wait_window()
+
+    def _after_recalc(self) -> None:
+        self.reload_data()
+        if self.on_after_recalc:
+            self.on_after_recalc()
+
+    def _go_to_mail_tab(self) -> None:
+        if self.on_open_mail_tab:
+            self.on_open_mail_tab()
