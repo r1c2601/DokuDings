@@ -3,12 +3,24 @@ from __future__ import annotations
 import csv
 import sqlite3
 import tkinter as tk
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 
 from db_core import connect_sqlite
-from price_calc_engine import CustomerPriceItem, ensure_price_schema
+from price_calc_engine import (
+    CALC_EUR_QUANT,
+    CustomerPriceItem,
+    DiscountGroup,
+    EUR_QUANT,
+    PCT_QUANT,
+    ensure_price_schema,
+    load_customer_discount_groups,
+    load_discount_groups,
+    save_customer_discount_groups,
+    to_decimal,
+)
 
 
 def _split_person_name(full_name: str) -> tuple[str, str]:
@@ -202,7 +214,7 @@ class _TreeviewHeaderFilter:
 
 
 class _ContactEditorDialog(tk.Toplevel):
-    """Kontakt-Editor: ausschließlich bearbeitbare Kontaktdaten, keine Preis-/Tariffelder."""
+    """Kontakt-Editor inkl. Rabattgruppen-Checkboxen und transparenter Rabatt-Tabelle."""
 
     def __init__(
         self,
@@ -216,6 +228,8 @@ class _ContactEditorDialog(tk.Toplevel):
         self.kunde_id = kunde_id
         self.on_saved = on_saved
         self._columns: set[str] = set()
+        self._discount_groups: list[DiscountGroup] = []
+        self._discount_vars: dict[int, tk.BooleanVar] = {}
 
         self.title("Kontakt bearbeiten" if kunde_id is not None else "Neuer Kontakt")
         self.transient(parent)
@@ -232,19 +246,37 @@ class _ContactEditorDialog(tk.Toplevel):
         self.v_fax = tk.StringVar()
         self.v_email = tk.StringVar()
         self.v_aktiv = tk.BooleanVar(value=True)
+        self.v_summary = tk.StringVar(value="Effektiv gesamt: 0,00 % · Skonto: 0,00 % (Zahlungsbedingung)")
 
         self._load_existing()
         self._build_ui()
+        self._refresh_discount_table()
         self.grab_set()
 
     def _connect(self, read_only: bool = False) -> sqlite3.Connection:
         return connect_sqlite(self.db_path, read_only=read_only)
 
     def _load_existing(self) -> None:
-        conn = self._connect(read_only=True)
+        conn = self._connect(read_only=False)
         try:
+            with conn:
+                ensure_price_schema(conn)
             cols_info = conn.execute("PRAGMA table_info(kunden)").fetchall()
             self._columns = {str(r["name"]) for r in cols_info}
+
+            self._discount_groups = load_discount_groups(self.db_path, only_active=True)
+            selected_ids: set[int] = set()
+            if self.kunde_id is not None:
+                selected_ids = {
+                    int(dg.id)
+                    for dg in load_customer_discount_groups(self.db_path, self.kunde_id)
+                    if dg.id is not None
+                }
+
+            for dg in self._discount_groups:
+                if dg.id is not None:
+                    self._discount_vars[int(dg.id)] = tk.BooleanVar(value=(int(dg.id) in selected_ids))
+
             if self.kunde_id is None:
                 return
             row = conn.execute("SELECT * FROM kunden WHERE id=?", (self.kunde_id,)).fetchone()
@@ -277,6 +309,9 @@ class _ContactEditorDialog(tk.Toplevel):
         frm = ttk.Frame(self, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
 
+        contact_box = ttk.LabelFrame(frm, text="Kontaktdaten", padding=8)
+        contact_box.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+
         fields = [
             ("Kundennummer:", self.v_extern_key),
             ("Firma:", self.v_firma),
@@ -290,18 +325,112 @@ class _ContactEditorDialog(tk.Toplevel):
             ("E-Mail:", self.v_email),
         ]
         for idx, (label, var) in enumerate(fields):
-            ttk.Label(frm, text=label).grid(row=idx, column=0, sticky=tk.W, pady=3, padx=(0, 8))
-            ttk.Entry(frm, textvariable=var, width=38).grid(row=idx, column=1, sticky=tk.EW, pady=3)
+            ttk.Label(contact_box, text=label).grid(row=idx, column=0, sticky=tk.W, pady=2, padx=(0, 8))
+            ttk.Entry(contact_box, textvariable=var, width=42).grid(row=idx, column=1, sticky=tk.EW, pady=2)
 
         chk_row = len(fields)
-        ttk.Checkbutton(frm, text="Aktiv für Versand / Serienbrief", variable=self.v_aktiv).grid(
-            row=chk_row, column=1, sticky=tk.W, pady=(8, 4)
+        ttk.Checkbutton(contact_box, text="Aktiv für Versand / Serienbrief", variable=self.v_aktiv).grid(
+            row=chk_row, column=1, sticky=tk.W, pady=(6, 2)
+        )
+
+        disc_box = ttk.LabelFrame(frm, text="Rabattgruppen & Skonto (transparente Wirkung auf 100,00 €)", padding=8)
+        disc_box.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        disc_box.columnconfigure(0, weight=1)
+
+        chk_wrap = ttk.Frame(disc_box)
+        chk_wrap.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+        if not self._discount_groups:
+            ttk.Label(chk_wrap, text="Keine aktiven Rabattgruppen angelegt (0 %).", foreground="#64748b").pack(
+                anchor=tk.W
+            )
+        else:
+            for idx, dg in enumerate(self._discount_groups):
+                if dg.id is None:
+                    continue
+                var = self._discount_vars[int(dg.id)]
+                pct_txt = f"{to_decimal(dg.prozent).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)} %"
+                typ_tag = "Skonto" if dg.typ.upper() == "SKONTO" else "Rabatt"
+                lbl = f"{dg.name} ({typ_tag}, {pct_txt})"
+                cb = ttk.Checkbutton(chk_wrap, text=lbl, variable=var, command=self._refresh_discount_table)
+                cb.grid(row=idx // 2, column=idx % 2, sticky=tk.W, padx=(0, 12), pady=2)
+
+        cols = ("order", "name", "type", "rate", "effect")
+        self.disc_tree = ttk.Treeview(disc_box, columns=cols, show="headings", height=4)
+        self.disc_tree.heading("order", text="Reihenfolge")
+        self.disc_tree.heading("name", text="Bezeichnung")
+        self.disc_tree.heading("type", text="Art")
+        self.disc_tree.heading("rate", text="Satz")
+        self.disc_tree.heading("effect", text="Zwischensumme (100 €)")
+
+        self.disc_tree.column("order", width=78, anchor=tk.CENTER, stretch=False)
+        self.disc_tree.column("name", width=170, anchor=tk.W, stretch=True)
+        self.disc_tree.column("type", width=75, anchor=tk.CENTER, stretch=False)
+        self.disc_tree.column("rate", width=75, anchor=tk.E, stretch=False)
+        self.disc_tree.column("effect", width=125, anchor=tk.E, stretch=False)
+        self.disc_tree.grid(row=1, column=0, sticky="ew")
+
+        ttk.Label(disc_box, textvariable=self.v_summary, foreground="#1e293b", font=("Segoe UI", 9, "bold")).grid(
+            row=2, column=0, sticky=tk.W, pady=(6, 0)
         )
 
         btns = ttk.Frame(frm)
-        btns.grid(row=chk_row + 1, column=0, columnspan=2, sticky=tk.E, pady=(12, 0))
+        btns.grid(row=2, column=0, sticky=tk.E, pady=(4, 0))
         ttk.Button(btns, text="Abbrechen", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(btns, text="Speichern", command=self._save).pack(side=tk.RIGHT)
+
+    def _refresh_discount_table(self) -> None:
+        if not hasattr(self, "disc_tree"):
+            return
+        self.disc_tree.delete(*self.disc_tree.get_children())
+
+        selected = [
+            dg
+            for dg in self._discount_groups
+            if dg.id is not None and self._discount_vars.get(int(dg.id), tk.BooleanVar(value=False)).get()
+        ]
+        selected.sort(key=lambda d: (0 if d.typ.upper() == "RABATT" else 1, d.reihenfolge, d.name))
+
+        running_net = Decimal("100.0000")
+        discount_factor = Decimal("1")
+        skonto_pct = Decimal("0.00")
+
+        for dg in selected:
+            pct = to_decimal(dg.prozent).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+            typ = dg.typ.upper()
+            if typ == "SKONTO":
+                skonto_pct = (skonto_pct + pct).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+                skonto_net = (running_net * (Decimal("1") - (pct / Decimal("100")))).quantize(
+                    EUR_QUANT, rounding=ROUND_HALF_UP
+                )
+                effect_txt = f"{skonto_net} € (Bedingung)"
+            else:
+                step = Decimal("1") - (pct / Decimal("100"))
+                discount_factor *= step
+                running_net = (running_net * step).quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+                effect_txt = f"{running_net.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)} €"
+
+            self.disc_tree.insert(
+                "",
+                tk.END,
+                values=(
+                    str(dg.reihenfolge),
+                    dg.name,
+                    "Skonto" if typ == "SKONTO" else "Rabatt",
+                    f"-{pct} %",
+                    effect_txt,
+                ),
+            )
+
+        eff_pct = (
+            ((Decimal("1") - discount_factor) * Decimal("100")).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+            if discount_factor != Decimal("1")
+            else Decimal("0.00")
+        )
+        net_disp = running_net.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+        self.v_summary.set(
+            f"Effektiv gesamt: -{eff_pct} % (Netto: {net_disp} €) · Skonto: -{skonto_pct} % (Zahlungsbedingung)"
+        )
 
     def _save(self) -> None:
         firma = self.v_firma.get().strip()
@@ -334,6 +463,12 @@ class _ContactEditorDialog(tk.Toplevel):
             if col in self._columns:
                 payload[col] = val
 
+        selected_ids = [
+            int(dg.id)
+            for dg in self._discount_groups
+            if dg.id is not None and self._discount_vars.get(int(dg.id), tk.BooleanVar(value=False)).get()
+        ]
+
         conn = self._connect(read_only=False)
         try:
             with conn:
@@ -360,6 +495,16 @@ class _ContactEditorDialog(tk.Toplevel):
             return
         finally:
             conn.close()
+
+        try:
+            save_customer_discount_groups(self.db_path, saved_id, selected_ids)
+        except Exception as exc:
+            messagebox.showerror(
+                "Rabattgruppen-Fehler",
+                f"Kontakt gespeichert, aber Rabattgruppen konnten nicht aktualisiert werden:\n{exc}",
+                parent=self,
+            )
+            return
 
         if self.on_saved:
             self.on_saved(saved_id)
@@ -478,7 +623,7 @@ class StammdatenView(ttk.Frame):
         btn_del.pack(side=tk.LEFT, padx=(0, 8))
         self._register_write(btn_del)
 
-        data_btn = ttk.Menubutton(toolbar, text="Daten ▾")
+        data_btn = ttk.Menubutton(toolbar, text="Daten")
         data_menu = tk.Menu(data_btn, tearoff=False)
         data_menu.add_command(label="Neu laden", command=self.reload)
         data_menu.add_separator()
@@ -573,6 +718,7 @@ class StammdatenView(ttk.Frame):
             "kategorie": tk.StringVar(value="–"),
             "region": tk.StringVar(value="–"),
             "hinweis": tk.StringVar(value="–"),
+            "rabatte_info": tk.StringVar(value="–"),
             "preise_info": tk.StringVar(value="–"),
             "historie_info": tk.StringVar(value="–"),
         }
@@ -608,17 +754,21 @@ class StammdatenView(ttk.Frame):
                 row=idx, column=1, sticky="w", pady=1
             )
 
-        meta_box = ttk.LabelFrame(parent, text="Preise & Historie (Kurzinfo)", padding=8)
+        meta_box = ttk.LabelFrame(parent, text="Rabatte, Preise & Historie", padding=8)
         meta_box.grid(row=3, column=0, sticky="ew")
         meta_box.columnconfigure(1, weight=1)
 
-        ttk.Label(meta_box, text="Positionen:", foreground="#475569").grid(row=0, column=0, sticky="nw", pady=1, padx=(0, 6))
-        ttk.Label(meta_box, textvariable=self._detail_vars["preise_info"], wraplength=210, justify=tk.LEFT).grid(
+        ttk.Label(meta_box, text="Rabatte:", foreground="#475569").grid(row=0, column=0, sticky="nw", pady=1, padx=(0, 6))
+        ttk.Label(meta_box, textvariable=self._detail_vars["rabatte_info"], wraplength=210, justify=tk.LEFT).grid(
             row=0, column=1, sticky="w", pady=1
         )
-        ttk.Label(meta_box, text="Letzte Buchung:", foreground="#475569").grid(row=1, column=0, sticky="nw", pady=1, padx=(0, 6))
-        ttk.Label(meta_box, textvariable=self._detail_vars["historie_info"], wraplength=210, justify=tk.LEFT).grid(
+        ttk.Label(meta_box, text="Positionen:", foreground="#475569").grid(row=1, column=0, sticky="nw", pady=1, padx=(0, 6))
+        ttk.Label(meta_box, textvariable=self._detail_vars["preise_info"], wraplength=210, justify=tk.LEFT).grid(
             row=1, column=1, sticky="w", pady=1
+        )
+        ttk.Label(meta_box, text="Letzte Buchung:", foreground="#475569").grid(row=2, column=0, sticky="nw", pady=1, padx=(0, 6))
+        ttk.Label(meta_box, textvariable=self._detail_vars["historie_info"], wraplength=210, justify=tk.LEFT).grid(
+            row=2, column=1, sticky="w", pady=1
         )
 
     def _toggle_detail_panel(self) -> None:
@@ -632,9 +782,16 @@ class StammdatenView(ttk.Frame):
             self.btn_toggle_detail.configure(text="Details ausblenden")
             self._refresh_detail_panel()
 
-    def _load_price_history_badge(self, conn: sqlite3.Connection, kid: int) -> tuple[str, str]:
+    def _load_price_history_badge(self, conn: sqlite3.Connection, kid: int) -> tuple[str, str, str]:
+        rabatte_txt = "keine (0 %)"
         pos_txt = "nicht erfasst"
         hist_txt = "keine Buchung"
+        try:
+            groups = load_customer_discount_groups(self.db_path, kid)
+            if groups:
+                rabatte_txt = ", ".join(f"{g.name} (-{g.prozent} %)" for g in groups)
+        except Exception:
+            pass
         try:
             tbls = {
                 str(r["name"])
@@ -662,7 +819,7 @@ class StammdatenView(ttk.Frame):
                     hist_txt = " · ".join(parts) if parts else "vorhanden"
         except Exception:
             pass
-        return pos_txt, hist_txt
+        return rabatte_txt, pos_txt, hist_txt
 
     def _refresh_detail_panel(self) -> None:
         if not self._detail_visible:
@@ -694,9 +851,10 @@ class StammdatenView(ttk.Frame):
 
         conn = self._connect(read_only=True)
         try:
-            pos_txt, hist_txt = self._load_price_history_badge(conn, kid)
+            rabatte_txt, pos_txt, hist_txt = self._load_price_history_badge(conn, kid)
         finally:
             conn.close()
+        self._detail_vars["rabatte_info"].set(rabatte_txt)
         self._detail_vars["preise_info"].set(pos_txt)
         self._detail_vars["historie_info"].set(hist_txt)
 
