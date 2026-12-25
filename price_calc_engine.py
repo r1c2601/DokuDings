@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
-from decimal import Decimal, Fraction as _DecimalIgnored, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Optional
