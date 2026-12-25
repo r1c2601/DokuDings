@@ -612,7 +612,7 @@ class PriceRecalcDialog(tk.Toplevel):
             text="ACHTUNG: Neuberechnung & Buchung – Basispreis, Rabattgruppen (gestaffelt), Skonto (getrennt) & MwSt. (4 Nachkommastellen intern).",
             bg=BANNER_BG,
             fg=BANNER_FG,
-            font=("Segoe UI", 9.5, "bold"),
+            font=("Segoe UI", 10, "bold"),
             anchor="w",
         ).pack(fill=tk.X)
 
