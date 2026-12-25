@@ -45,7 +45,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         except tk.TclError:
             pass
 
-    style.configure(".", font=("Segoe UI", 9.5), background=PALETTE["bg_app"], foreground=PALETTE["text"])
+    style.configure(".", font=("Segoe UI", 10), background=PALETTE["bg_app"], foreground=PALETTE["text"])
     style.configure("TFrame", background=PALETTE["bg_app"])
     style.configure("Card.TFrame", background=PALETTE["bg_surface"])
     style.configure("TLabel", background=PALETTE["bg_app"], foreground=PALETTE["text"])
@@ -63,7 +63,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         "TLabelframe.Label",
         background=PALETTE["bg_app"],
         foreground=PALETTE["accent"],
-        font=("Segoe UI", 9.5, "bold"),
+        font=("Segoe UI", 10, "bold"),
     )
 
     # Flache Buttons (kein 3D-Win95-Rand)
@@ -97,7 +97,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         relief="solid",
         borderwidth=1,
         padding=(12, 5),
-        font=("Segoe UI", 9.5, "bold"),
+        font=("Segoe UI", 10, "bold"),
     )
     style.map(
         "Primary.TButton",
@@ -177,7 +177,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         foreground=PALETTE["text_muted"],
         bordercolor=PALETTE["bg_app"],
         padding=(14, 6),
-        font=("Segoe UI", 9.5, "bold"),
+        font=("Segoe UI", 10, "bold"),
     )
     style.map(
         "TNotebook.Tab",
@@ -204,7 +204,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         bordercolor=PALETTE["border"],
         relief="flat",
         rowheight=25,
-        font=("Segoe UI", 9.5),
+        font=("Segoe UI", 10),
     )
     style.map(
         "Treeview",
@@ -218,7 +218,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         bordercolor=PALETTE["border"],
         relief="flat",
         padding=(6, 5),
-        font=("Segoe UI", 9.5, "bold"),
+        font=("Segoe UI", 10, "bold"),
     )
     style.map("Treeview.Heading", background=[("active", PALETTE["bg_hover"])])
 
