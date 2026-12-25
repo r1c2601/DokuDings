@@ -47,13 +47,23 @@ class _TreeviewHeaderFilter:
         self.sort_col: Optional[str] = None
         self.sort_desc: bool = False
         self._reset_buttons: list[ttk.Button] = []
+        self._suppress_next_click: bool = False
 
         for col in columns:
             self.tree.heading(
                 col,
                 text=f"{headers[col]} ▾",
-                command=lambda c=col: self.open_menu(c),
+                command=lambda c=col: self._on_heading_command(c),
             )
+
+    def suppress_next_click(self) -> None:
+        self._suppress_next_click = True
+
+    def _on_heading_command(self, col: str) -> None:
+        if self._suppress_next_click:
+            self._suppress_next_click = False
+            return
+        self.open_menu(col)
 
     def register_reset_button(self, btn: ttk.Button) -> None:
         self._reset_buttons.append(btn)
@@ -256,7 +266,8 @@ class _ContactEditorDialog(tk.Toplevel):
             self.v_ort.set(str(row["ort"] or "") if "ort" in keys else "")
             self.v_telefon.set(str(row["telefon"] or "") if "telefon" in keys else "")
             self.v_fax.set(str(row["fax"] or "") if "fax" in keys else "")
-            self.v_email.set(str(row["email"] or "") if "email" in keys else "")
+            mail_val = row["email"] if "email" in keys else (row["mail"] if "mail" in keys else "")
+            self.v_email.set(str(mail_val or ""))
             if "sendung_aktiv" in keys:
                 self.v_aktiv.set(bool(int(row["sendung_aktiv"] or 0)))
         finally:
@@ -316,6 +327,7 @@ class _ContactEditorDialog(tk.Toplevel):
             "telefon": self.v_telefon.get().strip(),
             "fax": self.v_fax.get().strip(),
             "email": self.v_email.get().strip(),
+            "mail": self.v_email.get().strip(),
             "sendung_aktiv": 1 if self.v_aktiv.get() else 0,
         }
         for col, val in mapping.items():
@@ -355,7 +367,7 @@ class _ContactEditorDialog(tk.Toplevel):
 
 
 class StammdatenView(ttk.Frame):
-    """Schlanke Kontaktverwaltung (Stammdaten) mit Excel-Kopfmenü-Filtern und Kontakt-Editor."""
+    """Schlanke Kontaktverwaltung (Stammdaten) mit Kopf-Filtern, Editor und klappbarem Detail-Panel."""
 
     COLUMNS = ["kundennummer", "firma", "nachname", "vorname"]
     HEADERS = {
@@ -366,15 +378,15 @@ class StammdatenView(ttk.Frame):
     }
     WIDTHS = {
         "kundennummer": 130,
-        "firma": 320,
-        "nachname": 170,
-        "vorname": 130,
+        "firma": 300,
+        "nachname": 160,
+        "vorname": 120,
     }
     MINWIDTHS = {
-        "kundennummer": 70,
-        "firma": 120,
-        "nachname": 70,
-        "vorname": 60,
+        "kundennummer": 55,
+        "firma": 80,
+        "nachname": 55,
+        "vorname": 55,
     }
 
     def __init__(
@@ -394,9 +406,14 @@ class StammdatenView(ttk.Frame):
         self.read_only = False
 
         self.all_rows: list[dict[str, str]] = []
+        self.details_by_id: dict[int, dict[str, str]] = {}
         self.filtered_rows: list[dict[str, str]] = []
         self._write_widgets: list[tk.Widget] = []
-        self._user_col_widths: dict[str, int] = {}
+        self._manual_col_widths: dict[str, int] = {}
+        self._drag_col: Optional[str] = None
+        self._drag_start_x: int = 0
+        self._drag_start_w: int = 0
+        self._detail_visible: bool = True
 
         self._ensure_schema_safe()
         self._build_ui()
@@ -469,11 +486,16 @@ class StammdatenView(ttk.Frame):
         data_btn["menu"] = data_menu
         data_btn.pack(side=tk.LEFT, padx=(0, 6))
 
+        self.btn_toggle_detail = ttk.Button(toolbar, text="Details ausblenden", command=self._toggle_detail_panel)
+        self.btn_toggle_detail.pack(side=tk.LEFT, padx=(0, 6))
+
         self.btn_reset_filters = ttk.Button(toolbar, text="Filter zurücksetzen")
         self.btn_reset_filters.pack(side=tk.RIGHT)
 
-        table_wrap = ttk.Frame(self)
-        table_wrap.grid(row=1, column=0, sticky="nsew")
+        self.paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        self.paned.grid(row=1, column=0, sticky="nsew")
+
+        table_wrap = ttk.Frame(self.paned)
         table_wrap.columnconfigure(0, weight=1)
         table_wrap.rowconfigure(0, weight=1)
 
@@ -490,7 +512,7 @@ class StammdatenView(ttk.Frame):
                 width=self.WIDTHS[col],
                 minwidth=self.MINWIDTHS[col],
                 anchor=tk.W,
-                stretch=(col == "firma"),
+                stretch=False,
             )
 
         self.header_filter = _TreeviewHeaderFilter(
@@ -504,8 +526,11 @@ class StammdatenView(ttk.Frame):
         self.btn_reset_filters.configure(command=self.header_filter.clear_all)
 
         self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._refresh_detail_panel())
         self.tree.bind("<Double-1>", lambda _e: self._edit_selected())
-        self.tree.bind("<ButtonRelease-1>", self._capture_col_widths)
+        self.tree.bind("<ButtonPress-1>", self._on_tree_press, add="+")
+        self.tree.bind("<B1-Motion>", self._on_tree_drag, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_release, add="+")
 
         ysb = ttk.Scrollbar(table_wrap, orient=tk.VERTICAL, command=self.tree.yview)
         xsb = ttk.Scrollbar(table_wrap, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -513,17 +538,208 @@ class StammdatenView(ttk.Frame):
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
 
+        self.detail_panel = ttk.Frame(self.paned, padding=(8, 0, 0, 0), width=310)
+        self.detail_panel.columnconfigure(0, weight=1)
+        self._build_detail_panel(self.detail_panel)
+
+        self.paned.add(table_wrap, weight=3)
+        self.paned.add(self.detail_panel, weight=1)
+
         self.status_var = tk.StringVar(value="Bereit.")
         ttk.Label(self, textvariable=self.status_var, foreground="#444444").grid(
             row=2, column=0, sticky="w", pady=(4, 0)
         )
 
-    def _capture_col_widths(self, _event: tk.Event) -> None:
-        for col in self.COLUMNS:
+    def _build_detail_panel(self, parent: ttk.Frame) -> None:
+        hdr = ttk.Frame(parent)
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        hdr.columnconfigure(0, weight=1)
+        ttk.Label(hdr, text="Kontakt & Kundentyp", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w")
+        ttk.Button(hdr, text="×", width=3, command=self._toggle_detail_panel).grid(row=0, column=1, sticky="e")
+
+        contact_box = ttk.LabelFrame(parent, text="Kontaktdaten", padding=8)
+        contact_box.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        contact_box.columnconfigure(1, weight=1)
+
+        self._detail_vars: dict[str, tk.StringVar] = {
+            "firma": tk.StringVar(value="–"),
+            "person": tk.StringVar(value="–"),
+            "adresse": tk.StringVar(value="–"),
+            "telefon": tk.StringVar(value="–"),
+            "fax": tk.StringVar(value="–"),
+            "email": tk.StringVar(value="–"),
+            "versand": tk.StringVar(value="–"),
+            "typ": tk.StringVar(value="–"),
+            "kategorie": tk.StringVar(value="–"),
+            "region": tk.StringVar(value="–"),
+            "hinweis": tk.StringVar(value="–"),
+            "preise_info": tk.StringVar(value="–"),
+            "historie_info": tk.StringVar(value="–"),
+        }
+
+        contact_rows = [
+            ("Firma:", "firma"),
+            ("Person:", "person"),
+            ("Adresse:", "adresse"),
+            ("Telefon:", "telefon"),
+            ("Fax:", "fax"),
+            ("E-Mail:", "email"),
+            ("Versand:", "versand"),
+        ]
+        for idx, (lbl, key) in enumerate(contact_rows):
+            ttk.Label(contact_box, text=lbl, foreground="#475569").grid(row=idx, column=0, sticky="nw", pady=1, padx=(0, 6))
+            ttk.Label(contact_box, textvariable=self._detail_vars[key], wraplength=210, justify=tk.LEFT).grid(
+                row=idx, column=1, sticky="w", pady=1
+            )
+
+        type_box = ttk.LabelFrame(parent, text="Kundentyp & Einordnung", padding=8)
+        type_box.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        type_box.columnconfigure(1, weight=1)
+
+        type_rows = [
+            ("Klasse / Typ:", "typ"),
+            ("Kategorie:", "kategorie"),
+            ("Region:", "region"),
+            ("Hinweis:", "hinweis"),
+        ]
+        for idx, (lbl, key) in enumerate(type_rows):
+            ttk.Label(type_box, text=lbl, foreground="#475569").grid(row=idx, column=0, sticky="nw", pady=1, padx=(0, 6))
+            ttk.Label(type_box, textvariable=self._detail_vars[key], wraplength=210, justify=tk.LEFT).grid(
+                row=idx, column=1, sticky="w", pady=1
+            )
+
+        meta_box = ttk.LabelFrame(parent, text="Preise & Historie (Kurzinfo)", padding=8)
+        meta_box.grid(row=3, column=0, sticky="ew")
+        meta_box.columnconfigure(1, weight=1)
+
+        ttk.Label(meta_box, text="Positionen:", foreground="#475569").grid(row=0, column=0, sticky="nw", pady=1, padx=(0, 6))
+        ttk.Label(meta_box, textvariable=self._detail_vars["preise_info"], wraplength=210, justify=tk.LEFT).grid(
+            row=0, column=1, sticky="w", pady=1
+        )
+        ttk.Label(meta_box, text="Letzte Buchung:", foreground="#475569").grid(row=1, column=0, sticky="nw", pady=1, padx=(0, 6))
+        ttk.Label(meta_box, textvariable=self._detail_vars["historie_info"], wraplength=210, justify=tk.LEFT).grid(
+            row=1, column=1, sticky="w", pady=1
+        )
+
+    def _toggle_detail_panel(self) -> None:
+        if self._detail_visible:
+            self.paned.forget(self.detail_panel)
+            self._detail_visible = False
+            self.btn_toggle_detail.configure(text="Details einblenden")
+        else:
+            self.paned.add(self.detail_panel, weight=1)
+            self._detail_visible = True
+            self.btn_toggle_detail.configure(text="Details ausblenden")
+            self._refresh_detail_panel()
+
+    def _load_price_history_badge(self, conn: sqlite3.Connection, kid: int) -> tuple[str, str]:
+        pos_txt = "nicht erfasst"
+        hist_txt = "keine Buchung"
+        try:
+            tbls = {
+                str(r["name"])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "kunden_preise" in tbls:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM kunden_preise WHERE kunde_id=?",
+                    (kid,),
+                ).fetchone()
+                cnt = int(row["cnt"] or 0) if row else 0
+                pos_txt = f"{cnt} Position(en)" if cnt > 0 else "0 Positionen"
+            if "preis_historie" in tbls:
+                h_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(preis_historie)").fetchall()}
+                order_col = "id DESC" if "id" in h_cols else "rowid DESC"
+                h_row = conn.execute(
+                    f"SELECT * FROM preis_historie WHERE kunde_id=? ORDER BY {order_col} LIMIT 1",
+                    (kid,),
+                ).fetchone()
+                if h_row:
+                    keys = set(h_row.keys())
+                    jahr = str(h_row["jahr"] or "").strip() if "jahr" in keys else ""
+                    quelle = str(h_row["quelle"] or "").strip() if "quelle" in keys else ""
+                    parts = [p for p in (jahr, quelle) if p]
+                    hist_txt = " · ".join(parts) if parts else "vorhanden"
+        except Exception:
+            pass
+        return pos_txt, hist_txt
+
+    def _refresh_detail_panel(self) -> None:
+        if not self._detail_visible:
+            return
+        kid = self._selected_id()
+        if kid is None or kid not in self.details_by_id:
+            for v in self._detail_vars.values():
+                v.set("–")
+            return
+
+        d = self.details_by_id[kid]
+        self._detail_vars["firma"].set(d.get("firma") or "–")
+        self._detail_vars["person"].set(d.get("person") or "–")
+        addr_line1 = d.get("strasse") or ""
+        addr_line2 = " ".join(p for p in (d.get("plz"), d.get("ort")) if p)
+        adresse = "\n".join(p for p in (addr_line1, addr_line2) if p) or "–"
+        self._detail_vars["adresse"].set(adresse)
+        self._detail_vars["telefon"].set(d.get("telefon") or "–")
+        self._detail_vars["fax"].set(d.get("fax") or "–")
+        self._detail_vars["email"].set(d.get("email") or "–")
+        self._detail_vars["versand"].set("Aktiv" if d.get("aktiv") == "1" else "Inaktiv")
+
+        klasse = d.get("klasse_code") or ""
+        typ_label = f"Klasse {klasse}" if klasse else "Standard"
+        self._detail_vars["typ"].set(typ_label)
+        self._detail_vars["kategorie"].set(d.get("kategorie") or "–")
+        self._detail_vars["region"].set(d.get("region") or "–")
+        self._detail_vars["hinweis"].set(d.get("hinweis") or "–")
+
+        conn = self._connect(read_only=True)
+        try:
+            pos_txt, hist_txt = self._load_price_history_badge(conn, kid)
+        finally:
+            conn.close()
+        self._detail_vars["preise_info"].set(pos_txt)
+        self._detail_vars["historie_info"].set(hist_txt)
+
+    def _col_from_x(self, x: int) -> Optional[str]:
+        col_id = self.tree.identify_column(x)
+        if not col_id or not col_id.startswith("#"):
+            return None
+        try:
+            idx = int(col_id[1:]) - 1
+        except ValueError:
+            return None
+        if 0 <= idx < len(self.COLUMNS):
+            return self.COLUMNS[idx]
+        return None
+
+    def _on_tree_press(self, event: tk.Event) -> None:
+        if self.tree.identify_region(event.x, event.y) == "separator":
+            col = self._col_from_x(event.x - 4) or self._col_from_x(event.x)
+            if col:
+                self._drag_col = col
+                self._drag_start_x = event.x
+                self._drag_start_w = int(self.tree.column(col, "width"))
+                self.header_filter.suppress_next_click()
+        else:
+            self._drag_col = None
+
+    def _on_tree_drag(self, event: tk.Event) -> None:
+        if not self._drag_col:
+            return
+        delta = event.x - self._drag_start_x
+        min_w = self.MINWIDTHS.get(self._drag_col, 50)
+        new_w = max(min_w, self._drag_start_w + delta)
+        self.tree.column(self._drag_col, width=new_w)
+        self._manual_col_widths[self._drag_col] = new_w
+
+    def _on_tree_release(self, _event: tk.Event) -> None:
+        if self._drag_col:
+            col = self._drag_col
             try:
-                self._user_col_widths[col] = int(self.tree.column(col, "width"))
+                self._manual_col_widths[col] = int(self.tree.column(col, "width"))
             except (tk.TclError, ValueError):
                 pass
+            self._drag_col = None
 
     def reload(self, select_id: Optional[int] = None) -> None:
         conn = self._connect(read_only=True)
@@ -533,6 +749,7 @@ class StammdatenView(ttk.Frame):
             conn.close()
 
         loaded: list[dict[str, str]] = []
+        details: dict[int, dict[str, str]] = {}
         for r in rows:
             keys = set(r.keys())
             kid = int(r["id"])
@@ -542,8 +759,27 @@ class StammdatenView(ttk.Frame):
 
             nachname = str(r["nachname"] or "").strip() if "nachname" in keys else ""
             vorname = str(r["vorname"] or "").strip() if "vorname" in keys else ""
-            if not nachname and not vorname and "person" in keys:
-                nachname, vorname = _split_person_name(str(r["person"] or ""))
+            person_raw = str(r["person"] or "").strip() if "person" in keys else ""
+            if not nachname and not vorname and person_raw:
+                nachname, vorname = _split_person_name(person_raw)
+            person_display = person_raw or " ".join(p for p in (vorname, nachname) if p)
+
+            mail_val = r["email"] if "email" in keys else (r["mail"] if "mail" in keys else "")
+            details[kid] = {
+                "firma": firma,
+                "person": person_display,
+                "strasse": str(r["strasse"] or "").strip() if "strasse" in keys else "",
+                "plz": str(r["plz"] or "").strip() if "plz" in keys else "",
+                "ort": str(r["ort"] or "").strip() if "ort" in keys else "",
+                "telefon": str(r["telefon"] or "").strip() if "telefon" in keys else "",
+                "fax": str(r["fax"] or "").strip() if "fax" in keys else "",
+                "email": str(mail_val or "").strip(),
+                "aktiv": str(int(r["sendung_aktiv"] or 0)) if "sendung_aktiv" in keys else "1",
+                "klasse_code": str(r["klasse_code"] or "").strip() if "klasse_code" in keys else "",
+                "kategorie": str(r["kategorie"] or "").strip() if "kategorie" in keys else "",
+                "region": str(r["region"] or "").strip() if "region" in keys else "",
+                "hinweis": str(r["hinweis"] or "").strip() if "hinweis" in keys else "",
+            }
 
             loaded.append(
                 {
@@ -556,6 +792,7 @@ class StammdatenView(ttk.Frame):
             )
 
         self.all_rows = loaded
+        self.details_by_id = details
         self._apply_filters(select_id=select_id)
 
     def _apply_filters(self, select_id: Optional[int] = None) -> None:
@@ -593,7 +830,7 @@ class StammdatenView(ttk.Frame):
                 ),
             )
 
-        for col, width in self._user_col_widths.items():
+        for col, width in self._manual_col_widths.items():
             try:
                 self.tree.column(col, width=width)
             except tk.TclError:
@@ -604,6 +841,8 @@ class StammdatenView(ttk.Frame):
             self.tree.see(target_iid)
         elif self.filtered_rows:
             self.tree.selection_set(self.filtered_rows[0]["id"])
+
+        self._refresh_detail_panel()
 
     def _selected_id(self) -> Optional[int]:
         sel = self.tree.selection()
