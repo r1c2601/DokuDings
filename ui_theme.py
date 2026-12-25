@@ -5,33 +5,39 @@ from tkinter import ttk
 from typing import Any, Callable, Optional
 
 PALETTE = {
-    "bg_app": "#f5f7fa",
+    # Warmer Papier-/Leinen-Grund statt feuchter Rauhfaser
+    "bg_app": "#f4f2ed",
     "bg_surface": "#ffffff",
-    "bg_subtle": "#eef2f6",
-    "bg_hover": "#e2e8f0",
-    "border": "#cbd5e1",
-    "border_strong": "#94a3b8",
-    "text": "#0f172a",
-    "text_muted": "#475569",
+    "bg_subtle": "#eae6de",
+    "bg_hover": "#dfd9ce",
+    "border": "#cfc8bc",
+    "border_strong": "#9c9385",
+    "text": "#1c2430",
+    "text_muted": "#5a6575",
+    # Ruhiger Schiefer-/Stahlblau-Akzent + dezenter Warm-Amber-Akzent
     "accent": "#1e4e79",
     "accent_hover": "#163a5c",
     "accent_pressed": "#0f2942",
-    "accent_soft": "#e6f0f8",
+    "accent_soft": "#e3edf6",
+    "accent_border": "#8fb2d1",
+    "warm_soft": "#fdf4e7",
+    "warm_border": "#e6c38c",
+    "warm_text": "#92400e",
     "danger": "#991b1b",
-    "danger_bg": "#fef2f2",
-    "danger_hover": "#fee2e2",
-    "selection_bg": "#dbeafe",
+    "danger_bg": "#fdf2f2",
+    "danger_hover": "#f9dcdc",
+    "selection_bg": "#d8e8f6",
     "selection_fg": "#0f172a",
-    "zebra_bg": "#f8fafc",
-    "scroll_track": "#eef2f6",
-    "scroll_thumb": "#94a3b8",
-    "scroll_thumb_hover": "#64748b",
-    "scroll_thumb_active": "#334155",
+    "zebra_bg": "#faf8f5",
+    "scroll_track": "#eae6de",
+    "scroll_thumb": "#a89f91",
+    "scroll_thumb_hover": "#7c7366",
+    "scroll_thumb_active": "#4a443c",
 }
 
 
 def apply_modern_theme(root: tk.Misc) -> ttk.Style:
-    """Setzt ein ruhiges, flaches 2026er ttk-Theme ohne Win95-Kanten oder Ytong-Tabs."""
+    """Setzt ein ruhiges, warm-professionelles ttk-Theme mit gezielten Akzenten."""
     style = ttk.Style(root)
     if "clam" in style.theme_names():
         try:
@@ -50,10 +56,12 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
     style.configure("Card.TFrame", background=PALETTE["bg_surface"])
     style.configure("TLabel", background=PALETTE["bg_app"], foreground=PALETTE["text"])
     style.configure("Muted.TLabel", background=PALETTE["bg_app"], foreground=PALETTE["text_muted"])
+    style.configure("Accent.TLabel", background=PALETTE["bg_app"], foreground=PALETTE["accent"])
+    style.configure("Warn.TLabel", background=PALETTE["warm_soft"], foreground=PALETTE["warm_text"])
 
     style.configure(
         "TLabelframe",
-        background=PALETTE["bg_app"],
+        background=PALETTE["bg_surface"],
         foreground=PALETTE["text"],
         bordercolor=PALETTE["border"],
         relief="solid",
@@ -64,9 +72,10 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         background=PALETTE["bg_app"],
         foreground=PALETTE["accent"],
         font=("Segoe UI", 10, "bold"),
+        padding=(6, 1),
     )
 
-    # Flache Buttons (kein 3D-Win95-Rand)
+    # Neutrale Sekundär-Buttons mit klarem Hover
     style.configure(
         "TButton",
         background=PALETTE["bg_surface"],
@@ -85,10 +94,28 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
             ("pressed", PALETTE["bg_hover"]),
             ("active", PALETTE["accent_soft"]),
         ],
-        foreground=[("disabled", "#94a3b8"), ("active", PALETTE["accent_pressed"])],
-        bordercolor=[("active", PALETTE["accent"]), ("disabled", PALETTE["border"])],
+        foreground=[("disabled", "#9ca3af"), ("active", PALETTE["accent_pressed"])],
+        bordercolor=[("active", PALETTE["accent_border"]), ("disabled", PALETTE["border"])],
     )
 
+    # Subtiler Werkzeug-Akzent (z. B. Platzhalter einfügen / Übernehmen)
+    style.configure(
+        "SoftAccent.TButton",
+        background=PALETTE["accent_soft"],
+        foreground=PALETTE["accent_pressed"],
+        bordercolor=PALETTE["accent_border"],
+        relief="solid",
+        borderwidth=1,
+        padding=(10, 4),
+    )
+    style.map(
+        "SoftAccent.TButton",
+        background=[("disabled", PALETTE["bg_subtle"]), ("pressed", "#cfe0f0"), ("active", "#d8e8f6")],
+        foreground=[("disabled", "#9ca3af"), ("active", PALETTE["accent"])],
+        bordercolor=[("active", PALETTE["accent"])],
+    )
+
+    # Hauptaktion (Start / Speichern)
     style.configure(
         "Primary.TButton",
         background=PALETTE["accent"],
@@ -102,27 +129,28 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
     style.map(
         "Primary.TButton",
         background=[
-            ("disabled", "#94a3b8"),
+            ("disabled", "#b8b2a8"),
             ("pressed", PALETTE["accent_pressed"]),
             ("active", PALETTE["accent_hover"]),
         ],
-        foreground=[("disabled", "#e2e8f0"), ("active", "#ffffff")],
-        bordercolor=[("disabled", "#94a3b8"), ("active", PALETTE["accent_hover"])],
+        foreground=[("disabled", "#f3f4f6"), ("active", "#ffffff")],
+        bordercolor=[("disabled", "#b8b2a8"), ("active", PALETTE["accent_hover"])],
     )
 
+    # Stopp / Löschen
     style.configure(
         "Danger.TButton",
         background=PALETTE["danger_bg"],
         foreground=PALETTE["danger"],
-        bordercolor="#fecaca",
+        bordercolor="#e5b4b4",
         relief="solid",
         borderwidth=1,
         padding=(10, 4),
     )
     style.map(
         "Danger.TButton",
-        background=[("disabled", PALETTE["bg_subtle"]), ("pressed", "#fecaca"), ("active", PALETTE["danger_hover"])],
-        foreground=[("disabled", "#94a3b8")],
+        background=[("disabled", PALETTE["bg_subtle"]), ("pressed", "#f3c6c6"), ("active", PALETTE["danger_hover"])],
+        foreground=[("disabled", "#9ca3af")],
     )
 
     style.configure(
@@ -137,7 +165,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
     style.map(
         "TMenubutton",
         background=[("disabled", PALETTE["bg_subtle"]), ("active", PALETTE["accent_soft"])],
-        bordercolor=[("active", PALETTE["accent"])],
+        bordercolor=[("active", PALETTE["accent_border"])],
     )
 
     style.configure(
@@ -156,7 +184,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         fieldbackground=PALETTE["bg_surface"],
         foreground=PALETTE["text"],
         bordercolor=PALETTE["border"],
-        arrowcolor=PALETTE["text_muted"],
+        arrowcolor=PALETTE["accent"],
         padding=(4, 2),
     )
     style.map("TCombobox", bordercolor=[("focus", PALETTE["accent"])])
@@ -164,7 +192,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
     style.configure("TCheckbutton", background=PALETTE["bg_app"], foreground=PALETTE["text"])
     style.configure("TRadiobutton", background=PALETTE["bg_app"], foreground=PALETTE["text"])
 
-    # Flache Tabs (Unterstrich-/Segment-Optik statt Ytong-Blöcken)
+    # Tabs mit klarer aktiver Führung
     style.configure(
         "TNotebook",
         background=PALETTE["bg_app"],
@@ -173,29 +201,29 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
     )
     style.configure(
         "TNotebook.Tab",
-        background=PALETTE["bg_app"],
+        background=PALETTE["bg_subtle"],
         foreground=PALETTE["text_muted"],
-        bordercolor=PALETTE["bg_app"],
-        padding=(14, 6),
+        bordercolor=PALETTE["border"],
+        padding=(14, 7),
         font=("Segoe UI", 10, "bold"),
     )
     style.map(
         "TNotebook.Tab",
         background=[
             ("selected", PALETTE["bg_surface"]),
-            ("active", PALETTE["bg_subtle"]),
+            ("active", PALETTE["accent_soft"]),
         ],
         foreground=[
             ("selected", PALETTE["accent"]),
             ("active", PALETTE["text"]),
         ],
         bordercolor=[
-            ("selected", PALETTE["border"]),
-            ("active", PALETTE["bg_subtle"]),
+            ("selected", PALETTE["accent"]),
+            ("active", PALETTE["accent_border"]),
         ],
     )
 
-    # Tabellen mit Luft & ruhigem Kopf
+    # Tabellen
     style.configure(
         "Treeview",
         background=PALETTE["bg_surface"],
@@ -220,7 +248,7 @@ def apply_modern_theme(root: tk.Misc) -> ttk.Style:
         padding=(6, 5),
         font=("Segoe UI", 10, "bold"),
     )
-    style.map("Treeview.Heading", background=[("active", PALETTE["bg_hover"])])
+    style.map("Treeview.Heading", background=[("active", PALETTE["accent_soft"])])
 
     style.configure(
         "TPanedwindow",
