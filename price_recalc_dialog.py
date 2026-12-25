@@ -34,6 +34,7 @@ from price_calc_engine import (
     load_vat_rates,
     to_decimal,
 )
+from ui_theme import FlatScrollbar, PALETTE
 
 BANNER_BG = "#d97706"
 BANNER_FG = "#ffffff"
@@ -106,6 +107,33 @@ def _option_to_brutto_flag(opt: str) -> Optional[bool]:
     if opt == "Nein":
         return False
     return None
+
+
+def _attach_simple_sort(tree: ttk.Treeview, numeric_cols: set[str] | None = None) -> None:
+    """Schlanke Klick-Sortierung (auf/ab) für Verwaltungs-Unterdialoge."""
+    num_cols = numeric_cols or set()
+    state: dict[str, bool] = {}
+
+    def sort_by(col: str) -> None:
+        desc = not state.get(col, False)
+        state[col] = desc
+        items = list(tree.get_children(""))
+
+        def key_fn(iid: str):
+            val = str(tree.set(iid, col)).replace("%", "").replace(",", ".").strip()
+            if col in num_cols:
+                try:
+                    return (0, Decimal(val))
+                except Exception:
+                    return (1, Decimal("0"))
+            return val.lower()
+
+        items.sort(key=key_fn, reverse=desc)
+        for idx, iid in enumerate(items):
+            tree.move(iid, "", idx)
+
+    for c in tree["columns"]:
+        tree.heading(c, command=lambda col=c: sort_by(col))
 
 
 class _HoverTooltip:
@@ -290,6 +318,7 @@ class TreeviewHeaderFilter:
         top.transient(self.tree.winfo_toplevel())
         top.grab_set()
         top.resizable(False, False)
+        top.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(top, padding=12)
         frm.pack(fill=tk.BOTH, expand=True)
@@ -314,7 +343,7 @@ class TreeviewHeaderFilter:
         btns = ttk.Frame(frm)
         btns.pack(fill=tk.X)
         ttk.Button(btns, text="Löschen", command=lambda: (var.set(""), apply())).pack(side=tk.LEFT)
-        ttk.Button(btns, text="OK", command=apply).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="OK", style="Primary.TButton", command=apply).pack(side=tk.RIGHT)
         ent.bind("<Return>", lambda _e: apply())
 
 
@@ -375,6 +404,7 @@ class PriceRecalcDialog(tk.Toplevel):
         self.transient(parent)
         self.geometry("1200x770")
         self.minsize(900, 560)
+        self.configure(bg=PALETTE["bg_app"])
 
         self.rows_data: list[_CustomerPreviewRow] = []
         self.filtered_rows: list[_CustomerPreviewRow] = []
@@ -582,7 +612,7 @@ class PriceRecalcDialog(tk.Toplevel):
             text="ACHTUNG: Neuberechnung & Buchung – Basispreis, Rabattgruppen (gestaffelt), Skonto (getrennt) & MwSt. (4 Nachkommastellen intern).",
             bg=BANNER_BG,
             fg=BANNER_FG,
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 9.5, "bold"),
             anchor="w",
         ).pack(fill=tk.X)
 
@@ -596,12 +626,12 @@ class PriceRecalcDialog(tk.Toplevel):
             else str(datetime.now().year + 1)
         )
         self.v_year = tk.StringVar(value=default_year)
-        ttk.Entry(row1, textvariable=self.v_year, width=7).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Entry(row1, textvariable=self.v_year, width=8, justify="right").pack(side=tk.LEFT, padx=(4, 10))
 
         ttk.Label(row1, text="Fallback ohne Gruppe (%):").pack(side=tk.LEFT)
         init_fallback = "0.0" if self._init_tarif_pct is None else str(self._init_tarif_pct)
         self.v_tariff = tk.StringVar(value=init_fallback)
-        ttk.Entry(row1, textvariable=self.v_tariff, width=8).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Entry(row1, textvariable=self.v_tariff, width=8, justify="right").pack(side=tk.LEFT, padx=(4, 10))
 
         ttk.Button(
             row1, text="Aktualisieren", command=lambda: self._refresh_from_db(keep_checks=True)
@@ -748,8 +778,8 @@ class PriceRecalcDialog(tk.Toplevel):
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<Button-3>", self._on_tree_context_menu)
 
-        ysb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.tree.yview)
-        xsb = ttk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=self.tree.xview)
+        ysb = FlatScrollbar(wrap, orient="vertical", command=self.tree.yview)
+        xsb = FlatScrollbar(wrap, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
@@ -762,7 +792,7 @@ class PriceRecalcDialog(tk.Toplevel):
         pos_top = ttk.Frame(pos_box)
         pos_top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         self.pos_info_var = tk.StringVar(value="Kein Kunde ausgewählt.")
-        ttk.Label(pos_top, textvariable=self.pos_info_var, foreground="#444444").pack(side=tk.LEFT)
+        ttk.Label(pos_top, textvariable=self.pos_info_var, style="Muted.TLabel").pack(side=tk.LEFT)
         ttk.Button(pos_top, text="Positionen bearbeiten…", command=self._open_customer_prices_dialog).pack(
             side=tk.RIGHT, padx=(6, 0)
         )
@@ -789,13 +819,13 @@ class PriceRecalcDialog(tk.Toplevel):
             self.pos_tree.column(c, width=w, anchor=tk.E if c in ("base", "delta", "eff", "new", "diff") else tk.W)
         self.pos_tree.grid(row=1, column=0, sticky="nsew")
 
-        pysb = ttk.Scrollbar(pos_box, orient=tk.VERTICAL, command=self.pos_tree.yview)
+        pysb = FlatScrollbar(pos_box, orient="vertical", command=self.pos_tree.yview)
         self.pos_tree.configure(yscrollcommand=pysb.set)
         pysb.grid(row=1, column=1, sticky="ns")
         pane.add(pos_box, weight=1)
 
         self.status_var = tk.StringVar(value="Bereit.")
-        ttk.Label(self, textvariable=self.status_var, padding=(10, 2, 10, 8), foreground="#444444").pack(
+        ttk.Label(self, textvariable=self.status_var, style="Muted.TLabel", padding=(10, 2, 10, 8)).pack(
             anchor=tk.W
         )
 
@@ -825,7 +855,7 @@ class PriceRecalcDialog(tk.Toplevel):
             ttk.Label(self._groups_inner, text=f"{code} ({art_tag}):").grid(
                 row=0, column=col_idx * 2, sticky="w", padx=(0 if col_idx == 0 else 8, 2)
             )
-            ttk.Entry(self._groups_inner, textvariable=var, width=8).grid(
+            ttk.Entry(self._groups_inner, textvariable=var, width=8, justify="right").grid(
                 row=0, column=col_idx * 2 + 1, sticky="w"
             )
             col_idx += 1
@@ -1420,13 +1450,21 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title("Produkt-DB / Katalog (Basispreise)")
         dlg.transient(self)
-        dlg.geometry("880x400")
+        dlg.geometry("880x420")
+        dlg.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(0, weight=1)
+
+        wrap = ttk.Frame(frm)
+        wrap.grid(row=0, column=0, sticky="nsew")
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
 
         cols = ("code", "bez", "art", "grp", "basis", "mwst", "aktiv")
-        tree = ttk.Treeview(frm, columns=cols, show="headings", height=11)
+        tree = ttk.Treeview(wrap, columns=cols, show="headings", height=11)
         for c, h, w in (
             ("code", "Code", 105),
             ("bez", "Bezeichnung", 260),
@@ -1438,7 +1476,11 @@ class PriceRecalcDialog(tk.Toplevel):
         ):
             tree.heading(c, text=h)
             tree.column(c, width=w, anchor=tk.E if c in ("basis", "mwst") else tk.W)
-        tree.pack(fill=tk.BOTH, expand=True)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = FlatScrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.grid(row=0, column=1, sticky="ns")
+        _attach_simple_sort(tree, numeric_cols={"basis", "mwst"})
 
         items = load_catalog_items(self.db_path, only_active=False)
         for it in items:
@@ -1457,8 +1499,9 @@ class PriceRecalcDialog(tk.Toplevel):
                 ),
             )
 
-        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
-        edit_frm.pack(fill=tk.X)
+        edit_box = ttk.LabelFrame(frm, text="Eintrag anlegen / bearbeiten", padding=8)
+        edit_box.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        edit_box.columnconfigure(1, weight=1)
 
         v_code = tk.StringVar()
         v_bez = tk.StringVar()
@@ -1469,15 +1512,27 @@ class PriceRecalcDialog(tk.Toplevel):
         v_mwst = tk.StringVar(value="19.00")
         v_aktiv = tk.BooleanVar(value=True)
 
-        ttk.Entry(edit_frm, textvariable=v_code, width=10).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_bez, width=22).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Combobox(edit_frm, textvariable=v_art, values=["produkt", "dienstleistung"], state="readonly", width=13).pack(
-            side=tk.LEFT, padx=(0, 4)
+        ttk.Label(edit_box, text="Code").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_box, textvariable=v_code, width=11).grid(row=1, column=0, sticky="w", padx=(0, 4))
+
+        ttk.Label(edit_box, text="Bezeichnung").grid(row=0, column=1, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_box, textvariable=v_bez).grid(row=1, column=1, sticky="ew", padx=(0, 4))
+
+        ttk.Label(edit_box, text="Art").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        ttk.Combobox(edit_box, textvariable=v_art, values=["produkt", "dienstleistung"], state="readonly", width=13).grid(
+            row=1, column=2, sticky="w", padx=(0, 4)
         )
-        ttk.Combobox(edit_frm, textvariable=v_grp, values=grp_vals, width=8).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_basis, width=10).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_mwst, width=7).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Checkbutton(edit_frm, text="Aktiv", variable=v_aktiv).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Label(edit_box, text="Gruppe").grid(row=0, column=3, sticky="w", padx=(0, 4))
+        ttk.Combobox(edit_box, textvariable=v_grp, values=grp_vals, width=8).grid(row=1, column=3, sticky="w", padx=(0, 4))
+
+        ttk.Label(edit_box, text="Basis (€)").grid(row=0, column=4, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_box, textvariable=v_basis, width=11, justify="right").grid(row=1, column=4, sticky="w", padx=(0, 4))
+
+        ttk.Label(edit_box, text="MwSt. %").grid(row=0, column=5, sticky="w", padx=(0, 4))
+        ttk.Entry(edit_box, textvariable=v_mwst, width=8, justify="right").grid(row=1, column=5, sticky="w", padx=(0, 6))
+
+        ttk.Checkbutton(edit_box, text="Aktiv", variable=v_aktiv).grid(row=1, column=6, sticky="w", padx=(0, 8))
 
         def on_sel(_e=None) -> None:
             sel = tree.selection()
@@ -1523,33 +1578,47 @@ class PriceRecalcDialog(tk.Toplevel):
             dlg.destroy()
             self._refresh_from_db(keep_checks=True)
 
-        ttk.Button(edit_frm, text="Speichern", command=save_catalog).pack(side=tk.RIGHT)
-        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        btn_bar = ttk.Frame(edit_box)
+        btn_bar.grid(row=1, column=7, sticky="e")
+        ttk.Button(btn_bar, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        ttk.Button(btn_bar, text="Speichern", style="Primary.TButton", command=save_catalog).pack(side=tk.RIGHT)
         dlg.grab_set()
 
     def _open_discount_groups_dialog(self) -> None:
         dlg = tk.Toplevel(self)
         dlg.title("Rabatt- & Skontogruppen verwalten")
         dlg.transient(self)
-        dlg.geometry("820x420")
+        dlg.geometry("860x450")
+        dlg.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(0, weight=1)
+
+        wrap = ttk.Frame(frm)
+        wrap.grid(row=0, column=0, sticky="nsew")
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
 
         cols = ("id", "name", "typ", "pct", "order", "aktiv", "desc")
-        tree = ttk.Treeview(frm, columns=cols, show="headings", height=11)
+        tree = ttk.Treeview(wrap, columns=cols, show="headings", height=11)
         for c, h, w in (
             ("id", "ID", 50),
-            ("name", "Bezeichnung", 190),
+            ("name", "Bezeichnung", 195),
             ("typ", "Art", 95),
-            ("pct", "Satz %", 80),
-            ("order", "Reihenfolge", 90),
+            ("pct", "Satz %", 85),
+            ("order", "Reihenfolge", 95),
             ("aktiv", "Aktiv", 65),
-            ("desc", "Beschreibung", 210),
+            ("desc", "Beschreibung", 230),
         ):
             tree.heading(c, text=h)
             tree.column(c, width=w, anchor=tk.E if c in ("pct", "order") else tk.W)
-        tree.pack(fill=tk.BOTH, expand=True)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = FlatScrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.grid(row=0, column=1, sticky="ns")
+        _attach_simple_sort(tree, numeric_cols={"id", "pct", "order"})
 
         def reload_tree() -> None:
             tree.delete(*tree.get_children())
@@ -1571,8 +1640,9 @@ class PriceRecalcDialog(tk.Toplevel):
 
         reload_tree()
 
-        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
-        edit_frm.pack(fill=tk.X)
+        edit_box = ttk.LabelFrame(frm, text="Gruppe anlegen / bearbeiten", padding=8)
+        edit_box.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        edit_box.columnconfigure(4, weight=1)
 
         v_id = tk.StringVar()
         v_name = tk.StringVar()
@@ -1582,14 +1652,24 @@ class PriceRecalcDialog(tk.Toplevel):
         v_desc = tk.StringVar()
         v_aktiv = tk.BooleanVar(value=True)
 
-        ttk.Entry(edit_frm, textvariable=v_name, width=20).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Combobox(edit_frm, textvariable=v_typ, values=["RABATT", "SKONTO"], state="readonly", width=9).pack(
-            side=tk.LEFT, padx=(0, 4)
+        ttk.Label(edit_box, text="Bezeichnung").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_name, width=22).grid(row=1, column=0, sticky="w", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Art").grid(row=0, column=1, sticky="w", padx=(0, 6))
+        ttk.Combobox(edit_box, textvariable=v_typ, values=["RABATT", "SKONTO"], state="readonly", width=10).grid(
+            row=1, column=1, sticky="w", padx=(0, 6)
         )
-        ttk.Entry(edit_frm, textvariable=v_pct, width=7).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_order, width=6).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_desc, width=18).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Checkbutton(edit_frm, text="Aktiv", variable=v_aktiv).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Label(edit_box, text="Satz %").grid(row=0, column=2, sticky="e", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_pct, width=8, justify="right").grid(row=1, column=2, sticky="w", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Reihenfolge").grid(row=0, column=3, sticky="e", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_order, width=8, justify="right").grid(row=1, column=3, sticky="w", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Beschreibung").grid(row=0, column=4, sticky="w", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_desc).grid(row=1, column=4, sticky="ew", padx=(0, 8))
+
+        ttk.Checkbutton(edit_box, text="Aktiv", variable=v_aktiv).grid(row=1, column=5, sticky="w", padx=(0, 8))
 
         def on_sel(_e=None) -> None:
             sel = tree.selection()
@@ -1605,6 +1685,16 @@ class PriceRecalcDialog(tk.Toplevel):
             v_desc.set(str(vals[6]))
 
         tree.bind("<<TreeviewSelect>>", on_sel)
+
+        def clear_form() -> None:
+            tree.selection_remove(*tree.selection())
+            v_id.set("")
+            v_name.set("")
+            v_typ.set("RABATT")
+            v_pct.set("5.00")
+            v_order.set("10")
+            v_desc.set("")
+            v_aktiv.set(True)
 
         def save_discount() -> None:
             name = v_name.get().strip()
@@ -1655,14 +1745,18 @@ class PriceRecalcDialog(tk.Toplevel):
                     conn.execute("DELETE FROM rabatt_gruppen WHERE id=?", (gid,))
             finally:
                 conn.close()
-            v_id.set("")
-            v_name.set("")
+            clear_form()
             reload_tree()
             self._recalc_preview()
 
-        ttk.Button(edit_frm, text="Speichern", command=save_discount).pack(side=tk.RIGHT)
-        ttk.Button(edit_frm, text="Löschen", command=delete_discount).pack(side=tk.RIGHT, padx=(0, 4))
-        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        btn_row = ttk.Frame(edit_box)
+        btn_row.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(10, 0))
+        ttk.Button(btn_row, text="Neu / Leeren", command=clear_form).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="Löschen", style="Danger.TButton", command=delete_discount).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        ttk.Button(btn_row, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btn_row, text="Speichern", style="Primary.TButton", command=save_discount).pack(side=tk.RIGHT)
         dlg.grab_set()
 
     def _open_groups_dialog(self) -> None:
@@ -1672,13 +1766,21 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title("MwSt.-Sätze verwalten")
         dlg.transient(self)
-        dlg.geometry("680x340")
+        dlg.geometry("700x370")
+        dlg.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(0, weight=1)
+
+        wrap = ttk.Frame(frm)
+        wrap.grid(row=0, column=0, sticky="nsew")
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
 
         cols = ("code", "label", "rate", "land", "aktiv")
-        tree = ttk.Treeview(frm, columns=cols, show="headings", height=9)
+        tree = ttk.Treeview(wrap, columns=cols, show="headings", height=9)
         for c, h, w in (
             ("code", "Code", 100),
             ("label", "Bezeichnung", 240),
@@ -1688,13 +1790,18 @@ class PriceRecalcDialog(tk.Toplevel):
         ):
             tree.heading(c, text=h)
             tree.column(c, width=w, anchor=tk.E if c == "rate" else tk.W)
-        tree.pack(fill=tk.BOTH, expand=True)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = FlatScrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.grid(row=0, column=1, sticky="ns")
+        _attach_simple_sort(tree, numeric_cols={"rate"})
 
         for v in load_vat_rates(self.db_path, only_active=False):
             tree.insert("", tk.END, iid=v.code, values=(v.code, v.label, f"{v.rate_pct:.2f}", v.land, "Ja" if v.aktiv else "Nein"))
 
-        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
-        edit_frm.pack(fill=tk.X)
+        edit_box = ttk.LabelFrame(frm, text="MwSt.-Satz anlegen / bearbeiten", padding=8)
+        edit_box.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        edit_box.columnconfigure(1, weight=1)
 
         v_code = tk.StringVar()
         v_label = tk.StringVar()
@@ -1702,11 +1809,19 @@ class PriceRecalcDialog(tk.Toplevel):
         v_land = tk.StringVar(value="")
         v_aktiv = tk.BooleanVar(value=True)
 
-        ttk.Entry(edit_frm, textvariable=v_code, width=10).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_label, width=22).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_rate, width=9).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_land, width=7).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Checkbutton(edit_frm, text="Aktiv", variable=v_aktiv).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(edit_box, text="Code").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_code, width=10).grid(row=1, column=0, sticky="w", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Bezeichnung").grid(row=0, column=1, sticky="w", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_label).grid(row=1, column=1, sticky="ew", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Satz %").grid(row=0, column=2, sticky="e", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_rate, width=9, justify="right").grid(row=1, column=2, sticky="w", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Land").grid(row=0, column=3, sticky="w", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_land, width=7).grid(row=1, column=3, sticky="w", padx=(0, 6))
+
+        ttk.Checkbutton(edit_box, text="Aktiv", variable=v_aktiv).grid(row=1, column=4, sticky="w", padx=(0, 8))
 
         def on_sel(_e=None) -> None:
             sel = tree.selection()
@@ -1747,21 +1862,29 @@ class PriceRecalcDialog(tk.Toplevel):
             dlg.destroy()
             self._refresh_from_db(keep_checks=True)
 
-        ttk.Button(edit_frm, text="Speichern", command=save_vat).pack(side=tk.RIGHT)
-        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        ttk.Button(edit_box, text="Schließen", command=dlg.destroy).grid(row=1, column=5, padx=(0, 4))
+        ttk.Button(edit_box, text="Speichern", style="Primary.TButton", command=save_vat).grid(row=1, column=6)
         dlg.grab_set()
 
     def _open_compass_dialog(self) -> None:
         dlg = tk.Toplevel(self)
         dlg.title("Qualitäts-Kompass")
         dlg.transient(self)
-        dlg.geometry("760x360")
+        dlg.geometry("760x390")
+        dlg.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(0, weight=1)
+
+        wrap = ttk.Frame(frm)
+        wrap.grid(row=0, column=0, sticky="nsew")
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
 
         cols = ("code", "label", "mode", "raw")
-        tree = ttk.Treeview(frm, columns=cols, show="headings", height=10)
+        tree = ttk.Treeview(wrap, columns=cols, show="headings", height=10)
         for c, h, w in (
             ("code", "Code", 130),
             ("label", "Bezeichnung", 240),
@@ -1770,7 +1893,11 @@ class PriceRecalcDialog(tk.Toplevel):
         ):
             tree.heading(c, text=h)
             tree.column(c, width=w, anchor=tk.W)
-        tree.pack(fill=tk.BOTH, expand=True)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = FlatScrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.grid(row=0, column=1, sticky="ns")
+        _attach_simple_sort(tree)
 
         for t in self.tiers_cache:
             code = str(getattr(t, "code", ""))
@@ -1779,20 +1906,28 @@ class PriceRecalcDialog(tk.Toplevel):
             raw = _tier_value_raw(t)
             tree.insert("", tk.END, iid=code, values=(code, label, MODE_TO_DE.get(mode, mode), raw))
 
-        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
-        edit_frm.pack(fill=tk.X)
+        edit_box = ttk.LabelFrame(frm, text="Stufe anlegen / bearbeiten", padding=8)
+        edit_box.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        edit_box.columnconfigure(1, weight=1)
 
         v_code = tk.StringVar()
         v_label = tk.StringVar()
         v_mode_de = tk.StringVar(value=MODE_TO_DE["pct"])
         v_raw = tk.StringVar()
 
-        ttk.Entry(edit_frm, textvariable=v_code, width=14).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_label, width=24).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(edit_box, text="Code").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_code, width=14).grid(row=1, column=0, sticky="w", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Bezeichnung").grid(row=0, column=1, sticky="w", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_label).grid(row=1, column=1, sticky="ew", padx=(0, 6))
+
+        ttk.Label(edit_box, text="Modus").grid(row=0, column=2, sticky="w", padx=(0, 6))
         ttk.Combobox(
-            edit_frm, textvariable=v_mode_de, values=list(MODE_TO_DE.values()), state="readonly", width=18
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(edit_frm, textvariable=v_raw, width=10).pack(side=tk.LEFT, padx=(0, 8))
+            edit_box, textvariable=v_mode_de, values=list(MODE_TO_DE.values()), state="readonly", width=18
+        ).grid(row=1, column=2, sticky="w", padx=(0, 6))
+
+        ttk.Label(edit_box, text="% / Bruch").grid(row=0, column=3, sticky="e", padx=(0, 6))
+        ttk.Entry(edit_box, textvariable=v_raw, width=10, justify="right").grid(row=1, column=3, sticky="w", padx=(0, 8))
 
         def on_sel(_e=None) -> None:
             sel = tree.selection()
@@ -1832,8 +1967,8 @@ class PriceRecalcDialog(tk.Toplevel):
             dlg.destroy()
             self._refresh_from_db(keep_checks=True)
 
-        ttk.Button(edit_frm, text="Speichern", command=save_tier).pack(side=tk.RIGHT)
-        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        ttk.Button(edit_box, text="Schließen", command=dlg.destroy).grid(row=1, column=4, padx=(0, 4))
+        ttk.Button(edit_box, text="Speichern", style="Primary.TButton", command=save_tier).grid(row=1, column=5)
         dlg.grab_set()
 
     def _open_customer_prices_dialog(self) -> None:
@@ -1880,8 +2015,9 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title(f"Bestandspreise (1–40+) – {row.firma or row.extern_key}")
         dlg.transient(self)
-        dlg.geometry("1140x500")
-        dlg.minsize(920, 400)
+        dlg.geometry("1140x520")
+        dlg.minsize(920, 420)
+        dlg.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
@@ -1947,6 +2083,7 @@ class PriceRecalcDialog(tk.Toplevel):
             pop.title("In Katalog speichern")
             pop.transient(dlg)
             pop.resizable(False, False)
+            pop.configure(bg=PALETTE["bg_app"])
 
             pfrm = ttk.Frame(pop, padding=12)
             pfrm.pack(fill=tk.BOTH, expand=True)
@@ -1967,8 +2104,8 @@ class PriceRecalcDialog(tk.Toplevel):
                 ("Bezeichnung:", ttk.Entry(pfrm, textvariable=v_bez, width=34)),
                 ("Art:", ttk.Combobox(pfrm, textvariable=v_art, values=["produkt", "dienstleistung"], state="readonly", width=21)),
                 ("Gruppe:", ttk.Combobox(pfrm, textvariable=v_pgrp, values=group_codes, width=21)),
-                ("Netto-Basis (€):", ttk.Entry(pfrm, textvariable=v_pbasis, width=24)),
-                ("MwSt.-Satz (%):", ttk.Entry(pfrm, textvariable=v_pmwst, width=24)),
+                ("Netto-Basis (€):", ttk.Entry(pfrm, textvariable=v_pbasis, width=24, justify="right")),
+                ("MwSt.-Satz (%):", ttk.Entry(pfrm, textvariable=v_pmwst, width=24, justify="right")),
             ]
             for r_idx, (lbl_txt, widget) in enumerate(fields):
                 ttk.Label(pfrm, text=lbl_txt).grid(row=r_idx, column=0, sticky="w", pady=3, padx=(0, 8))
@@ -2020,7 +2157,7 @@ class PriceRecalcDialog(tk.Toplevel):
             bbar = ttk.Frame(pfrm)
             bbar.grid(row=len(fields), column=0, columnspan=2, sticky="e", pady=(10, 0))
             ttk.Button(bbar, text="Abbrechen", command=pop.destroy).pack(side=tk.RIGHT, padx=(6, 0))
-            ttk.Button(bbar, text="Speichern & verknüpfen", command=do_save_cat).pack(side=tk.RIGHT)
+            ttk.Button(bbar, text="Speichern & verknüpfen", style="Primary.TButton", command=do_save_cat).pack(side=tk.RIGHT)
             pop.grab_set()
 
         ttk.Button(cat_bar, text="Übernehmen", command=adopt_catalog).pack(side=tk.LEFT, padx=(0, 6))
@@ -2036,10 +2173,10 @@ class PriceRecalcDialog(tk.Toplevel):
         ttk.Combobox(top, textvariable=v_grp, values=group_codes, width=7).pack(side=tk.LEFT, padx=(4, 6))
 
         ttk.Label(top, text="Basis:").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=v_price, width=9).pack(side=tk.LEFT, padx=(4, 6))
+        ttk.Entry(top, textvariable=v_price, width=9, justify="right").pack(side=tk.LEFT, padx=(4, 6))
 
         ttk.Label(top, text="Kunde Δ%:").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=v_delta, width=8).pack(side=tk.LEFT, padx=(4, 6))
+        ttk.Entry(top, textvariable=v_delta, width=8, justify="right").pack(side=tk.LEFT, padx=(4, 6))
 
         ttk.Label(top, text="MwSt. aktiv:").pack(side=tk.LEFT)
         cmb_brutto = ttk.Combobox(top, textvariable=v_brutto_opt, values=VAT_INHERIT_OPTIONS, state="readonly", width=15)
@@ -2053,8 +2190,13 @@ class PriceRecalcDialog(tk.Toplevel):
         btns = ttk.Frame(frm)
         btns.grid(row=2, column=0, sticky="ew", pady=(0, 8))
 
+        twrap = ttk.Frame(frm)
+        twrap.grid(row=3, column=0, sticky="nsew")
+        twrap.columnconfigure(0, weight=1)
+        twrap.rowconfigure(0, weight=1)
+
         cols = ("idx", "label", "grp", "snap", "kat_cur", "delta", "brutto", "mwst", "out")
-        tree = ttk.Treeview(frm, columns=cols, show="headings", height=8)
+        tree = ttk.Treeview(twrap, columns=cols, show="headings", height=8)
         for c, h, w in (
             ("idx", "#", 40),
             ("label", "Bezeichnung", 205),
@@ -2068,7 +2210,11 @@ class PriceRecalcDialog(tk.Toplevel):
         ):
             tree.heading(c, text=h)
             tree.column(c, width=w, anchor=tk.E if c in ("snap", "kat_cur", "delta", "mwst", "out") else tk.W)
-        tree.grid(row=3, column=0, sticky="nsew")
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = FlatScrollbar(twrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.grid(row=0, column=1, sticky="ns")
+        _attach_simple_sort(tree, numeric_cols={"idx", "snap", "delta", "mwst", "out"})
 
         def refresh_tree() -> None:
             tree.delete(*tree.get_children())
@@ -2183,9 +2329,9 @@ class PriceRecalcDialog(tk.Toplevel):
 
         ttk.Button(btns, text="+ Hinzufügen", command=add_pos).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(btns, text="Aktualisieren", command=update_pos).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(btns, text="- Entfernen", command=del_pos).pack(side=tk.LEFT)
+        ttk.Button(btns, text="- Entfernen", style="Danger.TButton", command=del_pos).pack(side=tk.LEFT)
         ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="Speichern", command=save_all).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Speichern", style="Primary.TButton", command=save_all).pack(side=tk.RIGHT)
         dlg.grab_set()
 
     def _run_four_phase(self) -> None:
@@ -2204,6 +2350,7 @@ class PriceRecalcDialog(tk.Toplevel):
         pin_dlg.title("Admin-Guard (TTMMJJ)")
         pin_dlg.transient(self)
         pin_dlg.resizable(False, False)
+        pin_dlg.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(pin_dlg, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
@@ -2222,7 +2369,7 @@ class PriceRecalcDialog(tk.Toplevel):
             else:
                 messagebox.showerror("Falscher PIN", "Die TTMMJJ-PIN stimmt nicht.", parent=pin_dlg)
 
-        ttk.Button(frm, text="Bestätigen", command=check_pin).pack(side=tk.RIGHT)
+        ttk.Button(frm, text="Bestätigen", style="Primary.TButton", command=check_pin).pack(side=tk.RIGHT)
         ttk.Button(frm, text="Abbrechen", command=pin_dlg.destroy).pack(side=tk.RIGHT, padx=(0, 6))
         ent.bind("<Return>", lambda _e: check_pin())
         pin_dlg.grab_set()
