@@ -15,14 +15,19 @@ from typing import Callable, Optional
 
 from db_core import connect_sqlite
 from price_calc_engine import (
+    CALC_EUR_QUANT,
+    CatalogItem,
     CustomerPriceItem,
+    EUR_QUANT,
     PriceGroup,
     QualityTier,
-    compute_item_effective_pct,
-    compute_item_new_price_decimal,
+    VatRate,
+    compute_position_pricing_decimal,
     ensure_price_schema,
+    load_catalog_items,
     load_customer_prices,
     load_price_groups,
+    load_vat_rates,
     to_decimal,
 )
 
@@ -35,6 +40,8 @@ MODE_TO_DE = {
     "ratio": "Anteil / Bruch",
 }
 DE_TO_MODE = {v: k for k, v in MODE_TO_DE.items()}
+
+VAT_INHERIT_OPTIONS = ["Kunde (Standard)", "Ja", "Nein"]
 
 AMPEL_STYLES = {
     "green": {"bg": "#15803d", "active": "#166534", "fg": "#ffffff"},
@@ -81,6 +88,20 @@ def _tier_value_raw(tier: object) -> str:
             if val is not None:
                 return str(val)
     return ""
+
+
+def _brutto_flag_to_option(flag: Optional[bool]) -> str:
+    if flag is None:
+        return "Kunde (Standard)"
+    return "Ja" if flag else "Nein"
+
+
+def _option_to_brutto_flag(opt: str) -> Optional[bool]:
+    if opt == "Ja":
+        return True
+    if opt == "Nein":
+        return False
+    return None
 
 
 class _HoverTooltip:
@@ -308,6 +329,7 @@ class _CustomerPreviewRow:
         neuer_preis: Decimal,
         differenz: Decimal,
         sendung_aktiv: int,
+        brutto_aktiv: bool = False,
         pos_count: int = 0,
         changed_pos_count: int = 0,
     ) -> None:
@@ -323,6 +345,7 @@ class _CustomerPreviewRow:
         self.neuer_preis = neuer_preis
         self.differenz = differenz
         self.sendung_aktiv = sendung_aktiv
+        self.brutto_aktiv = brutto_aktiv
         self.pos_count = pos_count
         self.changed_pos_count = changed_pos_count
 
@@ -346,8 +369,8 @@ class PriceRecalcDialog(tk.Toplevel):
 
         self.title("Neuberechnung Preise !!!Achtung!!!")
         self.transient(parent)
-        self.geometry("1180x760")
-        self.minsize(880, 560)
+        self.geometry("1200x770")
+        self.minsize(900, 560)
 
         self.rows_data: list[_CustomerPreviewRow] = []
         self.filtered_rows: list[_CustomerPreviewRow] = []
@@ -355,6 +378,8 @@ class PriceRecalcDialog(tk.Toplevel):
         self.pass_vars: dict[int, tk.BooleanVar] = {}
         self.tiers_cache: list = []
         self.groups_cache: list[PriceGroup] = []
+        self.vat_cache: list[VatRate] = []
+        self.catalog_cache: list[CatalogItem] = []
         self.group_rate_vars: dict[str, tk.StringVar] = {}
         self.prices_map: dict[int, list[CustomerPriceItem]] = {}
         self._start_state = "yellow"
@@ -409,28 +434,50 @@ class PriceRecalcDialog(tk.Toplevel):
         try:
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()}
             grp_expr = "gruppe_code" if "gruppe_code" in cols else "NULL AS gruppe_code"
+            kat_expr = "katalog_id" if "katalog_id" in cols else "NULL AS katalog_id"
+            snap_expr = "katalog_preis_snapshot" if "katalog_preis_snapshot" in cols else "NULL AS katalog_preis_snapshot"
+            delta_expr = "kunden_delta_pct" if "kunden_delta_pct" in cols else "0 AS kunden_delta_pct"
+            mwst_expr = "mwst_pct" if "mwst_pct" in cols else "0 AS mwst_pct"
+            brutto_expr = "brutto_aktiv" if "brutto_aktiv" in cols else "NULL AS brutto_aktiv"
             rows = conn.execute(
                 f"""
                 SELECT id, kunde_id, position_label, base_price, override_mode, override_raw,
-                       {grp_expr}, sort_order
+                       {grp_expr}, {kat_expr}, {snap_expr}, {delta_expr}, {mwst_expr}, {brutto_expr},
+                       sort_order
                 FROM kunden_preise
                 ORDER BY kunde_id, sort_order, id
                 """
             ).fetchall()
             for r in rows:
                 kid = int(r["kunde_id"])
-                grp_raw = r["gruppe_code"]
-                grp_code = str(grp_raw).strip().upper() if grp_raw else None
+                grp_code = str(r["gruppe_code"]).strip().upper() if r["gruppe_code"] else None
+                kat_id = int(r["katalog_id"]) if r["katalog_id"] is not None else None
+                snap = (
+                    to_decimal(r["katalog_preis_snapshot"], "0").quantize(
+                        CALC_EUR_QUANT, rounding=ROUND_HALF_UP
+                    )
+                    if r["katalog_preis_snapshot"] is not None
+                    else None
+                )
+                brutto_raw = r["brutto_aktiv"]
+                brutto_flag = None if brutto_raw is None else bool(brutto_raw)
                 grouped.setdefault(kid, []).append(
                     CustomerPriceItem(
                         id=int(r["id"]),
                         kunde_id=kid,
                         position_label=str(r["position_label"] or "Position"),
-                        base_price=to_decimal(r["base_price"], "0"),
+                        base_price=to_decimal(r["base_price"], "0").quantize(
+                            CALC_EUR_QUANT, rounding=ROUND_HALF_UP
+                        ),
                         override_mode=str(r["override_mode"] or "inherit"),
                         override_raw=str(r["override_raw"] or ""),
                         sort_order=int(r["sort_order"] or 0),
                         gruppe_code=grp_code,
+                        katalog_id=kat_id,
+                        katalog_preis_snapshot=snap,
+                        kunden_delta_pct=to_decimal(r["kunden_delta_pct"], "0"),
+                        mwst_pct=to_decimal(r["mwst_pct"], "0"),
+                        brutto_aktiv=brutto_flag,
                     )
                 )
         finally:
@@ -445,13 +492,21 @@ class PriceRecalcDialog(tk.Toplevel):
                 for idx, it in enumerate(items, start=1):
                     sort_val = int(it.sort_order or idx * 10)
                     grp_code = (it.gruppe_code or "").strip().upper() or None
+                    brutto_int = None if it.brutto_aktiv is None else (1 if it.brutto_aktiv else 0)
+                    snap_val = (
+                        float(it.katalog_preis_snapshot)
+                        if it.katalog_preis_snapshot is not None
+                        else None
+                    )
                     conn.execute(
                         """
                         INSERT INTO kunden_preise(
                             kunde_id, position_label, base_price, last_base_price,
-                            override_mode, override_raw, gruppe_code, sort_order
+                            override_mode, override_raw, gruppe_code,
+                            katalog_id, katalog_preis_snapshot, kunden_delta_pct, mwst_pct, brutto_aktiv,
+                            sort_order
                         )
-                        VALUES(?, ?, ?, NULL, ?, ?, ?, ?)
+                        VALUES(?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             kunde_id,
@@ -460,6 +515,11 @@ class PriceRecalcDialog(tk.Toplevel):
                             str(it.override_mode or "inherit"),
                             str(it.override_raw or ""),
                             grp_code,
+                            it.katalog_id,
+                            snap_val,
+                            float(it.kunden_delta_pct),
+                            float(it.mwst_pct),
+                            brutto_int,
                             sort_val,
                         ),
                     )
@@ -471,7 +531,7 @@ class PriceRecalcDialog(tk.Toplevel):
         banner.pack(fill=tk.X)
         tk.Label(
             banner,
-            text="ACHTUNG: Neuberechnung & Buchung – Direkte Prozentsätze pro PG/DG (Decimal, Rundung am Ende).",
+            text="ACHTUNG: Neuberechnung & Buchung – Katalog-Snapshot, PG/DG-Gruppen, Kunden-Delta & MwSt. (4 Nachkommastellen intern).",
             bg=BANNER_BG,
             fg=BANNER_FG,
             font=("Segoe UI", 10, "bold"),
@@ -482,7 +542,11 @@ class PriceRecalcDialog(tk.Toplevel):
         row1.pack(fill=tk.X)
 
         ttk.Label(row1, text="Zieljahr:").pack(side=tk.LEFT)
-        default_year = self._init_target_year if re.fullmatch(r"\d{4}", self._init_target_year) else str(datetime.now().year + 1)
+        default_year = (
+            self._init_target_year
+            if re.fullmatch(r"\d{4}", self._init_target_year)
+            else str(datetime.now().year + 1)
+        )
         self.v_year = tk.StringVar(value=default_year)
         ttk.Entry(row1, textvariable=self.v_year, width=7).pack(side=tk.LEFT, padx=(4, 10))
 
@@ -491,9 +555,9 @@ class PriceRecalcDialog(tk.Toplevel):
         self.v_tariff = tk.StringVar(value=init_fallback)
         ttk.Entry(row1, textvariable=self.v_tariff, width=8).pack(side=tk.LEFT, padx=(4, 10))
 
-        ttk.Button(row1, text="Aktualisieren", command=lambda: self._refresh_from_db(keep_checks=True)).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
+        ttk.Button(
+            row1, text="Aktualisieren", command=lambda: self._refresh_from_db(keep_checks=True)
+        ).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(row1, text="Vorschau", command=self._recalc_preview).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(row1, text="Geänderte vormerken", command=self._bookmark_changed_customers).pack(
             side=tk.LEFT, padx=(0, 6)
@@ -501,8 +565,11 @@ class PriceRecalcDialog(tk.Toplevel):
 
         opts_btn = ttk.Menubutton(row1, text="Optionen ▾")
         opts_menu = tk.Menu(opts_btn, tearoff=False)
+        opts_menu.add_command(label="Katalog verwalten…", command=self._open_catalog_dialog)
         opts_menu.add_command(label="PG / DG-Gruppen verwalten…", command=self._open_groups_dialog)
+        opts_menu.add_command(label="MwSt.-Sätze verwalten…", command=self._open_vat_rates_dialog)
         opts_menu.add_command(label="Qualitäts-Kompass…", command=self._open_compass_dialog)
+        opts_menu.add_separator()
         opts_menu.add_command(label="Bestandspreise (1–40+)…", command=self._open_customer_prices_dialog)
         opts_menu.add_separator()
         opts_menu.add_command(label="Gefilterte markieren", command=lambda: self._set_filtered_checks(True))
@@ -519,7 +586,9 @@ class PriceRecalcDialog(tk.Toplevel):
         self.v_year.trace_add("write", lambda *_a: self._refresh_start_ampel())
         self.v_tariff.trace_add("write", lambda *_a: self._refresh_start_ampel())
 
-        self.groups_bar = ttk.LabelFrame(self, text="Gruppen-Prozentsätze (direkt, z. B. 1.5663 / 2.4563)", padding=(10, 4, 10, 6))
+        self.groups_bar = ttk.LabelFrame(
+            self, text="Gruppen-Prozentsätze (direkt, z. B. 1.5663 / 2.4563)", padding=(10, 4, 10, 6)
+        )
         self.groups_bar.pack(fill=tk.X, padx=10, pady=(0, 4))
         self._groups_inner = ttk.Frame(self.groups_bar)
         self._groups_inner.pack(fill=tk.X)
@@ -574,7 +643,10 @@ class PriceRecalcDialog(tk.Toplevel):
         wrap.columnconfigure(0, weight=1)
         wrap.rowconfigure(0, weight=1)
 
-        cols = ["chk", "id", "firma", "person", "ort", "klasse", "stufe", "pos", "alt", "neu", "diff", "aktiv", "weiter"]
+        cols = [
+            "chk", "id", "firma", "person", "ort", "klasse", "stufe",
+            "pos", "alt", "neu", "diff", "mwst_std", "aktiv", "weiter",
+        ]
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
         headers = {
             "chk": "☑",
@@ -588,23 +660,25 @@ class PriceRecalcDialog(tk.Toplevel):
             "alt": "Alt (€)",
             "neu": "Neu (€)",
             "diff": "Diff (€)",
+            "mwst_std": "MwSt. Std.",
             "aktiv": "Aktiv",
             "weiter": "Weiterreichen",
         }
         widths = {
             "chk": 42,
-            "id": 65,
-            "firma": 215,
-            "person": 140,
-            "ort": 120,
-            "klasse": 60,
-            "stufe": 150,
-            "pos": 90,
-            "alt": 90,
-            "neu": 90,
-            "diff": 85,
-            "aktiv": 65,
-            "weiter": 105,
+            "id": 60,
+            "firma": 205,
+            "person": 135,
+            "ort": 115,
+            "klasse": 55,
+            "stufe": 140,
+            "pos": 85,
+            "alt": 85,
+            "neu": 85,
+            "diff": 80,
+            "mwst_std": 85,
+            "aktiv": 60,
+            "weiter": 100,
         }
         for c in cols:
             self.tree.heading(c, text=headers[c])
@@ -648,23 +722,23 @@ class PriceRecalcDialog(tk.Toplevel):
             side=tk.RIGHT
         )
 
-        pcols = ("nr", "label", "grp", "base", "mode", "raw", "eff", "new", "diff", "status")
+        pcols = ("nr", "label", "grp", "base", "delta", "vat", "eff", "new", "diff", "status")
         self.pos_tree = ttk.Treeview(pos_box, columns=pcols, show="headings", height=5, selectmode="browse")
         self.pos_tree.tag_configure("changed_pos", background="#fef3c7", foreground="#78350f")
         for c, h, w in (
-            ("nr", "#", 40),
+            ("nr", "#", 38),
             ("label", "Position / Dienstleistung", 210),
-            ("grp", "Gruppe", 85),
-            ("base", "Basis (€)", 90),
-            ("mode", "Modus", 145),
-            ("raw", "% / Bruch", 85),
-            ("eff", "Eff. %", 85),
-            ("new", "Neu (€)", 90),
-            ("diff", "Diff (€)", 85),
-            ("status", "Änderung", 100),
+            ("grp", "Gruppe", 75),
+            ("base", "Basis (€)", 85),
+            ("delta", "Kunde Δ%", 85),
+            ("vat", "MwSt.", 110),
+            ("eff", "Grp. %", 80),
+            ("new", "Ausgabe (€)", 90),
+            ("diff", "Diff (€)", 80),
+            ("status", "Änderung", 95),
         ):
             self.pos_tree.heading(c, text=h)
-            self.pos_tree.column(c, width=w, anchor=tk.E if c in ("base", "eff", "new", "diff") else tk.W)
+            self.pos_tree.column(c, width=w, anchor=tk.E if c in ("base", "delta", "eff", "new", "diff") else tk.W)
         self.pos_tree.grid(row=1, column=0, sticky="nsew")
 
         pysb = ttk.Scrollbar(pos_box, orient=tk.VERTICAL, command=self.pos_tree.yview)
@@ -680,6 +754,8 @@ class PriceRecalcDialog(tk.Toplevel):
     def _load_groups_and_build_inputs(self) -> None:
         prev_vals = {k: v.get() for k, v in self.group_rate_vars.items()}
         self.groups_cache = load_price_groups(self.db_path, only_active=True)
+        self.vat_cache = load_vat_rates(self.db_path, only_active=True)
+        self.catalog_cache = load_catalog_items(self.db_path, only_active=True)
         self.group_rate_vars.clear()
 
         for child in self._groups_inner.winfo_children():
@@ -716,19 +792,29 @@ class PriceRecalcDialog(tk.Toplevel):
             rates[code.strip().upper()] = to_decimal(var.get(), "0")
         return rates
 
+    def _item_basis_4(self, item: CustomerPriceItem) -> Decimal:
+        basis = item.katalog_preis_snapshot if item.katalog_preis_snapshot is not None else item.base_price
+        return to_decimal(basis, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+
     def _changed_items_for_row(
         self,
         row: _CustomerPreviewRow,
-        tariff: Decimal,
+        fallback_pct: Decimal,
         tier: object,
         group_rates: Optional[dict[str, Decimal]] = None,
     ) -> list[CustomerPriceItem]:
         rates = group_rates if group_rates is not None else self._current_group_rates_pct()
         changed: list[CustomerPriceItem] = []
         for it in self.prices_map.get(row.kunde_id, []):
-            eff = compute_item_effective_pct(it, tier, tariff, group_rates_pct=rates)
-            neu = compute_item_new_price_decimal(it.base_price, eff)
-            if (neu - it.base_price) != Decimal("0.00"):
+            res = compute_position_pricing_decimal(
+                it,
+                tier,
+                fallback_pct,
+                group_rates_pct=rates,
+                customer_brutto_aktiv=row.brutto_aktiv,
+            )
+            basis_disp = self._item_basis_4(it).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            if (res.output_display - basis_disp) != Decimal("0.00"):
                 changed.append(it)
         return changed
 
@@ -738,14 +824,14 @@ class PriceRecalcDialog(tk.Toplevel):
             return
         checked = self._checked_rows()
         pool = checked if checked else list(self.rows_data)
-        tariff = to_decimal(self.v_tariff.get(), "0")
+        fallback_pct = to_decimal(self.v_tariff.get(), "0")
         tiers = self._tiers_map()
         rates = self._current_group_rates_pct()
 
         bookmarked = 0
         for r in pool:
             tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
-            changed_items = self._changed_items_for_row(r, tariff, tier, group_rates=rates)
+            changed_items = self._changed_items_for_row(r, fallback_pct, tier, group_rates=rates)
             if r.differenz != Decimal("0.00") or changed_items:
                 self.on_positions_for_doc(r.kunde_id, changed_items)
                 bookmarked += 1
@@ -779,6 +865,7 @@ class PriceRecalcDialog(tk.Toplevel):
             "alt": f"{r.alter_preis:.2f}",
             "neu": f"{r.neuer_preis:.2f}",
             "diff": f"{r.differenz:+.2f}",
+            "mwst_std": "Brutto" if r.brutto_aktiv else "Netto",
             "aktiv": "Ja" if r.sendung_aktiv else "Nein",
             "weiter": weiter_txt,
         }
@@ -902,10 +989,12 @@ class PriceRecalcDialog(tk.Toplevel):
         prev_pass = prev_pass or {}
         conn = self._open_db(read_only=True)
         try:
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
+            brutto_expr = "brutto_aktiv" if "brutto_aktiv" in cols else "0 AS brutto_aktiv"
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, extern_key, firma, person, ort, klasse_code, qualitaet_code,
-                       alter_preis, neuer_preis, differenz, sendung_aktiv
+                       alter_preis, neuer_preis, differenz, sendung_aktiv, {brutto_expr}
                 FROM kunden
                 ORDER BY firma COLLATE NOCASE, id
                 """
@@ -932,6 +1021,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 neuer_preis=to_decimal(r["neuer_preis"], "0"),
                 differenz=to_decimal(r["differenz"], "0"),
                 sendung_aktiv=int(r["sendung_aktiv"] or 0),
+                brutto_aktiv=bool(r["brutto_aktiv"]),
             )
             self.rows_data.append(row)
             self.checked_vars[kid] = tk.BooleanVar(value=prev_checked.get(kid, False))
@@ -1005,6 +1095,16 @@ class PriceRecalcDialog(tk.Toplevel):
         row.tier_code = tier_code
         self._recalc_preview()
 
+    def _set_row_brutto_default(self, row: _CustomerPreviewRow, enabled: bool) -> None:
+        conn = self._open_db(read_only=False)
+        try:
+            with conn:
+                conn.execute("UPDATE kunden SET brutto_aktiv=? WHERE id=?", (1 if enabled else 0, row.kunde_id))
+        finally:
+            conn.close()
+        row.brutto_aktiv = enabled
+        self._recalc_preview()
+
     def _recalc_preview(self) -> None:
         self.configure(cursor="watch")
         try:
@@ -1019,21 +1119,27 @@ class PriceRecalcDialog(tk.Toplevel):
                 r.pos_count = len(items)
                 changed_cnt = 0
                 pos_old_sum = Decimal("0.00")
-                pos_new_sum = Decimal("0.00")
+                pos_out_sum = Decimal("0.00")
 
                 for it in items:
-                    eff = compute_item_effective_pct(it, tier, fallback_pct, group_rates_pct=rates)
-                    neu_it = compute_item_new_price_decimal(it.base_price, eff)
-                    pos_old_sum += it.base_price
-                    pos_new_sum += neu_it
-                    if (neu_it - it.base_price) != Decimal("0.00"):
+                    res = compute_position_pricing_decimal(
+                        it,
+                        tier,
+                        fallback_pct,
+                        group_rates_pct=rates,
+                        customer_brutto_aktiv=r.brutto_aktiv,
+                    )
+                    basis_disp = self._item_basis_4(it).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+                    pos_old_sum += basis_disp
+                    pos_out_sum += res.output_display
+                    if (res.output_display - basis_disp) != Decimal("0.00"):
                         changed_cnt += 1
 
                 r.changed_pos_count = changed_cnt
-                r.alter_preis = r.kunden_preis.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                r.alter_preis = r.kunden_preis.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
 
                 if items:
-                    r.neuer_preis = pos_new_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    r.neuer_preis = pos_out_sum.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
                 else:
                     dummy = CustomerPriceItem(
                         id=None,
@@ -1043,11 +1149,19 @@ class PriceRecalcDialog(tk.Toplevel):
                         override_mode="inherit",
                         override_raw="",
                         sort_order=10,
+                        mwst_pct=Decimal("19.00"),
+                        brutto_aktiv=None,
                     )
-                    eff = compute_item_effective_pct(dummy, tier, fallback_pct, group_rates_pct=rates)
-                    r.neuer_preis = compute_item_new_price_decimal(r.alter_preis, eff)
+                    res = compute_position_pricing_decimal(
+                        dummy,
+                        tier,
+                        fallback_pct,
+                        group_rates_pct=rates,
+                        customer_brutto_aktiv=r.brutto_aktiv,
+                    )
+                    r.neuer_preis = res.output_display
 
-                r.differenz = (r.neuer_preis - r.alter_preis).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                r.differenz = (r.neuer_preis - r.alter_preis).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
 
             self._apply_filters()
         finally:
@@ -1103,6 +1217,7 @@ class PriceRecalcDialog(tk.Toplevel):
                     d["alt"],
                     d["neu"],
                     d["diff"],
+                    d["mwst_std"],
                     d["aktiv"],
                     d["weiter"],
                 ),
@@ -1132,12 +1247,19 @@ class PriceRecalcDialog(tk.Toplevel):
 
         changed_total = 0
         for idx, it in enumerate(items, start=1):
-            eff = compute_item_effective_pct(it, tier, fallback_pct, group_rates_pct=rates)
-            neu = compute_item_new_price_decimal(it.base_price, eff)
-            diff = (neu - it.base_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            res = compute_position_pricing_decimal(
+                it,
+                tier,
+                fallback_pct,
+                group_rates_pct=rates,
+                customer_brutto_aktiv=row.brutto_aktiv,
+            )
+            basis_disp = self._item_basis_4(it).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            diff = (res.output_display - basis_disp).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
             is_changed = diff != Decimal("0.00")
             if is_changed:
                 changed_total += 1
+            vat_txt = f"{res.vat_pct:.2f}% (Brutto)" if res.vat_applied else "Netto"
             self.pos_tree.insert(
                 "",
                 tk.END,
@@ -1145,11 +1267,11 @@ class PriceRecalcDialog(tk.Toplevel):
                     idx,
                     it.position_label,
                     it.gruppe_code or "-",
-                    f"{it.base_price:.2f}",
-                    MODE_TO_DE.get(it.override_mode, it.override_mode),
-                    it.override_raw,
-                    f"{eff:.4f}%",
-                    f"{neu:.2f}",
+                    f"{basis_disp:.2f}",
+                    f"{res.kunden_delta_pct:+.4f}%",
+                    vat_txt,
+                    f"{res.group_pct:.4f}%",
+                    f"{res.output_display:.2f}",
                     f"{diff:+.2f}",
                     "Geändert" if is_changed else "Unverändert",
                 ),
@@ -1157,7 +1279,8 @@ class PriceRecalcDialog(tk.Toplevel):
             )
 
         self.pos_info_var.set(
-            f"{row.firma or row.extern_key}: {len(items)} Position(en) · {changed_total} geändert"
+            f"{row.firma or row.extern_key}: {len(items)} Position(en) · {changed_total} geändert · "
+            f"Kunden-Standard: {'Brutto' if row.brutto_aktiv else 'Netto'}"
         )
 
     def _send_changed_positions_to_doc(self) -> None:
@@ -1175,7 +1298,9 @@ class PriceRecalcDialog(tk.Toplevel):
 
         if self.on_positions_for_doc:
             self.on_positions_for_doc(row.kunde_id, changed)
-        summary = "\n".join(f"• {it.position_label} ({it.base_price:.2f} €)" for it in changed[:12])
+        summary = "\n".join(
+            f"• {it.position_label} ({self._item_basis_4(it):.2f} €)" for it in changed[:12]
+        )
         messagebox.showinfo(
             "Dokument-Positionen",
             f"{len(changed)} geänderte Position(en) für {row.firma} vorgemerkt:\n\n{summary}",
@@ -1212,6 +1337,10 @@ class PriceRecalcDialog(tk.Toplevel):
             label="Weiterreichen: Nein" if pvar.get() else "Weiterreichen: Ja",
             command=lambda: (pvar.set(not pvar.get()), self._apply_filters()),
         )
+        menu.add_command(
+            label="Kunden-Standard: Netto setzen" if row.brutto_aktiv else "Kunden-Standard: Brutto setzen",
+            command=lambda: self._set_row_brutto_default(row, not row.brutto_aktiv),
+        )
         menu.add_command(label="Bestandspreise (1–40+)…", command=self._open_customer_prices_dialog)
         menu.add_command(label="Geänderte Positionen ins Dokument…", command=self._send_changed_positions_to_doc)
 
@@ -1224,6 +1353,200 @@ class PriceRecalcDialog(tk.Toplevel):
             menu.add_cascade(label="Stufe setzen", menu=tier_menu)
 
         menu.tk_popup(event.x_root, event.y_root)
+
+    def _open_catalog_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Produkt- & Dienstleistungs-Katalog")
+        dlg.transient(self)
+        dlg.geometry("880x400")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        cols = ("code", "bez", "art", "grp", "basis", "mwst", "aktiv")
+        tree = ttk.Treeview(frm, columns=cols, show="headings", height=11)
+        for c, h, w in (
+            ("code", "Code", 105),
+            ("bez", "Bezeichnung", 260),
+            ("art", "Art", 120),
+            ("grp", "Gruppe", 85),
+            ("basis", "Netto-Basis", 115),
+            ("mwst", "MwSt. %", 85),
+            ("aktiv", "Aktiv", 75),
+        ):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor=tk.E if c in ("basis", "mwst") else tk.W)
+        tree.pack(fill=tk.BOTH, expand=True)
+
+        items = load_catalog_items(self.db_path, only_active=False)
+        for it in items:
+            tree.insert(
+                "",
+                tk.END,
+                iid=str(it.id or it.code),
+                values=(
+                    it.code,
+                    it.bezeichnung,
+                    it.art,
+                    it.gruppe_code or "",
+                    f"{it.basis_preis:.4f}",
+                    f"{it.mwst_pct:.2f}",
+                    "Ja" if it.aktiv else "Nein",
+                ),
+            )
+
+        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
+        edit_frm.pack(fill=tk.X)
+
+        v_code = tk.StringVar()
+        v_bez = tk.StringVar()
+        v_art = tk.StringVar(value="produkt")
+        grp_vals = [""] + [g.code for g in load_price_groups(self.db_path, only_active=False)]
+        v_grp = tk.StringVar(value="")
+        v_basis = tk.StringVar(value="0.0000")
+        v_mwst = tk.StringVar(value="19.00")
+        v_aktiv = tk.BooleanVar(value=True)
+
+        ttk.Entry(edit_frm, textvariable=v_code, width=10).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_bez, width=22).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Combobox(edit_frm, textvariable=v_art, values=["produkt", "dienstleistung"], state="readonly", width=13).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        ttk.Combobox(edit_frm, textvariable=v_grp, values=grp_vals, width=8).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_basis, width=10).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_mwst, width=7).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Checkbutton(edit_frm, text="Aktiv", variable=v_aktiv).pack(side=tk.LEFT, padx=(0, 6))
+
+        def on_sel(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            v_code.set(vals[0])
+            v_bez.set(vals[1])
+            v_art.set(vals[2])
+            v_grp.set(vals[3])
+            v_basis.set(vals[4])
+            v_mwst.set(vals[5])
+            v_aktiv.set(vals[6] == "Ja")
+
+        tree.bind("<<TreeviewSelect>>", on_sel)
+
+        def save_catalog() -> None:
+            code = v_code.get().strip().upper()
+            if not code:
+                return
+            bez = v_bez.get().strip() or code
+            art = v_art.get().strip() or "produkt"
+            grp = v_grp.get().strip().upper() or None
+            basis = to_decimal(v_basis.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+            mwst = to_decimal(v_mwst.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            aktiv_int = 1 if v_aktiv.get() else 0
+            conn = self._open_db(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO katalog(code, bezeichnung, art, gruppe_code, basis_preis, mwst_pct, aktiv, sort_order)
+                        VALUES(?, ?, ?, ?, ?, ?, ?, 50)
+                        ON CONFLICT(code) DO UPDATE SET
+                            bezeichnung=excluded.bezeichnung, art=excluded.art,
+                            gruppe_code=excluded.gruppe_code, basis_preis=excluded.basis_preis,
+                            mwst_pct=excluded.mwst_pct, aktiv=excluded.aktiv
+                        """,
+                        (code, bez, art, grp, float(basis), float(mwst), aktiv_int),
+                    )
+            finally:
+                conn.close()
+            dlg.destroy()
+            self._refresh_from_db(keep_checks=True)
+
+        ttk.Button(edit_frm, text="Speichern", command=save_catalog).pack(side=tk.RIGHT)
+        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        dlg.grab_set()
+
+    def _open_vat_rates_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("MwSt.-Sätze verwalten")
+        dlg.transient(self)
+        dlg.geometry("680x340")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        cols = ("code", "label", "rate", "land", "aktiv")
+        tree = ttk.Treeview(frm, columns=cols, show="headings", height=9)
+        for c, h, w in (
+            ("code", "Code", 100),
+            ("label", "Bezeichnung", 240),
+            ("rate", "Satz %", 100),
+            ("land", "Land", 80),
+            ("aktiv", "Aktiv", 75),
+        ):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor=tk.E if c == "rate" else tk.W)
+        tree.pack(fill=tk.BOTH, expand=True)
+
+        for v in load_vat_rates(self.db_path, only_active=False):
+            tree.insert("", tk.END, iid=v.code, values=(v.code, v.label, f"{v.rate_pct:.2f}", v.land, "Ja" if v.aktiv else "Nein"))
+
+        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
+        edit_frm.pack(fill=tk.X)
+
+        v_code = tk.StringVar()
+        v_label = tk.StringVar()
+        v_rate = tk.StringVar(value="19.00")
+        v_land = tk.StringVar(value="")
+        v_aktiv = tk.BooleanVar(value=True)
+
+        ttk.Entry(edit_frm, textvariable=v_code, width=10).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_label, width=22).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_rate, width=9).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_land, width=7).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Checkbutton(edit_frm, text="Aktiv", variable=v_aktiv).pack(side=tk.LEFT, padx=(0, 6))
+
+        def on_sel(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            v_code.set(vals[0])
+            v_label.set(vals[1])
+            v_rate.set(vals[2])
+            v_land.set(vals[3])
+            v_aktiv.set(vals[4] == "Ja")
+
+        tree.bind("<<TreeviewSelect>>", on_sel)
+
+        def save_vat() -> None:
+            code = v_code.get().strip().upper()
+            if not code:
+                return
+            label = v_label.get().strip() or code
+            rate = to_decimal(v_rate.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            land = v_land.get().strip().upper()
+            aktiv_int = 1 if v_aktiv.get() else 0
+            conn = self._open_db(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO mwst_saetze(code, label, rate_pct, land, aktiv, sort_order)
+                        VALUES(?, ?, ?, ?, ?, 50)
+                        ON CONFLICT(code) DO UPDATE SET
+                            label=excluded.label, rate_pct=excluded.rate_pct,
+                            land=excluded.land, aktiv=excluded.aktiv
+                        """,
+                        (code, label, float(rate), land, aktiv_int),
+                    )
+            finally:
+                conn.close()
+            dlg.destroy()
+            self._refresh_from_db(keep_checks=True)
+
+        ttk.Button(edit_frm, text="Speichern", command=save_vat).pack(side=tk.RIGHT)
+        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        dlg.grab_set()
 
     def _open_groups_dialog(self) -> None:
         dlg = tk.Toplevel(self)
@@ -1350,7 +1673,7 @@ class PriceRecalcDialog(tk.Toplevel):
         ttk.Entry(edit_frm, textvariable=v_code, width=14).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Entry(edit_frm, textvariable=v_label, width=24).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Combobox(
-            edit_frm, textvariable=v_mode_de, values=list(MODE_TO_DE.values()), state="readonly", width=16
+            edit_frm, textvariable=v_mode_de, values=list(MODE_TO_DE.values()), state="readonly", width=18
         ).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Entry(edit_frm, textvariable=v_raw, width=10).pack(side=tk.LEFT, padx=(0, 8))
 
@@ -1406,6 +1729,10 @@ class PriceRecalcDialog(tk.Toplevel):
         rates = self._current_group_rates_pct()
         tier = self._tiers_map().get(row.tier_code) or _make_quality_tier(code=row.tier_code, label=row.tier_code)
         group_codes = [""] + [g.code for g in load_price_groups(self.db_path, only_active=False)]
+        vat_rates = load_vat_rates(self.db_path, only_active=True)
+        vat_labels = [f"{v.rate_pct:.2f}%" for v in vat_rates] or ["19.00%", "7.00%", "0.00%"]
+        catalog_items = load_catalog_items(self.db_path, only_active=True)
+        catalog_by_label = {f"{c.code} – {c.bezeichnung}": c for c in catalog_items}
 
         items = [
             CustomerPriceItem(
@@ -1417,6 +1744,11 @@ class PriceRecalcDialog(tk.Toplevel):
                 override_raw=it.override_raw,
                 sort_order=it.sort_order,
                 gruppe_code=it.gruppe_code,
+                katalog_id=it.katalog_id,
+                katalog_preis_snapshot=it.katalog_preis_snapshot,
+                kunden_delta_pct=it.kunden_delta_pct,
+                mwst_pct=it.mwst_pct,
+                brutto_aktiv=it.brutto_aktiv,
             )
             for it in load_customer_prices(self.db_path, row.kunde_id)
         ]
@@ -1424,63 +1756,104 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title(f"Bestandspreise (1–40+) – {row.firma or row.extern_key}")
         dlg.transient(self)
-        dlg.geometry("940x440")
-        dlg.minsize(800, 360)
+        dlg.geometry("1040x480")
+        dlg.minsize(860, 380)
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
         frm.columnconfigure(0, weight=1)
-        frm.rowconfigure(2, weight=1)
+        frm.rowconfigure(3, weight=1)
+
+        cat_bar = ttk.Frame(frm)
+        cat_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(cat_bar, text="Aus Katalog:").pack(side=tk.LEFT)
+        v_cat = tk.StringVar(value=next(iter(catalog_by_label.keys()), ""))
+        ttk.Combobox(cat_bar, textvariable=v_cat, values=list(catalog_by_label.keys()), width=38).pack(
+            side=tk.LEFT, padx=(4, 6)
+        )
+
+        v_lbl = tk.StringVar(value="Basispreis")
+        v_grp = tk.StringVar(value="")
+        v_price = tk.StringVar(value=f"{row.kunden_preis:.4f}")
+        v_delta = tk.StringVar(value="0.0000")
+        v_brutto_opt = tk.StringVar(value=VAT_INHERIT_OPTIONS[0])
+        v_mwst = tk.StringVar(value="19.00%")
+        v_mode_de = tk.StringVar(value=MODE_TO_DE["inherit"])
+        v_raw = tk.StringVar(value="")
+        selected_catalog_id: dict[str, Optional[int]] = {"id": None}
+        selected_snapshot: dict[str, Optional[Decimal]] = {"val": None}
+
+        cmb_mwst = ttk.Combobox(cat_bar, textvariable=v_mwst, values=vat_labels, width=9)
+
+        def sync_vat_state(*_a) -> None:
+            flag = _option_to_brutto_flag(v_brutto_opt.get())
+            effective_vat = row.brutto_aktiv if flag is None else flag
+            cmb_mwst.configure(state="readonly" if effective_vat else "disabled")
+
+        def adopt_catalog() -> None:
+            cat = catalog_by_label.get(v_cat.get())
+            if not cat:
+                return
+            selected_catalog_id["id"] = cat.id
+            selected_snapshot["val"] = cat.basis_preis
+            v_lbl.set(cat.bezeichnung)
+            v_grp.set(cat.gruppe_code or "")
+            v_price.set(f"{cat.basis_preis:.4f}")
+            v_mwst.set(f"{cat.mwst_pct:.2f}%")
+
+        ttk.Button(cat_bar, text="Übernehmen", command=adopt_catalog).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(cat_bar, text="Katalog…", command=self._open_catalog_dialog).pack(side=tk.LEFT)
 
         top = ttk.Frame(frm)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        top.grid(row=1, column=0, sticky="ew", pady=(0, 6))
 
         ttk.Label(top, text="Bezeichnung:").pack(side=tk.LEFT)
-        v_lbl = tk.StringVar(value="Basispreis")
-        ttk.Entry(top, textvariable=v_lbl, width=18).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Entry(top, textvariable=v_lbl, width=18).pack(side=tk.LEFT, padx=(4, 6))
 
         ttk.Label(top, text="Gruppe:").pack(side=tk.LEFT)
-        v_grp = tk.StringVar(value="")
-        ttk.Combobox(top, textvariable=v_grp, values=group_codes, width=9).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Combobox(top, textvariable=v_grp, values=group_codes, width=7).pack(side=tk.LEFT, padx=(4, 6))
 
-        ttk.Label(top, text="Preis (€):").pack(side=tk.LEFT)
-        v_price = tk.StringVar(value=f"{row.kunden_preis:.2f}")
-        ttk.Entry(top, textvariable=v_price, width=10).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Label(top, text="Basis:").pack(side=tk.LEFT)
+        ttk.Entry(top, textvariable=v_price, width=9).pack(side=tk.LEFT, padx=(4, 6))
 
-        ttk.Label(top, text="Modus:").pack(side=tk.LEFT)
-        v_mode_de = tk.StringVar(value=MODE_TO_DE["inherit"])
-        ttk.Combobox(
-            top, textvariable=v_mode_de, values=list(MODE_TO_DE.values()), state="readonly", width=18
-        ).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Label(top, text="Kunde Δ%:").pack(side=tk.LEFT)
+        ttk.Entry(top, textvariable=v_delta, width=8).pack(side=tk.LEFT, padx=(4, 6))
 
-        ttk.Label(top, text="% / Bruch:").pack(side=tk.LEFT)
-        v_raw = tk.StringVar(value="")
-        ttk.Entry(top, textvariable=v_raw, width=10).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Label(top, text="MwSt. aktiv:").pack(side=tk.LEFT)
+        cmb_brutto = ttk.Combobox(top, textvariable=v_brutto_opt, values=VAT_INHERIT_OPTIONS, state="readonly", width=15)
+        cmb_brutto.pack(side=tk.LEFT, padx=(4, 6))
+        v_brutto_opt.trace_add("write", sync_vat_state)
+
+        ttk.Label(top, text="Satz:").pack(side=tk.LEFT)
+        cmb_mwst.pack(side=tk.LEFT, padx=(4, 0))
+        sync_vat_state()
 
         btns = ttk.Frame(frm)
-        btns.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        btns.grid(row=2, column=0, sticky="ew", pady=(0, 8))
 
-        cols = ("idx", "label", "grp", "base", "mode", "raw", "eff", "new")
+        cols = ("idx", "label", "grp", "base", "delta", "brutto", "mwst", "out")
         tree = ttk.Treeview(frm, columns=cols, show="headings", height=8)
         for c, h, w in (
-            ("idx", "#", 45),
-            ("label", "Bezeichnung", 190),
-            ("grp", "Gruppe", 85),
-            ("base", "Basis (€)", 95),
-            ("mode", "Modus", 145),
-            ("raw", "% / Bruch", 95),
-            ("eff", "Eff. %", 95),
-            ("new", "Neu (€)", 95),
+            ("idx", "#", 42),
+            ("label", "Bezeichnung", 210),
+            ("grp", "Gruppe", 75),
+            ("base", "Basis", 95),
+            ("delta", "Kunde Δ%", 90),
+            ("brutto", "MwSt. aktiv", 125),
+            ("mwst", "Satz", 80),
+            ("out", "Ausgabe (€)", 95),
         ):
             tree.heading(c, text=h)
-            tree.column(c, width=w, anchor=tk.E if c in ("base", "eff", "new") else tk.W)
-        tree.grid(row=2, column=0, sticky="nsew")
+            tree.column(c, width=w, anchor=tk.E if c in ("base", "delta", "mwst", "out") else tk.W)
+        tree.grid(row=3, column=0, sticky="nsew")
 
         def refresh_tree() -> None:
             tree.delete(*tree.get_children())
             for i, it in enumerate(items, start=1):
-                eff = compute_item_effective_pct(it, tier, fallback_pct, group_rates_pct=rates)
-                neu = compute_item_new_price_decimal(it.base_price, eff)
+                res = compute_position_pricing_decimal(
+                    it, tier, fallback_pct, group_rates_pct=rates, customer_brutto_aktiv=row.brutto_aktiv
+                )
+                basis_val = it.katalog_preis_snapshot if it.katalog_preis_snapshot is not None else it.base_price
                 tree.insert(
                     "",
                     tk.END,
@@ -1489,11 +1862,11 @@ class PriceRecalcDialog(tk.Toplevel):
                         i,
                         it.position_label,
                         it.gruppe_code or "-",
-                        f"{it.base_price:.2f}",
-                        MODE_TO_DE.get(it.override_mode, it.override_mode),
-                        it.override_raw,
-                        f"{eff:.4f}%",
-                        f"{neu:.2f}",
+                        f"{basis_val:.4f}",
+                        f"{it.kunden_delta_pct:+.4f}%",
+                        _brutto_flag_to_option(it.brutto_aktiv),
+                        f"{res.vat_pct:.2f}%" if res.vat_applied else "-",
+                        f"{res.output_display:.2f}",
                     ),
                 )
 
@@ -1502,44 +1875,53 @@ class PriceRecalcDialog(tk.Toplevel):
             if not sel:
                 return
             it = items[int(sel[0])]
+            selected_catalog_id["id"] = it.katalog_id
+            selected_snapshot["val"] = it.katalog_preis_snapshot
+            basis_val = it.katalog_preis_snapshot if it.katalog_preis_snapshot is not None else it.base_price
             v_lbl.set(it.position_label)
             v_grp.set(it.gruppe_code or "")
-            v_price.set(f"{it.base_price:.2f}")
-            v_mode_de.set(MODE_TO_DE.get(it.override_mode, MODE_TO_DE["inherit"]))
-            v_raw.set(it.override_raw)
+            v_price.set(f"{basis_val:.4f}")
+            v_delta.set(f"{it.kunden_delta_pct:.4f}")
+            v_brutto_opt.set(_brutto_flag_to_option(it.brutto_aktiv))
+            v_mwst.set(f"{it.mwst_pct:.2f}%")
+            sync_vat_state()
 
         tree.bind("<<TreeviewSelect>>", on_select)
         refresh_tree()
 
-        def current_mode_code() -> str:
-            return DE_TO_MODE.get(v_mode_de.get(), "inherit")
+        def build_item_from_inputs(existing: Optional[CustomerPriceItem] = None) -> CustomerPriceItem:
+            basis_4 = to_decimal(v_price.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+            delta_4 = to_decimal(v_delta.get(), "0").quantize(RATE_PCT_QUANT, rounding=ROUND_HALF_UP)
+            mwst_2 = to_decimal(v_mwst.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            brutto_flag = _option_to_brutto_flag(v_brutto_opt.get())
+            grp_val = v_grp.get().strip().upper() or None
+            snap_val = selected_snapshot["val"] if selected_catalog_id["id"] is not None else None
+            return CustomerPriceItem(
+                id=existing.id if existing else None,
+                kunde_id=row.kunde_id,
+                position_label=v_lbl.get().strip() or f"Position {len(items) + 1}",
+                base_price=basis_4,
+                override_mode=existing.override_mode if existing else DE_TO_MODE.get(v_mode_de.get(), "inherit"),
+                override_raw=existing.override_raw if existing else v_raw.get().strip(),
+                sort_order=existing.sort_order if existing else (len(items) + 1) * 10,
+                gruppe_code=grp_val,
+                katalog_id=selected_catalog_id["id"],
+                katalog_preis_snapshot=snap_val,
+                kunden_delta_pct=delta_4,
+                mwst_pct=mwst_2,
+                brutto_aktiv=brutto_flag,
+            )
 
         def add_pos() -> None:
-            grp_val = v_grp.get().strip().upper() or None
-            items.append(
-                CustomerPriceItem(
-                    id=None,
-                    kunde_id=row.kunde_id,
-                    position_label=v_lbl.get().strip() or f"Position {len(items) + 1}",
-                    base_price=to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
-                    override_mode=current_mode_code(),
-                    override_raw=v_raw.get().strip(),
-                    sort_order=(len(items) + 1) * 10,
-                    gruppe_code=grp_val,
-                )
-            )
+            items.append(build_item_from_inputs(None))
             refresh_tree()
 
         def update_pos() -> None:
             sel = tree.selection()
             if not sel:
                 return
-            it = items[int(sel[0])]
-            it.position_label = v_lbl.get().strip() or it.position_label
-            it.gruppe_code = v_grp.get().strip().upper() or None
-            it.base_price = to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            it.override_mode = current_mode_code()
-            it.override_raw = v_raw.get().strip()
+            idx = int(sel[0])
+            items[idx] = build_item_from_inputs(items[idx])
             refresh_tree()
 
         def del_pos() -> None:
@@ -1554,12 +1936,7 @@ class PriceRecalcDialog(tk.Toplevel):
             if sel:
                 idx = int(sel[0])
                 if 0 <= idx < len(items):
-                    it = items[idx]
-                    it.position_label = v_lbl.get().strip() or it.position_label
-                    it.gruppe_code = v_grp.get().strip().upper() or None
-                    it.base_price = to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    it.override_mode = current_mode_code()
-                    it.override_raw = v_raw.get().strip()
+                    items[idx] = build_item_from_inputs(items[idx])
             try:
                 self._save_customer_prices_direct(row.kunde_id, items)
                 dlg.destroy()
@@ -1654,9 +2031,12 @@ class PriceRecalcDialog(tk.Toplevel):
                 override_mode="inherit",
                 override_raw="",
                 sort_order=10,
+                brutto_aktiv=None,
             )
-            eff = compute_item_effective_pct(dummy, tier, fallback_pct, group_rates_pct=rates)
-            eff_rows.append((r, float(eff)))
+            res = compute_position_pricing_decimal(
+                dummy, tier, fallback_pct, group_rates_pct=rates, customer_brutto_aktiv=r.brutto_aktiv
+            )
+            eff_rows.append((r, float(res.group_pct)))
 
         conn = self._open_db(read_only=False)
         try:
