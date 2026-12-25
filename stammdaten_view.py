@@ -6,7 +6,7 @@ import tkinter as tk
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from db_core import connect_sqlite
 from price_calc_engine import (
@@ -512,7 +512,7 @@ class _ContactEditorDialog(tk.Toplevel):
 
 
 class StammdatenView(ttk.Frame):
-    """Schlanke Kontaktverwaltung (Stammdaten) mit Kopf-Filtern, Editor und klappbarem Detail-Panel."""
+    """Kontaktverwaltung (Stammdaten) mit Kopf-Filtern, Editor, Gruppen-Dialog und klappbarem Detail-Panel."""
 
     COLUMNS = ["kundennummer", "firma", "nachname", "vorname"]
     HEADERS = {
@@ -538,9 +538,14 @@ class StammdatenView(ttk.Frame):
         self,
         parent: tk.Misc,
         db_path: Optional[Path] = None,
-        get_db_path: Optional[Callable[[], Path]] = None,
+        get_db_path: Optional[Callable[[], Optional[Path]]] = None,
         on_data_changed: Optional[Callable[[], None]] = None,
         on_positions_for_doc: Optional[Callable[[int, list[CustomerPriceItem]], None]] = None,
+        on_status: Optional[Callable[[str], None]] = None,
+        get_read_only: Optional[Callable[[], bool]] = None,
+        on_groups_changed: Optional[Callable[[], None]] = None,
+        get_versand_puffer: Optional[Callable[[], Any]] = None,
+        on_versand_puffer_changed: Optional[Callable[[], None]] = None,
         **kwargs,
     ) -> None:
         super().__init__(parent, padding=6)
@@ -548,7 +553,12 @@ class StammdatenView(ttk.Frame):
         self._get_db_path = get_db_path
         self.on_data_changed = on_data_changed or kwargs.get("on_changed")
         self.on_positions_for_doc = on_positions_for_doc
-        self.read_only = False
+        self.on_status = on_status
+        self._get_read_only = get_read_only
+        self.on_groups_changed = on_groups_changed
+        self._get_versand_puffer = get_versand_puffer
+        self.on_versand_puffer_changed = on_versand_puffer_changed
+        self.read_only = bool(get_read_only()) if callable(get_read_only) else False
 
         self.all_rows: list[dict[str, str]] = []
         self.details_by_id: dict[int, dict[str, str]] = {}
@@ -567,20 +577,36 @@ class StammdatenView(ttk.Frame):
     @property
     def db_path(self) -> Path:
         if callable(self._get_db_path):
-            return Path(self._get_db_path())
+            p = self._get_db_path()
+            if p is not None:
+                return Path(p)
         if self._static_db_path is not None:
             return self._static_db_path
         raise ValueError("Kein Datenbankpfad (db_path oder get_db_path) übergeben.")
+
+    def _has_db(self) -> bool:
+        try:
+            p = self.db_path
+            return bool(p and p.exists())
+        except Exception:
+            return False
 
     def set_db_path(self, db_path: Path) -> None:
         self._static_db_path = Path(db_path)
         self._get_db_path = None
         self.reload()
 
+    def _emit_status(self, msg: str) -> None:
+        self.status_var.set(msg)
+        if callable(self.on_status):
+            self.on_status(msg)
+
     def _connect(self, read_only: bool = False) -> sqlite3.Connection:
         return connect_sqlite(self.db_path, read_only=read_only)
 
     def _ensure_schema_safe(self) -> None:
+        if not self._has_db():
+            return
         try:
             conn = self._connect(read_only=False)
             try:
@@ -626,6 +652,7 @@ class StammdatenView(ttk.Frame):
         data_btn = ttk.Menubutton(toolbar, text="Daten")
         data_menu = tk.Menu(data_btn, tearoff=False)
         data_menu.add_command(label="Neu laden", command=self.reload)
+        data_menu.add_command(label="Gruppen verwalten…", command=self._open_groups_dialog)
         data_menu.add_separator()
         data_menu.add_command(label="CSV exportieren…", command=self._export_csv)
         data_btn["menu"] = data_menu
@@ -822,7 +849,7 @@ class StammdatenView(ttk.Frame):
         return rabatte_txt, pos_txt, hist_txt
 
     def _refresh_detail_panel(self) -> None:
-        if not self._detail_visible:
+        if not self._detail_visible or not self._has_db():
             return
         kid = self._selected_id()
         if kid is None or kid not in self.details_by_id:
@@ -900,6 +927,14 @@ class StammdatenView(ttk.Frame):
             self._drag_col = None
 
     def reload(self, select_id: Optional[int] = None) -> None:
+        if callable(self._get_read_only):
+            self.set_read_only(bool(self._get_read_only()))
+        if not self._has_db():
+            self.all_rows = []
+            self.details_by_id = {}
+            self._apply_filters(select_id=select_id)
+            return
+
         conn = self._connect(read_only=True)
         try:
             rows = conn.execute("SELECT * FROM kunden ORDER BY firma COLLATE NOCASE, id").fetchall()
@@ -968,7 +1003,7 @@ class StammdatenView(ttk.Frame):
 
         self.filtered_rows = out
         self._render_tree(select_id=select_id)
-        self.status_var.set(f"Angezeigt: {len(self.filtered_rows)} / {len(self.all_rows)} Kontakte")
+        self._emit_status(f"Angezeigt: {len(self.filtered_rows)} / {len(self.all_rows)} Kontakte")
 
     def _render_tree(self, select_id: Optional[int] = None) -> None:
         prev_sel = self.tree.selection()
@@ -1011,8 +1046,107 @@ class StammdatenView(ttk.Frame):
         except ValueError:
             return None
 
+    def _open_groups_dialog(self) -> None:
+        if not self._has_db():
+            messagebox.showinfo("Hinweis", "Keine data.db verbunden.", parent=self.winfo_toplevel())
+            return
+
+        dlg = tk.Toplevel(self.winfo_toplevel())
+        dlg.title("Empfänger-Gruppen verwalten")
+        dlg.transient(self.winfo_toplevel())
+        dlg.geometry("620x380")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        tree = ttk.Treeview(frm, columns=("id", "name", "desc"), show="headings", height=10)
+        tree.heading("id", text="ID")
+        tree.heading("name", text="Gruppenname")
+        tree.heading("desc", text="Beschreibung")
+        tree.column("id", width=55, anchor=tk.CENTER, stretch=False)
+        tree.column("name", width=210, anchor=tk.W)
+        tree.column("desc", width=310, anchor=tk.W)
+        tree.pack(fill=tk.BOTH, expand=True)
+
+        def reload_groups() -> None:
+            tree.delete(*tree.get_children())
+            conn = self._connect(read_only=True)
+            try:
+                rows = conn.execute("SELECT id, name, beschreibung FROM groups ORDER BY name COLLATE NOCASE").fetchall()
+            finally:
+                conn.close()
+            for r in rows:
+                tree.insert("", tk.END, iid=str(r["id"]), values=(r["id"], r["name"], r["beschreibung"] or ""))
+
+        reload_groups()
+
+        edit = ttk.Frame(frm, padding=(0, 8, 0, 0))
+        edit.pack(fill=tk.X)
+        v_name = tk.StringVar()
+        v_desc = tk.StringVar()
+        ttk.Entry(edit, textvariable=v_name, width=26).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Entry(edit, textvariable=v_desc, width=34).pack(side=tk.LEFT, padx=(0, 6))
+
+        def on_sel(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            v_name.set(str(vals[1]))
+            v_desc.set(str(vals[2]))
+
+        tree.bind("<<TreeviewSelect>>", on_sel)
+
+        def save_group() -> None:
+            if self.read_only:
+                messagebox.showwarning("Nur lesend", "data.db ist im Read-Only-Modus gesperrt.", parent=dlg)
+                return
+            name = v_name.get().strip()
+            if not name:
+                return
+            conn = self._connect(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO groups(name, beschreibung) VALUES(?, ?)
+                        ON CONFLICT(name) DO UPDATE SET beschreibung=excluded.beschreibung
+                        """,
+                        (name, v_desc.get().strip()),
+                    )
+            finally:
+                conn.close()
+            reload_groups()
+            if callable(self.on_groups_changed):
+                self.on_groups_changed()
+
+        def del_group() -> None:
+            if self.read_only:
+                messagebox.showwarning("Nur lesend", "data.db ist im Read-Only-Modus gesperrt.", parent=dlg)
+                return
+            sel = tree.selection()
+            if not sel:
+                return
+            gid = int(sel[0])
+            conn = self._connect(read_only=False)
+            try:
+                with conn:
+                    conn.execute("DELETE FROM groups WHERE id=?", (gid,))
+            finally:
+                conn.close()
+            v_name.set("")
+            v_desc.set("")
+            reload_groups()
+            if callable(self.on_groups_changed):
+                self.on_groups_changed()
+
+        ttk.Button(edit, text="Speichern", command=save_group).pack(side=tk.RIGHT)
+        ttk.Button(edit, text="Löschen", command=del_group).pack(side=tk.RIGHT, padx=(0, 4))
+        ttk.Button(edit, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        dlg.grab_set()
+
     def _new_contact(self) -> None:
-        if self.read_only:
+        if self.read_only or not self._has_db():
             return
         _ContactEditorDialog(
             parent=self.winfo_toplevel(),
@@ -1022,7 +1156,7 @@ class StammdatenView(ttk.Frame):
         )
 
     def _edit_selected(self) -> None:
-        if self.read_only:
+        if self.read_only or not self._has_db():
             return
         kid = self._selected_id()
         if kid is None:
@@ -1039,9 +1173,11 @@ class StammdatenView(ttk.Frame):
         self.reload(select_id=saved_id)
         if self.on_data_changed:
             self.on_data_changed()
+        if callable(self.on_versand_puffer_changed):
+            self.on_versand_puffer_changed()
 
     def _delete_selected(self) -> None:
-        if self.read_only:
+        if self.read_only or not self._has_db():
             return
         kid = self._selected_id()
         if kid is None:
@@ -1070,6 +1206,8 @@ class StammdatenView(ttk.Frame):
         self.reload()
         if self.on_data_changed:
             self.on_data_changed()
+        if callable(self.on_versand_puffer_changed):
+            self.on_versand_puffer_changed()
 
     def _export_csv(self) -> None:
         path = filedialog.asksaveasfilename(
