@@ -1,585 +1,692 @@
 from __future__ import annotations
 
+import datetime
+import getpass
+import json
+import os
+import socket
 import sqlite3
-from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_UP
-from fractions import Fraction
+import sys
+import tempfile
+import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
-from db_core import connect_sqlite
+APP_NAME = "DokuDings"
+APP_VERSION = "v2.1"
+DEFAULT_DB_NAME = "me.db"
+DEFAULT_DATA_DB_NAME = "data.db"
+PORTABLE_MARKER = "portable.txt"
+DEFAULT_BACKUP_KEEP = 15
 
-EUR_QUANT = Decimal("0.01")
-CALC_EUR_QUANT = Decimal("0.0001")
-PCT_QUANT = Decimal("0.01")
-RATE_PCT_QUANT = Decimal("0.0001")
-RATIO_PCT_QUANT = Decimal("0.0001")
+DEFAULT_LOCK_TTL_SECONDS = 90
+DEFAULT_LOCK_HEARTBEAT_SECONDS = 25
+
+KUNDEN_EXTRA_COLUMNS: dict[str, str] = {
+    "extern_key": "TEXT UNIQUE",
+    "firma": "TEXT DEFAULT ''",
+    "person": "TEXT DEFAULT ''",
+    "abteilung": "TEXT DEFAULT ''",
+    "strasse": "TEXT DEFAULT ''",
+    "plz": "TEXT DEFAULT ''",
+    "ort": "TEXT DEFAULT ''",
+    "region": "TEXT DEFAULT ''",
+    "telefon": "TEXT DEFAULT ''",
+    "mail": "TEXT DEFAULT ''",
+    "klasse_code": "INTEGER DEFAULT 1",
+    "kategorie": "TEXT DEFAULT ''",
+    "sendung_aktiv": "INTEGER DEFAULT 1",
+    "alter_preis": "REAL DEFAULT 0",
+    "kostensteigerung_pct": "REAL DEFAULT 0",
+    "steigerung_prozent": "REAL DEFAULT 0",
+    "neuer_preis": "REAL DEFAULT 0",
+    "differenz": "REAL DEFAULT 0",
+    "hinweis": "TEXT DEFAULT ''",
+}
 
 
-def to_decimal(value: Any, default: str = "0") -> Decimal:
-    if value is None:
-        return Decimal(default)
-    if isinstance(value, Decimal):
-        return value
-    if isinstance(value, (int, float)):
-        return Decimal(str(value))
-    raw = (
-        str(value)
-        .strip()
-        .replace("€", "")
-        .replace("%", "")
-        .replace(" ", "")
-        .replace("\u00a0", "")
-    )
-    if not raw:
-        return Decimal(default)
-    if "," in raw and "." in raw:
-        raw = (
-            raw.replace(".", "").replace(",", ".")
-            if raw.rfind(",") > raw.rfind(".")
-            else raw.replace(",", "")
-        )
-    elif "," in raw:
-        raw = raw.replace(",", ".")
+class DatabaseLockConflictError(RuntimeError):
+    """Wird geworfen, wenn data.db bereits durch eine andere Sitzung gesperrt ist."""
+
+    def __init__(self, message: str, holder: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.holder = holder or {}
+
+
+def get_app_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def is_dir_writable(path: Path) -> bool:
     try:
-        return Decimal(raw)
-    except Exception:
-        return Decimal(default)
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".dokudings_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
-def parse_mode_value(
-    mode: str, raw_value: str
-) -> tuple[str, Decimal, Optional[int], Optional[int]]:
-    m = (mode or "pct").strip().lower()
-    txt = (raw_value or "").strip().replace("%", "").replace(" ", "")
-    if m == "ratio":
-        if "/" in txt:
-            left, right = txt.split("/", 1)
-            num, den = int(left.strip()), int(right.strip())
-            if den == 0:
-                raise ValueError("Nenner darf nicht 0 sein.")
-            frac = Fraction(num, den)
-            pct = (Decimal(frac.numerator) * Decimal("100")) / Decimal(
-                frac.denominator
-            )
-            return (
-                "ratio",
-                pct.quantize(RATIO_PCT_QUANT, rounding=ROUND_HALF_UP),
-                frac.numerator,
-                frac.denominator,
-            )
-        dec = to_decimal(txt)
-        frac = (
-            Fraction(dec / Decimal("100")).limit_denominator(1000)
-            if dec > Decimal("1")
-            else Fraction(dec).limit_denominator(1000)
-        )
-        pct = (
-            dec.quantize(RATIO_PCT_QUANT, rounding=ROUND_HALF_UP)
-            if dec > Decimal("1")
-            else (dec * Decimal("100")).quantize(
-                RATIO_PCT_QUANT, rounding=ROUND_HALF_UP
-            )
-        )
-        return "ratio", pct, frac.numerator, frac.denominator
-    return (
-        "pct",
-        to_decimal(txt).quantize(PCT_QUANT, rounding=ROUND_HALF_UP),
-        None,
-        None,
+def is_portable_mode() -> bool:
+    return (get_app_root() / PORTABLE_MARKER).exists()
+
+
+def enable_portable_mode(target_dir: Path | None = None) -> Path:
+    root = target_dir or get_app_root()
+    marker = root / PORTABLE_MARKER
+    marker.write_text(
+        "DokuDings Portable-Modus aktiv.\n"
+        "Einstellungen (bootstrap.json), Log (pc.log) und Standard-me.db liegen in diesem Ordner.\n",
+        encoding="utf-8",
     )
+    return marker
 
 
-@dataclass
-class PriceGroup:
-    code: str
-    name: str
-    art: str = "dienstleistung"  # "produkt" | "dienstleistung"
-    default_pct: Decimal = Decimal("0.0000")
-    aktiv: bool = True
-    sort_order: int = 100
+def get_local_state_dir() -> Path:
+    if is_portable_mode():
+        root = get_app_root()
+        if is_dir_writable(root):
+            return root
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app_data) if local_app_data else Path.home()
+    cfg_dir = base / APP_NAME
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    return cfg_dir
 
 
-@dataclass
-class VatRate:
-    code: str
-    label: str
-    rate_pct: Decimal = Decimal("0.00")
-    land: str = ""
-    aktiv: bool = True
-    sort_order: int = 100
+def get_bootstrap_path() -> Path:
+    return get_local_state_dir() / "bootstrap.json"
 
 
-@dataclass
-class CatalogItem:
-    id: Optional[int]
-    code: str
-    bezeichnung: str
-    art: str = "produkt"  # "produkt" | "dienstleistung"
-    gruppe_code: Optional[str] = None
-    basis_preis: Decimal = Decimal("0.0000")
-    mwst_pct: Decimal = Decimal("19.00")
-    aktiv: bool = True
-    sort_order: int = 100
+def get_log_path() -> Path:
+    return get_local_state_dir() / "pc.log"
 
 
-@dataclass
-class QualityTier:
-    code: str
-    label: str
-    mode: str = "pct"
-    value_raw: str = ""
-    value_pct: Decimal = Decimal("0.00")
-    ratio_num: Optional[int] = None
-    ratio_den: Optional[int] = None
-    cap_pct: Optional[Decimal] = None
-    description: str = ""
-    sort_order: int = 100
-
-    def effective_pct(self, tariff_pct: Decimal) -> Decimal:
-        m = (self.mode or "pct").strip().lower()
-        if m == "inherit":
-            pct = tariff_pct
-        elif m == "ratio":
-            if self.ratio_num and self.ratio_den:
-                pct = (tariff_pct * Decimal(self.ratio_num)) / Decimal(self.ratio_den)
-            else:
-                pct = (tariff_pct * self.value_pct) / Decimal("100")
-        else:
-            pct = (
-                to_decimal(self.value_raw, str(self.value_pct))
-                if self.value_raw.strip()
-                else self.value_pct
-            )
-        if (
-            self.cap_pct is not None
-            and self.cap_pct > Decimal("0")
-            and pct > self.cap_pct
-        ):
-            pct = self.cap_pct
-        return pct
+def needs_first_run() -> bool:
+    return not get_bootstrap_path().exists()
 
 
-@dataclass
-class CustomerPriceItem:
-    id: Optional[int]
-    kunde_id: int
-    position_label: str
-    base_price: Decimal
-    override_mode: str = "inherit"
-    override_raw: str = ""
-    sort_order: int = 10
-    gruppe_code: Optional[str] = None
-    katalog_id: Optional[int] = None
-    katalog_preis_snapshot: Optional[Decimal] = None
-    kunden_delta_pct: Decimal = Decimal("0.0000")
-    mwst_pct: Decimal = Decimal("0.00")
-    brutto_aktiv: Optional[bool] = None  # None = Kunden-Standard erben
-
-
-@dataclass
-class PositionPricingResult:
-    group_pct: Decimal
-    after_group_net_4: Decimal
-    kunden_delta_pct: Decimal
-    after_customer_net_4: Decimal
-    vat_applied: bool
-    vat_pct: Decimal
-    vat_amount_4: Decimal
-    final_4: Decimal
-    net_display: Decimal
-    gross_display: Decimal
-    output_display: Decimal
-
-
-@dataclass
-class CalcPreviewRow:
-    kunde_id: int
-    extern_key: str
-    firma: str
-    person: str
-    tier_code: str
-    items: list[CustomerPriceItem] = field(default_factory=list)
-    old_total: Decimal = Decimal("0.00")
-    new_total: Decimal = Decimal("0.00")
-    diff_eur: Decimal = Decimal("0.00")
-    rule_summary: str = ""
-    pass_through: bool = False
-
-
-def _ensure_column(
-    conn: sqlite3.Connection, table: str, column: str, definition: str
-) -> None:
-    cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    if column not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-
-
-def ensure_price_schema(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS qualitaets_stufen (
-            code TEXT PRIMARY KEY,
-            label TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            mode TEXT NOT NULL DEFAULT 'pct',
-            value_raw TEXT NOT NULL DEFAULT '',
-            value_pct REAL NOT NULL DEFAULT 0,
-            ratio_num INTEGER,
-            ratio_den INTEGER,
-            cap_pct REAL,
-            sort_order INTEGER NOT NULL DEFAULT 100
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO qualitaets_stufen
-            (code, label, description, mode, value_raw, value_pct, ratio_num, ratio_den, cap_pct, sort_order)
-        VALUES
-            ('PREMIUM', 'Premium-Kunde', 'Standard-Schutzstufe', 'pct', '0', 0.0, NULL, NULL, 0.0, 10),
-            ('STANDARD', 'Standard', 'Hälftige Tarifweitergabe', 'ratio', '1/2', 50.0, 1, 2, NULL, 20),
-            ('VOLL', '100% Weitergabe', 'Volle Weitergabe', 'pct', '100', 100.0, NULL, NULL, NULL, 30)
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS preis_gruppen (
-            code TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            art TEXT NOT NULL DEFAULT 'dienstleistung',
-            default_pct REAL NOT NULL DEFAULT 0,
-            aktiv INTEGER NOT NULL DEFAULT 1,
-            sort_order INTEGER NOT NULL DEFAULT 100
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO preis_gruppen
-            (code, name, art, default_pct, aktiv, sort_order)
-        VALUES
-            ('PG1', 'Produktgruppe 1', 'produkt', 0.0, 1, 10),
-            ('PG2', 'Produktgruppe 2', 'produkt', 0.0, 1, 20),
-            ('DG1', 'Dienstleistung 1', 'dienstleistung', 0.0, 1, 30)
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS mwst_saetze (
-            code TEXT PRIMARY KEY,
-            label TEXT NOT NULL,
-            rate_pct REAL NOT NULL DEFAULT 0,
-            land TEXT NOT NULL DEFAULT '',
-            aktiv INTEGER NOT NULL DEFAULT 1,
-            sort_order INTEGER NOT NULL DEFAULT 100
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO mwst_saetze
-            (code, label, rate_pct, land, aktiv, sort_order)
-        VALUES
-            ('DE19', 'Regelsatz 19 %', 19.0, 'DE', 1, 10),
-            ('DE7', 'Ermäßigt 7 %', 7.0, 'DE', 1, 20),
-            ('ZERO0', 'Steuerfrei / 0 %', 0.0, '', 1, 30)
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS katalog (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            code TEXT NOT NULL UNIQUE,
-            bezeichnung TEXT NOT NULL,
-            art TEXT NOT NULL DEFAULT 'produkt',
-            gruppe_code TEXT,
-            basis_preis REAL NOT NULL DEFAULT 0,
-            mwst_pct REAL NOT NULL DEFAULT 19.0,
-            aktiv INTEGER NOT NULL DEFAULT 1,
-            sort_order INTEGER NOT NULL DEFAULT 100
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS kunden_preise (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            kunde_id INTEGER NOT NULL,
-            position_label TEXT NOT NULL DEFAULT 'Position',
-            base_price REAL NOT NULL DEFAULT 0,
-            last_base_price REAL,
-            override_mode TEXT NOT NULL DEFAULT 'inherit',
-            override_raw TEXT NOT NULL DEFAULT '',
-            gruppe_code TEXT,
-            katalog_id INTEGER,
-            katalog_preis_snapshot REAL,
-            kunden_delta_pct REAL NOT NULL DEFAULT 0,
-            mwst_pct REAL NOT NULL DEFAULT 0,
-            brutto_aktiv INTEGER,
-            sort_order INTEGER NOT NULL DEFAULT 10,
-            FOREIGN KEY(kunde_id) REFERENCES kunden(id) ON DELETE CASCADE
-        )
-        """
-    )
-    _ensure_column(conn, "kunden_preise", "gruppe_code", "TEXT")
-    _ensure_column(conn, "kunden_preise", "katalog_id", "INTEGER")
-    _ensure_column(conn, "kunden_preise", "katalog_preis_snapshot", "REAL")
-    _ensure_column(conn, "kunden_preise", "kunden_delta_pct", "REAL NOT NULL DEFAULT 0")
-    _ensure_column(conn, "kunden_preise", "mwst_pct", "REAL NOT NULL DEFAULT 0")
-    _ensure_column(conn, "kunden_preise", "brutto_aktiv", "INTEGER")
-
-    _ensure_column(conn, "kunden", "qualitaet_code", "TEXT DEFAULT 'PREMIUM'")
-    _ensure_column(conn, "kunden", "brutto_aktiv", "INTEGER NOT NULL DEFAULT 0")
-
-
-def load_price_groups(db_path: Path, only_active: bool = True) -> list[PriceGroup]:
-    conn = connect_sqlite(db_path, read_only=False)
-    try:
-        with conn:
-            ensure_price_schema(conn)
-        sql = "SELECT code, name, art, default_pct, aktiv, sort_order FROM preis_gruppen"
-        if only_active:
-            sql += " WHERE aktiv = 1"
-        sql += " ORDER BY sort_order, code"
-        rows = conn.execute(sql).fetchall()
-        return [
-            PriceGroup(
-                code=str(r["code"]),
-                name=str(r["name"] or r["code"]),
-                art=str(r["art"] or "dienstleistung"),
-                default_pct=to_decimal(r["default_pct"], "0").quantize(
-                    RATE_PCT_QUANT, rounding=ROUND_HALF_UP
-                ),
-                aktiv=bool(r["aktiv"]),
-                sort_order=int(r["sort_order"] or 100),
-            )
-            for r in rows
-        ]
-    finally:
-        conn.close()
-
-
-def load_vat_rates(db_path: Path, only_active: bool = True) -> list[VatRate]:
-    conn = connect_sqlite(db_path, read_only=False)
-    try:
-        with conn:
-            ensure_price_schema(conn)
-        sql = "SELECT code, label, rate_pct, land, aktiv, sort_order FROM mwst_saetze"
-        if only_active:
-            sql += " WHERE aktiv = 1"
-        sql += " ORDER BY sort_order, code"
-        rows = conn.execute(sql).fetchall()
-        return [
-            VatRate(
-                code=str(r["code"]),
-                label=str(r["label"] or r["code"]),
-                rate_pct=to_decimal(r["rate_pct"], "0").quantize(
-                    PCT_QUANT, rounding=ROUND_HALF_UP
-                ),
-                land=str(r["land"] or ""),
-                aktiv=bool(r["aktiv"]),
-                sort_order=int(r["sort_order"] or 100),
-            )
-            for r in rows
-        ]
-    finally:
-        conn.close()
-
-
-def load_catalog_items(db_path: Path, only_active: bool = True) -> list[CatalogItem]:
-    conn = connect_sqlite(db_path, read_only=False)
-    try:
-        with conn:
-            ensure_price_schema(conn)
-        sql = "SELECT id, code, bezeichnung, art, gruppe_code, basis_preis, mwst_pct, aktiv, sort_order FROM katalog"
-        if only_active:
-            sql += " WHERE aktiv = 1"
-        sql += " ORDER BY sort_order, code"
-        rows = conn.execute(sql).fetchall()
-        return [
-            CatalogItem(
-                id=int(r["id"]),
-                code=str(r["code"]),
-                bezeichnung=str(r["bezeichnung"] or r["code"]),
-                art=str(r["art"] or "produkt"),
-                gruppe_code=(str(r["gruppe_code"]).strip().upper() if r["gruppe_code"] else None),
-                basis_preis=to_decimal(r["basis_preis"], "0").quantize(
-                    CALC_EUR_QUANT, rounding=ROUND_HALF_UP
-                ),
-                mwst_pct=to_decimal(r["mwst_pct"], "0").quantize(
-                    PCT_QUANT, rounding=ROUND_HALF_UP
-                ),
-                aktiv=bool(r["aktiv"]),
-                sort_order=int(r["sort_order"] or 100),
-            )
-            for r in rows
-        ]
-    finally:
-        conn.close()
-
-
-def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem]:
-    conn = connect_sqlite(db_path, read_only=False)
-    try:
-        with conn:
-            ensure_price_schema(conn)
-        rows = conn.execute(
-            "SELECT * FROM kunden_preise WHERE kunde_id = ? ORDER BY sort_order, id",
-            (kunde_id,),
-        ).fetchall()
-        result: list[CustomerPriceItem] = []
-        for r in rows:
-            keys = set(r.keys())
-            grp = str(r["gruppe_code"]).strip().upper() if ("gruppe_code" in keys and r["gruppe_code"]) else None
-            kat_id = int(r["katalog_id"]) if ("katalog_id" in keys and r["katalog_id"] is not None) else None
-            snap = (
-                to_decimal(r["katalog_preis_snapshot"]).quantize(
-                    CALC_EUR_QUANT, rounding=ROUND_HALF_UP
-                )
-                if ("katalog_preis_snapshot" in keys and r["katalog_preis_snapshot"] is not None)
-                else None
-            )
-            delta = (
-                to_decimal(r["kunden_delta_pct"]).quantize(
-                    RATE_PCT_QUANT, rounding=ROUND_HALF_UP
-                )
-                if "kunden_delta_pct" in keys
-                else Decimal("0.0000")
-            )
-            mwst = (
-                to_decimal(r["mwst_pct"]).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
-                if "mwst_pct" in keys
-                else Decimal("0.00")
-            )
-            brutto_raw = r["brutto_aktiv"] if "brutto_aktiv" in keys else None
-            brutto_flag = None if brutto_raw is None else bool(brutto_raw)
-            result.append(
-                CustomerPriceItem(
-                    id=int(r["id"]),
-                    kunde_id=int(r["kunde_id"]),
-                    position_label=str(r["position_label"] or "Position"),
-                    base_price=to_decimal(r["base_price"]).quantize(
-                        CALC_EUR_QUANT, rounding=ROUND_HALF_UP
-                    ),
-                    override_mode=str(r["override_mode"] or "inherit"),
-                    override_raw=str(r["override_raw"] or ""),
-                    sort_order=int(r["sort_order"] or 10),
-                    gruppe_code=grp,
-                    katalog_id=kat_id,
-                    katalog_preis_snapshot=snap,
-                    kunden_delta_pct=delta,
-                    mwst_pct=mwst,
-                    brutto_aktiv=brutto_flag,
-                )
-            )
-        return result
-    finally:
-        conn.close()
-
-
-def compute_item_effective_pct(
-    item: CustomerPriceItem,
-    tier: QualityTier,
-    tariff_pct: Decimal,
-    group_rates_pct: Optional[dict[str, Decimal]] = None,
-) -> Decimal:
-    """Liefert den Gruppen-/Positions-Prozentsatz vor Kunden-Aufschlag und MwSt."""
-    mode = (item.override_mode or "inherit").strip().lower()
-    if mode in ("pct", "ratio") and item.override_raw.strip():
+def load_bootstrap() -> dict[str, Any]:
+    path = get_bootstrap_path()
+    if path.exists():
         try:
-            _, pct_val, num, den = parse_mode_value(mode, item.override_raw)
-            if mode == "ratio":
-                return (
-                    (tariff_pct * Decimal(num)) / Decimal(den)
-                    if (num and den)
-                    else (tariff_pct * pct_val) / Decimal("100")
-                )
-            return pct_val
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_bootstrap(data: dict[str, Any]) -> None:
+    path = get_bootstrap_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def resolve_default_dirs() -> tuple[Path, Path]:
+    cfg = load_bootstrap()
+    mode = cfg.get("mode", "portable" if is_portable_mode() else "standard")
+    base = get_app_root() if mode == "portable" else get_local_state_dir()
+
+    data_dir = base / "data"
+    images_dir = base / "images"
+    if is_dir_writable(base):
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            images_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return data_dir, images_dir
+
+
+def resolve_company_images_dir(data_db_path: Path | None) -> Path:
+    if data_db_path:
+        return data_db_path.parent / "company_images"
+    data_dir, _ = resolve_default_dirs()
+    return data_dir / "company_images"
+
+
+def resolve_me_db_path() -> Path:
+    cfg = load_bootstrap()
+    saved = cfg.get("me_db_path")
+    if saved:
+        candidate = Path(saved)
+        if candidate.exists() or is_dir_writable(candidate.parent):
+            return candidate
+    data_dir, _ = resolve_default_dirs()
+    return data_dir / DEFAULT_DB_NAME
+
+
+def ensure_runtime_dirs(data_db_path: Path | None = None) -> dict[str, Path]:
+    state_dir = get_local_state_dir()
+    data_dir, images_dir = resolve_default_dirs()
+    tmp_base = Path(tempfile.gettempdir())
+    preview_dir = tmp_base / "DokuDings_Preview"
+    precalc_backup_dir = tmp_base / "DokuDings" / "precalc_backup"
+    company_images_dir = resolve_company_images_dir(data_db_path)
+
+    for p in (state_dir, data_dir, images_dir, preview_dir, precalc_backup_dir):
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    if is_dir_writable(company_images_dir):
+        try:
+            company_images_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return {
+        "state_dir": state_dir,
+        "data_dir": data_dir,
+        "images_dir": images_dir,
+        "company_images_dir": company_images_dir,
+        "preview_dir": preview_dir,
+        "precalc_backup_dir": precalc_backup_dir,
+    }
+
+
+def detect_repair_reasons(cfg: dict[str, Any] | None = None) -> list[str]:
+    data = cfg if cfg is not None else load_bootstrap()
+    reasons: list[str] = []
+    data_db = str(data.get("data_db_path") or "").strip()
+    if data_db and not Path(data_db).exists():
+        reasons.append(f"Gespeicherte data.db nicht gefunden: {data_db}")
+    me_db = str(data.get("me_db_path") or "").strip()
+    if me_db and not Path(me_db).exists():
+        reasons.append(f"Gespeicherte me.db nicht gefunden: {me_db}")
+    tpl = str(data.get("vorlage_path") or "").strip()
+    if tpl and not Path(tpl).exists():
+        reasons.append(f"Gespeicherte Word-Vorlage nicht gefunden: {tpl}")
+    return reasons
+
+
+def is_in_app_tree(db_path: str | Path) -> bool:
+    try:
+        root = get_app_root().resolve()
+        target = Path(db_path).resolve()
+        return root in target.parents or target.parent == root
+    except Exception:
+        return False
+
+
+def is_network_path(path: str | Path) -> bool:
+    s = str(path)
+    return s.startswith("\\\\") or s.startswith("//")
+
+
+def connect_sqlite(db_path: str | Path, read_only: bool = False) -> sqlite3.Connection:
+    path = Path(db_path)
+    if not read_only:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if read_only and path.exists():
+        uri = f"file:{path.as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=15.0)
+    else:
+        conn = sqlite3.connect(str(path), timeout=15.0)
+
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -8000;")
+
+    if read_only:
+        try:
+            conn.execute("PRAGMA query_only = ON;")
         except Exception:
             pass
+    else:
+        journal = "DELETE" if is_network_path(path) else "WAL"
+        try:
+            conn.execute(f"PRAGMA journal_mode = {journal};")
+        except Exception:
+            pass
+    return conn
 
-    if group_rates_pct and item.gruppe_code:
-        code = item.gruppe_code.strip().upper()
-        if code in group_rates_pct:
-            return group_rates_pct[code]
 
-    return tier.effective_pct(tariff_pct)
+def backup_sqlite_db(
+    source_db: Path,
+    backup_dir: Path | None = None,
+    keep_last: int = DEFAULT_BACKUP_KEEP,
+) -> Path:
+    if not source_db.exists():
+        raise FileNotFoundError(f"Datenbank nicht gefunden: {source_db}")
+    target_dir = backup_dir or (source_db.parent / "backups")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    dest_path = target_dir / f"{source_db.stem}_backup_{ts}.db"
 
+    src_conn = connect_sqlite(source_db, read_only=True)
+    dst_conn = sqlite3.connect(str(dest_path))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
 
-def compute_position_pricing_decimal(
-    item: CustomerPriceItem,
-    tier: QualityTier,
-    fallback_pct: Decimal,
-    group_rates_pct: Optional[dict[str, Decimal]] = None,
-    customer_brutto_aktiv: bool = False,
-) -> PositionPricingResult:
-    """Berechnet die vollständige v2.2-Kette mit 4 Nachkommastellen intern.
-
-    1. Basis (Snapshot falls vorhanden, sonst base_price) + Gruppen-/Override-%
-    2. Optionaler Kunden-Aufschlag (kunden_delta_pct)
-    3. Optionale MwSt. (nur wenn brutto_aktiv greift)
-    4. Ausgabe auf 0.01 EUR gerundet
-    """
-    basis = (
-        item.katalog_preis_snapshot
-        if item.katalog_preis_snapshot is not None
-        else item.base_price
+    backups = sorted(
+        target_dir.glob(f"{source_db.stem}_backup_*.db"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
     )
-    basis_4 = to_decimal(basis, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+    for old in backups[keep_last:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return dest_path
 
-    group_pct = compute_item_effective_pct(
-        item, tier, fallback_pct, group_rates_pct=group_rates_pct
-    )
-    after_group_net_4 = (
-        basis_4 * (Decimal("1") + (group_pct / Decimal("100")))
-    ).quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
 
-    delta_pct = to_decimal(item.kunden_delta_pct, "0")
-    after_customer_net_4 = (
-        after_group_net_4 * (Decimal("1") + (delta_pct / Decimal("100")))
-    ).quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+def init_me_db(db_path: str | Path) -> None:
+    conn = connect_sqlite(db_path, read_only=False)
+    try:
+        with conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", ("app_version", APP_VERSION))
+            conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS absender (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT DEFAULT '',
+                    rolle TEXT DEFAULT '',
+                    telefon TEXT DEFAULT '',
+                    email TEXT DEFAULT '',
+                    unterschrift_relpath TEXT DEFAULT '',
+                    aktualisiert_am TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS textbausteine (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    inhalt TEXT NOT NULL DEFAULT '',
+                    aktualisiert_am TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+    finally:
+        conn.close()
 
-    vat_applied = (
-        customer_brutto_aktiv
-        if item.brutto_aktiv is None
-        else bool(item.brutto_aktiv)
-    )
-    vat_pct = to_decimal(item.mwst_pct, "0") if vat_applied else Decimal("0")
-    vat_amount_4 = (
-        (after_customer_net_4 * (vat_pct / Decimal("100"))).quantize(
-            CALC_EUR_QUANT, rounding=ROUND_HALF_UP
+
+def init_data_db_locks(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS write_lock (
+            lock_name TEXT PRIMARY KEY,
+            holder_token TEXT NOT NULL,
+            holder_user TEXT NOT NULL,
+            holder_host TEXT NOT NULL,
+            holder_pid INTEGER NOT NULL,
+            acquired_at TEXT NOT NULL,
+            heartbeat_at TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            reason TEXT DEFAULT ''
         )
-        if vat_applied
-        else Decimal("0.0000")
+        """
     )
-    final_4 = (after_customer_net_4 + vat_amount_4).quantize(
-        CALC_EUR_QUANT, rounding=ROUND_HALF_UP
-    )
-
-    net_display = after_customer_net_4.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
-    gross_display = final_4.quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
-    output_display = gross_display if vat_applied else net_display
-
-    return PositionPricingResult(
-        group_pct=group_pct,
-        after_group_net_4=after_group_net_4,
-        kunden_delta_pct=delta_pct,
-        after_customer_net_4=after_customer_net_4,
-        vat_applied=vat_applied,
-        vat_pct=vat_pct,
-        vat_amount_4=vat_amount_4,
-        final_4=final_4,
-        net_display=net_display,
-        gross_display=gross_display,
-        output_display=output_display,
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS write_lock_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            holder_user TEXT NOT NULL,
+            holder_host TEXT NOT NULL,
+            holder_pid INTEGER NOT NULL,
+            reason TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )
+        """
     )
 
 
-def compute_item_new_price_decimal(
-    base_price: Decimal,
-    effective_pct: Decimal,
-) -> Decimal:
-    """Rechnet exakt mit Decimal und rundet erst am Ende auf EUR_QUANT."""
-    factor = Decimal("1") + (effective_pct / Decimal("100"))
-    return (base_price * factor).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+def init_data_db(db_path: str | Path) -> None:
+    conn = connect_sqlite(db_path, read_only=False)
+    try:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kunden (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    extern_key TEXT UNIQUE,
+                    firma TEXT DEFAULT '',
+                    person TEXT DEFAULT '',
+                    abteilung TEXT DEFAULT '',
+                    zusatz TEXT DEFAULT '',
+                    strasse TEXT DEFAULT '',
+                    plz TEXT DEFAULT '',
+                    ort TEXT DEFAULT '',
+                    region TEXT DEFAULT '',
+                    telefon TEXT DEFAULT '',
+                    mail TEXT DEFAULT '',
+                    email TEXT DEFAULT '',
+                    klasse_code INTEGER DEFAULT 1,
+                    kategorie TEXT DEFAULT '',
+                    prioritaet TEXT DEFAULT '',
+                    sendung_aktiv INTEGER DEFAULT 1,
+                    alter_preis REAL DEFAULT 0,
+                    kostensteigerung_pct REAL DEFAULT 0,
+                    steigerung_prozent REAL DEFAULT 0,
+                    neuer_preis REAL DEFAULT 0,
+                    differenz REAL DEFAULT 0,
+                    hinweis TEXT DEFAULT '',
+                    aktualisiert_am TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+            existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
+            for col, col_def in KUNDEN_EXTRA_COLUMNS.items():
+                if col not in existing:
+                    base_def = col_def.replace(" UNIQUE", "")
+                    conn.execute(f"ALTER TABLE kunden ADD COLUMN {col} {base_def}")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS preis_klassen (
+                    code INTEGER PRIMARY KEY,
+                    bezeichnung TEXT DEFAULT '',
+                    weitergabe_quote REAL DEFAULT 1.0,
+                    max_steigerung_pct REAL,
+                    beschreibung TEXT DEFAULT ''
+                )
+                """
+            )
+            for code in range(1, 6):
+                conn.execute(
+                    "INSERT OR IGNORE INTO preis_klassen (code, bezeichnung, weitergabe_quote) VALUES (?, ?, ?)",
+                    (code, f"Klasse {code}", 1.0),
+                )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS preis_historie (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kunde_id INTEGER NOT NULL,
+                    jahr INTEGER NOT NULL,
+                    klasse_code INTEGER,
+                    basis_preis REAL,
+                    neuer_preis REAL,
+                    prozent_angewendet REAL,
+                    quelle TEXT DEFAULT '',
+                    erstellt_am TEXT DEFAULT (datetime('now', 'localtime')),
+                    FOREIGN KEY(kunde_id) REFERENCES kunden(id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    beschreibung TEXT DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS contact_groups (
+                    group_id INTEGER NOT NULL,
+                    contact_id INTEGER NOT NULL,
+                    PRIMARY KEY (group_id, contact_id),
+                    FOREIGN KEY(group_id) REFERENCES groups(id) ON DELETE CASCADE,
+                    FOREIGN KEY(contact_id) REFERENCES kunden(id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS absender_profile (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profilname TEXT UNIQUE NOT NULL,
+                    absenderzeile TEXT DEFAULT '',
+                    fuss_links TEXT DEFAULT '',
+                    fuss_mitte TEXT DEFAULT '',
+                    fuss_rechts TEXT DEFAULT '',
+                    logo_dateiname TEXT DEFAULT '',
+                    aktualisiert_am TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS textbausteine (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    inhalt TEXT NOT NULL DEFAULT '',
+                    aktualisiert_am TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS placeholders (
+                    code TEXT PRIMARY KEY,
+                    label TEXT DEFAULT '',
+                    sort_order INTEGER DEFAULT 100
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rabatt_gruppen (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    typ TEXT NOT NULL DEFAULT 'RABATT' CHECK(typ IN ('RABATT', 'SKONTO')),
+                    prozent REAL NOT NULL DEFAULT 0.0,
+                    reihenfolge INTEGER NOT NULL DEFAULT 100,
+                    aktiv INTEGER NOT NULL DEFAULT 1,
+                    beschreibung TEXT DEFAULT '',
+                    aktualisiert_am TEXT DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kunde_rabatt_gruppen (
+                    kunde_id INTEGER NOT NULL,
+                    rabatt_gruppe_id INTEGER NOT NULL,
+                    PRIMARY KEY (kunde_id, rabatt_gruppe_id),
+                    FOREIGN KEY(kunde_id) REFERENCES kunden(id) ON DELETE CASCADE,
+                    FOREIGN KEY(rabatt_gruppe_id) REFERENCES rabatt_gruppen(id) ON DELETE CASCADE
+                )
+                """
+            )
+            init_data_db_locks(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_kunden_firma ON kunden(firma)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_kunden_mail ON kunden(mail)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_contact_groups_contact ON contact_groups(contact_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_groups_name ON groups(name)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_rabatt_gruppen_sort ON rabatt_gruppen(typ, reihenfolge, name)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_kunde_rabatt_kunde ON kunde_rabatt_gruppen(kunde_id)")
+    finally:
+        conn.close()
+
+
+def get_lock_identity() -> tuple[str, str, int]:
+    user = (os.environ.get("USERNAME") or os.environ.get("USER") or getpass.getuser() or "unknown").strip()
+    host = (socket.gethostname() or "unknown").strip()
+    pid = os.getpid()
+    return user, host, pid
+
+
+def get_write_lock_status(db_path: str | Path, lock_name: str = "data_db_write") -> dict[str, Any] | None:
+    path = Path(db_path)
+    if not path.exists():
+        return None
+    conn = connect_sqlite(path, read_only=True)
+    try:
+        tables = {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "write_lock" not in tables:
+            return None
+        row = conn.execute("SELECT * FROM write_lock WHERE lock_name = ?", (lock_name,)).fetchone()
+        if not row:
+            return None
+        info = dict(row)
+        info["expired"] = float(info.get("expires_at") or 0.0) <= datetime.datetime.now().timestamp()
+        return info
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def acquire_write_lock(
+    db_path: str | Path,
+    ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS,
+    reason: str = "write_session",
+    lock_name: str = "data_db_write",
+    force_override: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    path = Path(db_path)
+    conn = connect_sqlite(path, read_only=False)
+    user, host, pid = get_lock_identity()
+    now = datetime.datetime.now()
+    now_iso = now.strftime("%Y-%m-%d %H:%M:%S")
+    expires_ts = now.timestamp() + max(15, int(ttl_seconds))
+    token = uuid.uuid4().hex
+    try:
+        conn.isolation_level = "EXCLUSIVE"
+        conn.execute("BEGIN EXCLUSIVE")
+        init_data_db_locks(conn)
+        cur = conn.execute("SELECT * FROM write_lock WHERE lock_name = ?", (lock_name,)).fetchone()
+        if cur is not None:
+            existing = dict(cur)
+            is_expired = float(existing.get("expires_at") or 0.0) <= now.timestamp()
+            same_owner = (
+                existing.get("holder_user") == user
+                and existing.get("holder_host") == host
+                and int(existing.get("holder_pid") or -1) == pid
+            )
+            if not is_expired and not same_owner and not force_override:
+                conn.rollback()
+                holder_msg = (
+                    f"{existing.get('holder_user')} auf {existing.get('holder_host')} "
+                    f"(seit {existing.get('acquired_at')})"
+                )
+                raise DatabaseLockConflictError(
+                    f"data.db ist bereits für Schreibzugriff gesperrt durch: {holder_msg}",
+                    holder=existing,
+                )
+            if force_override and not is_expired and not same_owner:
+                conn.execute(
+                    """
+                    INSERT INTO write_lock_audit(event_type, holder_user, holder_host, holder_pid, reason)
+                    VALUES('OVERRIDE', ?, ?, ?, ?)
+                    """,
+                    (
+                        existing.get("holder_user", ""),
+                        existing.get("holder_host", ""),
+                        int(existing.get("holder_pid") or 0),
+                        f"Override durch {user}@{host} ({reason})",
+                    ),
+                )
+        conn.execute(
+            """
+            INSERT INTO write_lock(
+                lock_name, holder_token, holder_user, holder_host, holder_pid,
+                acquired_at, heartbeat_at, expires_at, reason
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(lock_name) DO UPDATE SET
+                holder_token=excluded.holder_token,
+                holder_user=excluded.holder_user,
+                holder_host=excluded.holder_host,
+                holder_pid=excluded.holder_pid,
+                acquired_at=excluded.acquired_at,
+                heartbeat_at=excluded.heartbeat_at,
+                expires_at=excluded.expires_at,
+                reason=excluded.reason
+            """,
+            (lock_name, token, user, host, pid, now_iso, now_iso, expires_ts, reason),
+        )
+        conn.execute(
+            "INSERT INTO write_lock_audit(event_type, holder_user, holder_host, holder_pid, reason) VALUES('ACQUIRE', ?, ?, ?, ?)",
+            (user, host, pid, reason),
+        )
+        conn.commit()
+        return token, {
+            "holder_user": user,
+            "holder_host": host,
+            "holder_pid": pid,
+            "acquired_at": now_iso,
+            "heartbeat_at": now_iso,
+            "expires_at": expires_ts,
+        }
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def renew_write_lock(
+    db_path: str | Path,
+    token: str,
+    ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS,
+    lock_name: str = "data_db_write",
+) -> bool:
+    path = Path(db_path)
+    if not path.exists() or not token:
+        return False
+    conn = connect_sqlite(path, read_only=False)
+    now = datetime.datetime.now()
+    now_iso = now.strftime("%Y-%m-%d %H:%M:%S")
+    expires_ts = now.timestamp() + max(15, int(ttl_seconds))
+    try:
+        with conn:
+            cur = conn.execute(
+                "UPDATE write_lock SET heartbeat_at = ?, expires_at = ? WHERE lock_name = ? AND holder_token = ?",
+                (now_iso, expires_ts, lock_name, token),
+            )
+            return cur.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def release_write_lock(
+    db_path: str | Path,
+    token: str | None,
+    lock_name: str = "data_db_write",
+) -> None:
+    path = Path(db_path)
+    if not path.exists() or not token:
+        return
+    user, host, pid = get_lock_identity()
+    conn = connect_sqlite(path, read_only=False)
+    try:
+        with conn:
+            cur = conn.execute("DELETE FROM write_lock WHERE lock_name = ? AND holder_token = ?", (lock_name, token))
+            if cur.rowcount > 0:
+                conn.execute(
+                    "INSERT INTO write_lock_audit(event_type, holder_user, holder_host, holder_pid, reason) VALUES('RELEASE', ?, ?, ?, 'clean_release')",
+                    (user, host, pid),
+                )
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def read_write_lock_audit(db_path: str | Path, limit: int = 25) -> list[dict[str, Any]]:
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    conn = connect_sqlite(path, read_only=True)
+    try:
+        tables = {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "write_lock_audit" not in tables:
+            return []
+        rows = conn.execute("SELECT * FROM write_lock_audit ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+    finally:
+        conn.close()
