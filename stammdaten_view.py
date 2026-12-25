@@ -365,10 +365,16 @@ class StammdatenView(ttk.Frame):
         "vorname": "Vorname",
     }
     WIDTHS = {
-        "kundennummer": 140,
-        "firma": 340,
-        "nachname": 210,
-        "vorname": 180,
+        "kundennummer": 130,
+        "firma": 320,
+        "nachname": 170,
+        "vorname": 130,
+    }
+    MINWIDTHS = {
+        "kundennummer": 70,
+        "firma": 120,
+        "nachname": 70,
+        "vorname": 60,
     }
 
     def __init__(
@@ -380,7 +386,7 @@ class StammdatenView(ttk.Frame):
         on_positions_for_doc: Optional[Callable[[int, list[CustomerPriceItem]], None]] = None,
         **kwargs,
     ) -> None:
-        super().__init__(parent, padding=8)
+        super().__init__(parent, padding=6)
         self._static_db_path = Path(db_path) if db_path is not None else None
         self._get_db_path = get_db_path
         self.on_data_changed = on_data_changed or kwargs.get("on_changed")
@@ -390,6 +396,7 @@ class StammdatenView(ttk.Frame):
         self.all_rows: list[dict[str, str]] = []
         self.filtered_rows: list[dict[str, str]] = []
         self._write_widgets: list[tk.Widget] = []
+        self._user_col_widths: dict[str, int] = {}
 
         self._ensure_schema_safe()
         self._build_ui()
@@ -440,7 +447,7 @@ class StammdatenView(ttk.Frame):
         self.rowconfigure(1, weight=1)
 
         toolbar = ttk.Frame(self)
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
         btn_neu = ttk.Button(toolbar, text="Neu", command=self._new_contact)
         btn_neu.pack(side=tk.LEFT, padx=(0, 4))
@@ -478,7 +485,13 @@ class StammdatenView(ttk.Frame):
         )
         for col in self.COLUMNS:
             self.tree.heading(col, text=self.HEADERS[col])
-            self.tree.column(col, width=self.WIDTHS[col], anchor=tk.W, stretch=(col == "firma"))
+            self.tree.column(
+                col,
+                width=self.WIDTHS[col],
+                minwidth=self.MINWIDTHS[col],
+                anchor=tk.W,
+                stretch=(col == "firma"),
+            )
 
         self.header_filter = _TreeviewHeaderFilter(
             tree=self.tree,
@@ -492,6 +505,7 @@ class StammdatenView(ttk.Frame):
 
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<Double-1>", lambda _e: self._edit_selected())
+        self.tree.bind("<ButtonRelease-1>", self._capture_col_widths)
 
         ysb = ttk.Scrollbar(table_wrap, orient=tk.VERTICAL, command=self.tree.yview)
         xsb = ttk.Scrollbar(table_wrap, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -501,8 +515,15 @@ class StammdatenView(ttk.Frame):
 
         self.status_var = tk.StringVar(value="Bereit.")
         ttk.Label(self, textvariable=self.status_var, foreground="#444444").grid(
-            row=2, column=0, sticky="w", pady=(6, 0)
+            row=2, column=0, sticky="w", pady=(4, 0)
         )
+
+    def _capture_col_widths(self, _event: tk.Event) -> None:
+        for col in self.COLUMNS:
+            try:
+                self._user_col_widths[col] = int(self.tree.column(col, "width"))
+            except (tk.TclError, ValueError):
+                pass
 
     def reload(self, select_id: Optional[int] = None) -> None:
         conn = self._connect(read_only=True)
@@ -571,6 +592,12 @@ class StammdatenView(ttk.Frame):
                     rec["vorname"],
                 ),
             )
+
+        for col, width in self._user_col_widths.items():
+            try:
+                self.tree.column(col, width=width)
+            except tk.TclError:
+                pass
 
         if target_iid and self.tree.exists(target_iid):
             self.tree.selection_set(target_iid)
