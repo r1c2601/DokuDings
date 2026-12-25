@@ -132,8 +132,8 @@ class PreiseAnpassungenTab(ttk.Frame):
         actions_menu.add_command(label="Markierte vormerken", command=self._stage_selected)
         actions_menu.add_command(label="Auswahl leeren", command=self._clear_buffer)
         actions_menu.add_separator()
-        actions_menu.add_command(label="Produkt-DB…", command=lambda: self._open_recalc("catalog"))
-        actions_menu.add_command(label="PG / DG-Gruppen verwalten…", command=lambda: self._open_recalc("groups"))
+        actions_menu.add_command(label="Produkt-DB…", command=lambda: self._open_recalc("products"))
+        actions_menu.add_command(label="Rabatt- & Skontogruppen…", command=lambda: self._open_recalc("discounts"))
         actions_menu.add_command(label="MwSt.-Sätze verwalten…", command=lambda: self._open_recalc("vat"))
         actions_menu.add_separator()
         actions_menu.add_command(label="Neu laden", command=self.reload_data)
@@ -145,7 +145,7 @@ class PreiseAnpassungenTab(ttk.Frame):
             left_btns,
             text="Produkt-DB",
             style="Compact.TButton",
-            command=lambda: self._open_recalc("catalog"),
+            command=lambda: self._open_recalc("products"),
         )
         btn_prod_db.pack(side=tk.LEFT)
         self._register_write(btn_prod_db)
@@ -156,7 +156,9 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.mode_var = tk.StringVar(value="Vorgemerkt: 0")
         ttk.Label(right_box, textvariable=self.mode_var, foreground="#334155").pack(side=tk.LEFT, padx=(0, 10))
 
-        btn_mail = ttk.Button(right_box, text="Zum Preis-Serienbrief", style="Compact.TButton", command=self._go_to_mail_tab)
+        btn_mail = ttk.Button(
+            right_box, text="Zum Preis-Serienbrief", style="Compact.TButton", command=self._go_to_mail_tab
+        )
         btn_mail.pack(side=tk.LEFT)
 
         table_frame = ttk.LabelFrame(self, text="Kundenpreis-Übersicht", padding=6)
@@ -423,10 +425,16 @@ class PreiseAnpassungenTab(ttk.Frame):
                 on_completed=self._after_recalc,
                 on_positions_for_doc=self._stage_positions_from_dialog,
             )
-            if subview == "catalog" and hasattr(dlg, "_open_catalog_dialog"):
-                dlg.after(60, dlg._open_catalog_dialog)
-            elif subview == "groups" and hasattr(dlg, "_open_groups_dialog"):
-                dlg.after(60, dlg._open_groups_dialog)
+            if subview in ("products", "catalog"):
+                for attr in ("_open_products_dialog", "_open_catalog_dialog"):
+                    if hasattr(dlg, attr):
+                        dlg.after(60, getattr(dlg, attr))
+                        break
+            elif subview == "discounts":
+                for attr in ("_open_discount_groups_dialog", "_open_groups_dialog"):
+                    if hasattr(dlg, attr):
+                        dlg.after(60, getattr(dlg, attr))
+                        break
             elif subview == "vat" and hasattr(dlg, "_open_vat_rates_dialog"):
                 dlg.after(60, dlg._open_vat_rates_dialog)
             dlg.wait_window()
