@@ -20,6 +20,7 @@ from price_calc_engine import (
     CustomerPriceItem,
     DiscountGroup,
     EUR_QUANT,
+    PCT_QUANT,
     PriceGroup,
     QualityTier,
     RATE_PCT_QUANT,
@@ -27,7 +28,6 @@ from price_calc_engine import (
     compute_position_pricing_decimal,
     ensure_price_schema,
     load_catalog_items,
-    load_customer_discount_groups,
     load_customer_prices,
     load_discount_groups,
     load_price_groups,
@@ -490,13 +490,47 @@ class PriceRecalcDialog(tk.Toplevel):
         return grouped
 
     def _load_all_customer_discounts_map(self) -> dict[int, list[DiscountGroup]]:
-        out: dict[int, list[DiscountGroup]] = {}
-        for r in self.rows_data:
-            try:
-                out[r.kunde_id] = load_customer_discount_groups(self.db_path, r.kunde_id)
-            except Exception:
-                out[r.kunde_id] = []
-        return out
+        """Lädt alle aktiven Rabatt-/Skontogruppen-Zuordnungen gebündelt in einer Query."""
+        grouped: dict[int, list[DiscountGroup]] = {}
+        conn = self._open_db(read_only=True)
+        try:
+            tbls = {
+                str(r["name"])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "rabatt_gruppen" not in tbls or "kunde_rabatt_gruppen" not in tbls:
+                return grouped
+            rows = conn.execute(
+                """
+                SELECT krg.kunde_id, rg.id, rg.name, rg.typ, rg.prozent,
+                       rg.reihenfolge, rg.aktiv, rg.beschreibung
+                FROM kunde_rabatt_gruppen krg
+                INNER JOIN rabatt_gruppen rg ON rg.id = krg.rabatt_gruppe_id
+                WHERE rg.aktiv = 1
+                ORDER BY krg.kunde_id,
+                         CASE WHEN rg.typ = 'RABATT' THEN 0 ELSE 1 END,
+                         rg.reihenfolge,
+                         rg.name
+                """
+            ).fetchall()
+            for r in rows:
+                kid = int(r["kunde_id"])
+                grouped.setdefault(kid, []).append(
+                    DiscountGroup(
+                        id=int(r["id"]),
+                        name=str(r["name"]),
+                        typ=str(r["typ"] or "RABATT").upper(),
+                        prozent=to_decimal(r["prozent"], "0").quantize(
+                            PCT_QUANT, rounding=ROUND_HALF_UP
+                        ),
+                        reihenfolge=int(r["reihenfolge"] or 100),
+                        aktiv=bool(r["aktiv"]),
+                        beschreibung=str(r["beschreibung"] or ""),
+                    )
+                )
+        finally:
+            conn.close()
+        return grouped
 
     def _save_customer_prices_direct(self, kunde_id: int, items: list[CustomerPriceItem]) -> None:
         conn = self._open_db(read_only=False)
