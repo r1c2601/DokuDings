@@ -16,10 +16,13 @@ from typing import Callable, Optional
 from db_core import connect_sqlite
 from price_calc_engine import (
     CustomerPriceItem,
+    PriceGroup,
     QualityTier,
     compute_item_effective_pct,
+    compute_item_new_price_decimal,
     ensure_price_schema,
     load_customer_prices,
+    load_price_groups,
     to_decimal,
 )
 
@@ -27,7 +30,7 @@ BANNER_BG = "#d97706"
 BANNER_FG = "#ffffff"
 
 MODE_TO_DE = {
-    "inherit": "Stufen-Standard",
+    "inherit": "Gruppen- / Stufen-Standard",
     "pct": "Fester %",
     "ratio": "Anteil / Bruch",
 }
@@ -329,24 +332,30 @@ class PriceRecalcDialog(tk.Toplevel):
         self,
         parent: tk.Misc,
         db_path: Path,
+        default_tarif_pct: Optional[float] = None,
+        target_year: Optional[str] = None,
         on_completed: Optional[Callable[[], None]] = None,
         on_positions_for_doc: Optional[Callable[[int, list[CustomerPriceItem]], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.db_path = Path(db_path)
+        self._init_tarif_pct = default_tarif_pct
+        self._init_target_year = (target_year or "").strip()
         self.on_completed = on_completed
         self.on_positions_for_doc = on_positions_for_doc
 
         self.title("Neuberechnung Preise !!!Achtung!!!")
         self.transient(parent)
-        self.geometry("1160x740")
-        self.minsize(860, 540)
+        self.geometry("1180x760")
+        self.minsize(880, 560)
 
         self.rows_data: list[_CustomerPreviewRow] = []
         self.filtered_rows: list[_CustomerPreviewRow] = []
         self.checked_vars: dict[int, tk.BooleanVar] = {}
         self.pass_vars: dict[int, tk.BooleanVar] = {}
         self.tiers_cache: list = []
+        self.groups_cache: list[PriceGroup] = []
+        self.group_rate_vars: dict[str, tk.StringVar] = {}
         self.prices_map: dict[int, list[CustomerPriceItem]] = {}
         self._start_state = "yellow"
         self._start_reason = "Noch nicht geprüft."
@@ -359,6 +368,7 @@ class PriceRecalcDialog(tk.Toplevel):
 
         try:
             self._ensure_schema_ready()
+            self._load_groups_and_build_inputs()
             self._refresh_from_db(keep_checks=False)
         except Exception as exc:
             self.status_var.set(f"Fehler beim Initialisieren: {exc}")
@@ -397,15 +407,20 @@ class PriceRecalcDialog(tk.Toplevel):
         grouped: dict[int, list[CustomerPriceItem]] = {}
         conn = self._open_db(read_only=True)
         try:
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()}
+            grp_expr = "gruppe_code" if "gruppe_code" in cols else "NULL AS gruppe_code"
             rows = conn.execute(
-                """
-                SELECT id, kunde_id, position_label, base_price, override_mode, override_raw, sort_order
+                f"""
+                SELECT id, kunde_id, position_label, base_price, override_mode, override_raw,
+                       {grp_expr}, sort_order
                 FROM kunden_preise
                 ORDER BY kunde_id, sort_order, id
                 """
             ).fetchall()
             for r in rows:
                 kid = int(r["kunde_id"])
+                grp_raw = r["gruppe_code"]
+                grp_code = str(grp_raw).strip().upper() if grp_raw else None
                 grouped.setdefault(kid, []).append(
                     CustomerPriceItem(
                         id=int(r["id"]),
@@ -415,6 +430,7 @@ class PriceRecalcDialog(tk.Toplevel):
                         override_mode=str(r["override_mode"] or "inherit"),
                         override_raw=str(r["override_raw"] or ""),
                         sort_order=int(r["sort_order"] or 0),
+                        gruppe_code=grp_code,
                     )
                 )
         finally:
@@ -428,12 +444,14 @@ class PriceRecalcDialog(tk.Toplevel):
                 conn.execute("DELETE FROM kunden_preise WHERE kunde_id=?", (kunde_id,))
                 for idx, it in enumerate(items, start=1):
                     sort_val = int(it.sort_order or idx * 10)
+                    grp_code = (it.gruppe_code or "").strip().upper() or None
                     conn.execute(
                         """
                         INSERT INTO kunden_preise(
-                            kunde_id, position_label, base_price, last_base_price, override_mode, override_raw, sort_order
+                            kunde_id, position_label, base_price, last_base_price,
+                            override_mode, override_raw, gruppe_code, sort_order
                         )
-                        VALUES(?, ?, ?, NULL, ?, ?, ?)
+                        VALUES(?, ?, ?, NULL, ?, ?, ?, ?)
                         """,
                         (
                             kunde_id,
@@ -441,6 +459,7 @@ class PriceRecalcDialog(tk.Toplevel):
                             float(it.base_price),
                             str(it.override_mode or "inherit"),
                             str(it.override_raw or ""),
+                            grp_code,
                             sort_val,
                         ),
                     )
@@ -452,7 +471,7 @@ class PriceRecalcDialog(tk.Toplevel):
         banner.pack(fill=tk.X)
         tk.Label(
             banner,
-            text="ACHTUNG: Neuberechnung & Buchung – Klick auf einen Spaltenkopf öffnet Filter & Sortierung.",
+            text="ACHTUNG: Neuberechnung & Buchung – Direkte Prozentsätze pro PG/DG (Decimal, Rundung am Ende).",
             bg=BANNER_BG,
             fg=BANNER_FG,
             font=("Segoe UI", 10, "bold"),
@@ -463,12 +482,14 @@ class PriceRecalcDialog(tk.Toplevel):
         row1.pack(fill=tk.X)
 
         ttk.Label(row1, text="Zieljahr:").pack(side=tk.LEFT)
-        self.v_year = tk.StringVar(value=str(datetime.now().year + 1))
+        default_year = self._init_target_year if re.fullmatch(r"\d{4}", self._init_target_year) else str(datetime.now().year + 1)
+        self.v_year = tk.StringVar(value=default_year)
         ttk.Entry(row1, textvariable=self.v_year, width=7).pack(side=tk.LEFT, padx=(4, 10))
 
-        ttk.Label(row1, text="Tarif (%):").pack(side=tk.LEFT)
-        self.v_tariff = tk.StringVar(value="5.0")
-        ttk.Entry(row1, textvariable=self.v_tariff, width=7).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(row1, text="Fallback ohne Gruppe (%):").pack(side=tk.LEFT)
+        init_fallback = "0.0" if self._init_tarif_pct is None else str(self._init_tarif_pct)
+        self.v_tariff = tk.StringVar(value=init_fallback)
+        ttk.Entry(row1, textvariable=self.v_tariff, width=8).pack(side=tk.LEFT, padx=(4, 10))
 
         ttk.Button(row1, text="Aktualisieren", command=lambda: self._refresh_from_db(keep_checks=True)).pack(
             side=tk.LEFT, padx=(0, 6)
@@ -480,6 +501,7 @@ class PriceRecalcDialog(tk.Toplevel):
 
         opts_btn = ttk.Menubutton(row1, text="Optionen ▾")
         opts_menu = tk.Menu(opts_btn, tearoff=False)
+        opts_menu.add_command(label="PG / DG-Gruppen verwalten…", command=self._open_groups_dialog)
         opts_menu.add_command(label="Qualitäts-Kompass…", command=self._open_compass_dialog)
         opts_menu.add_command(label="Bestandspreise (1–40+)…", command=self._open_customer_prices_dialog)
         opts_menu.add_separator()
@@ -496,6 +518,11 @@ class PriceRecalcDialog(tk.Toplevel):
 
         self.v_year.trace_add("write", lambda *_a: self._refresh_start_ampel())
         self.v_tariff.trace_add("write", lambda *_a: self._refresh_start_ampel())
+
+        self.groups_bar = ttk.LabelFrame(self, text="Gruppen-Prozentsätze (direkt, z. B. 1.5663 / 2.4563)", padding=(10, 4, 10, 6))
+        self.groups_bar.pack(fill=tk.X, padx=10, pady=(0, 4))
+        self._groups_inner = ttk.Frame(self.groups_bar)
+        self._groups_inner.pack(fill=tk.X)
 
         row2 = ttk.Frame(self, padding=(10, 2, 10, 6))
         row2.pack(fill=tk.X)
@@ -621,19 +648,20 @@ class PriceRecalcDialog(tk.Toplevel):
             side=tk.RIGHT
         )
 
-        pcols = ("nr", "label", "base", "mode", "raw", "eff", "new", "diff", "status")
+        pcols = ("nr", "label", "grp", "base", "mode", "raw", "eff", "new", "diff", "status")
         self.pos_tree = ttk.Treeview(pos_box, columns=pcols, show="headings", height=5, selectmode="browse")
         self.pos_tree.tag_configure("changed_pos", background="#fef3c7", foreground="#78350f")
         for c, h, w in (
             ("nr", "#", 40),
-            ("label", "Position / Dienstleistung", 230),
+            ("label", "Position / Dienstleistung", 210),
+            ("grp", "Gruppe", 85),
             ("base", "Basis (€)", 90),
-            ("mode", "Modus", 125),
-            ("raw", "% / Bruch", 90),
-            ("eff", "Eff. %", 80),
+            ("mode", "Modus", 145),
+            ("raw", "% / Bruch", 85),
+            ("eff", "Eff. %", 85),
             ("new", "Neu (€)", 90),
             ("diff", "Diff (€)", 85),
-            ("status", "Änderung", 105),
+            ("status", "Änderung", 100),
         ):
             self.pos_tree.heading(c, text=h)
             self.pos_tree.column(c, width=w, anchor=tk.E if c in ("base", "eff", "new", "diff") else tk.W)
@@ -649,13 +677,57 @@ class PriceRecalcDialog(tk.Toplevel):
             anchor=tk.W
         )
 
-    def _changed_items_for_row(self, row: _CustomerPreviewRow, tariff: Decimal, tier: object) -> list[CustomerPriceItem]:
+    def _load_groups_and_build_inputs(self) -> None:
+        prev_vals = {k: v.get() for k, v in self.group_rate_vars.items()}
+        self.groups_cache = load_price_groups(self.db_path, only_active=True)
+        self.group_rate_vars.clear()
+
+        for child in self._groups_inner.winfo_children():
+            child.destroy()
+
+        if not self.groups_cache:
+            ttk.Label(self._groups_inner, text="Keine aktiven PG/DG-Gruppen vorhanden.").pack(side=tk.LEFT)
+            return
+
+        col_idx = 0
+        for grp in self.groups_cache:
+            code = grp.code.strip().upper()
+            initial = prev_vals.get(code, f"{grp.default_pct}")
+            var = tk.StringVar(value=initial)
+            var.trace_add("write", lambda *_a: self._refresh_start_ampel())
+            self.group_rate_vars[code] = var
+
+            art_tag = "PG" if grp.art == "produkt" else "DG"
+            ttk.Label(self._groups_inner, text=f"{code} ({art_tag}):").grid(
+                row=0, column=col_idx * 2, sticky="w", padx=(0 if col_idx == 0 else 8, 2)
+            )
+            ttk.Entry(self._groups_inner, textvariable=var, width=8).grid(
+                row=0, column=col_idx * 2 + 1, sticky="w"
+            )
+            col_idx += 1
+
+        ttk.Button(self._groups_inner, text="Gruppen…", command=self._open_groups_dialog).grid(
+            row=0, column=col_idx * 2, sticky="e", padx=(14, 0)
+        )
+
+    def _current_group_rates_pct(self) -> dict[str, Decimal]:
+        rates: dict[str, Decimal] = {}
+        for code, var in self.group_rate_vars.items():
+            rates[code.strip().upper()] = to_decimal(var.get(), "0")
+        return rates
+
+    def _changed_items_for_row(
+        self,
+        row: _CustomerPreviewRow,
+        tariff: Decimal,
+        tier: object,
+        group_rates: Optional[dict[str, Decimal]] = None,
+    ) -> list[CustomerPriceItem]:
+        rates = group_rates if group_rates is not None else self._current_group_rates_pct()
         changed: list[CustomerPriceItem] = []
         for it in self.prices_map.get(row.kunde_id, []):
-            eff = compute_item_effective_pct(it, tier, tariff)
-            neu = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
+            eff = compute_item_effective_pct(it, tier, tariff, group_rates_pct=rates)
+            neu = compute_item_new_price_decimal(it.base_price, eff)
             if (neu - it.base_price) != Decimal("0.00"):
                 changed.append(it)
         return changed
@@ -668,11 +740,12 @@ class PriceRecalcDialog(tk.Toplevel):
         pool = checked if checked else list(self.rows_data)
         tariff = to_decimal(self.v_tariff.get(), "0")
         tiers = self._tiers_map()
+        rates = self._current_group_rates_pct()
 
         bookmarked = 0
         for r in pool:
             tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
-            changed_items = self._changed_items_for_row(r, tariff, tier)
+            changed_items = self._changed_items_for_row(r, tariff, tier, group_rates=rates)
             if r.differenz != Decimal("0.00") or changed_items:
                 self.on_positions_for_doc(r.kunde_id, changed_items)
                 bookmarked += 1
@@ -715,6 +788,7 @@ class PriceRecalcDialog(tk.Toplevel):
         try:
             prev_checked = {k: v.get() for k, v in self.checked_vars.items()} if keep_checks else {}
             prev_pass = {k: v.get() for k, v in self.pass_vars.items()} if keep_checks else {}
+            self._load_groups_and_build_inputs()
             self._load_tiers()
             self._sync_tier_combos()
             self._load_customers(prev_checked, prev_pass)
@@ -745,16 +819,21 @@ class PriceRecalcDialog(tk.Toplevel):
 
         tariff_raw = self.v_tariff.get().strip().replace(",", ".")
         if not re.fullmatch(r"[+-]?\d+(\.\d+)?", tariff_raw):
-            errors.append("Tarif (%) enthält ungültige Zeichen.")
+            errors.append("Fallback ohne Gruppe (%) enthält ungültige Zeichen.")
         else:
             try:
                 tariff_val = Decimal(tariff_raw)
                 if tariff_val < Decimal("-100") or tariff_val > Decimal("500"):
-                    errors.append("Tarif (%) liegt außerhalb des erlaubten Bereichs (-100 bis 500).")
-                elif tariff_val == Decimal("0"):
-                    warnings.append("Tarif (%) steht auf 0.0 (keine Tarifänderung).")
+                    errors.append("Fallback ohne Gruppe (%) liegt außerhalb (-100 bis 500).")
             except InvalidOperation:
-                errors.append("Tarif (%) ist keine gültige Zahl.")
+                errors.append("Fallback ohne Gruppe (%) ist keine gültige Zahl.")
+
+        for code, var in self.group_rate_vars.items():
+            raw = var.get().strip().replace(",", ".")
+            if not raw:
+                continue
+            if not re.fullmatch(r"[+-]?\d+(\.\d+)?", raw):
+                errors.append(f"Gruppe {code} hat einen ungültigen Prozentwert.")
 
         if not self.rows_data:
             errors.append("Keine Kundendaten geladen.")
@@ -929,7 +1008,8 @@ class PriceRecalcDialog(tk.Toplevel):
     def _recalc_preview(self) -> None:
         self.configure(cursor="watch")
         try:
-            tariff = to_decimal(self.v_tariff.get(), "0")
+            fallback_pct = to_decimal(self.v_tariff.get(), "0")
+            rates = self._current_group_rates_pct()
             tiers = self._tiers_map()
             self.prices_map = self._load_all_customer_prices_map()
 
@@ -938,29 +1018,35 @@ class PriceRecalcDialog(tk.Toplevel):
                 items = self.prices_map.get(r.kunde_id, [])
                 r.pos_count = len(items)
                 changed_cnt = 0
+                pos_old_sum = Decimal("0.00")
+                pos_new_sum = Decimal("0.00")
+
                 for it in items:
-                    eff = compute_item_effective_pct(it, tier, tariff)
-                    neu_it = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
-                        Decimal("0.01"), rounding=ROUND_HALF_UP
-                    )
+                    eff = compute_item_effective_pct(it, tier, fallback_pct, group_rates_pct=rates)
+                    neu_it = compute_item_new_price_decimal(it.base_price, eff)
+                    pos_old_sum += it.base_price
+                    pos_new_sum += neu_it
                     if (neu_it - it.base_price) != Decimal("0.00"):
                         changed_cnt += 1
-                r.changed_pos_count = changed_cnt
 
+                r.changed_pos_count = changed_cnt
                 r.alter_preis = r.kunden_preis.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                dummy = CustomerPriceItem(
-                    id=None,
-                    kunde_id=r.kunde_id,
-                    position_label="Basis",
-                    base_price=r.alter_preis,
-                    override_mode="inherit",
-                    override_raw="",
-                    sort_order=10,
-                )
-                eff = compute_item_effective_pct(dummy, tier, tariff)
-                r.neuer_preis = (r.alter_preis * (Decimal("1") + eff / Decimal("100"))).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
+
+                if items:
+                    r.neuer_preis = pos_new_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                else:
+                    dummy = CustomerPriceItem(
+                        id=None,
+                        kunde_id=r.kunde_id,
+                        position_label="Basis",
+                        base_price=r.alter_preis,
+                        override_mode="inherit",
+                        override_raw="",
+                        sort_order=10,
+                    )
+                    eff = compute_item_effective_pct(dummy, tier, fallback_pct, group_rates_pct=rates)
+                    r.neuer_preis = compute_item_new_price_decimal(r.alter_preis, eff)
+
                 r.differenz = (r.neuer_preis - r.alter_preis).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             self._apply_filters()
@@ -1034,7 +1120,8 @@ class PriceRecalcDialog(tk.Toplevel):
             self.pos_info_var.set("Kein Kunde ausgewählt.")
             return
 
-        tariff = to_decimal(self.v_tariff.get(), "0")
+        fallback_pct = to_decimal(self.v_tariff.get(), "0")
+        rates = self._current_group_rates_pct()
         tier = self._tiers_map().get(row.tier_code) or _make_quality_tier(code=row.tier_code, label=row.tier_code)
         items = self.prices_map.get(row.kunde_id, [])
         if not items:
@@ -1045,10 +1132,8 @@ class PriceRecalcDialog(tk.Toplevel):
 
         changed_total = 0
         for idx, it in enumerate(items, start=1):
-            eff = compute_item_effective_pct(it, tier, tariff)
-            neu = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
+            eff = compute_item_effective_pct(it, tier, fallback_pct, group_rates_pct=rates)
+            neu = compute_item_new_price_decimal(it.base_price, eff)
             diff = (neu - it.base_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             is_changed = diff != Decimal("0.00")
             if is_changed:
@@ -1059,10 +1144,11 @@ class PriceRecalcDialog(tk.Toplevel):
                 values=(
                     idx,
                     it.position_label,
+                    it.gruppe_code or "-",
                     f"{it.base_price:.2f}",
                     MODE_TO_DE.get(it.override_mode, it.override_mode),
                     it.override_raw,
-                    f"{eff:.2f}%",
+                    f"{eff:.4f}%",
                     f"{neu:.2f}",
                     f"{diff:+.2f}",
                     "Geändert" if is_changed else "Unverändert",
@@ -1078,9 +1164,10 @@ class PriceRecalcDialog(tk.Toplevel):
         row = self._selected_row()
         if not row:
             return
-        tariff = to_decimal(self.v_tariff.get(), "0")
+        fallback_pct = to_decimal(self.v_tariff.get(), "0")
+        rates = self._current_group_rates_pct()
         tier = self._tiers_map().get(row.tier_code) or _make_quality_tier(code=row.tier_code, label=row.tier_code)
-        changed = self._changed_items_for_row(row, tariff, tier)
+        changed = self._changed_items_for_row(row, fallback_pct, tier, group_rates=rates)
 
         if not changed:
             messagebox.showinfo("Hinweis", "Bei diesem Kunden gibt es aktuell keine geänderten Positionen.", parent=self)
@@ -1137,6 +1224,92 @@ class PriceRecalcDialog(tk.Toplevel):
             menu.add_cascade(label="Stufe setzen", menu=tier_menu)
 
         menu.tk_popup(event.x_root, event.y_root)
+
+    def _open_groups_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Produkt- & Dienstleistungsgruppen (PG / DG)")
+        dlg.transient(self)
+        dlg.geometry("760x360")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        cols = ("code", "name", "art", "pct", "aktiv")
+        tree = ttk.Treeview(frm, columns=cols, show="headings", height=10)
+        for c, h, w in (
+            ("code", "Code", 110),
+            ("name", "Bezeichnung", 260),
+            ("art", "Art", 130),
+            ("pct", "Standard %", 120),
+            ("aktiv", "Aktiv", 80),
+        ):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor=tk.W)
+        tree.pack(fill=tk.BOTH, expand=True)
+
+        all_groups = load_price_groups(self.db_path, only_active=False)
+        for g in all_groups:
+            tree.insert("", tk.END, iid=g.code, values=(g.code, g.name, g.art, str(g.default_pct), "Ja" if g.aktiv else "Nein"))
+
+        edit_frm = ttk.Frame(frm, padding=(0, 8, 0, 0))
+        edit_frm.pack(fill=tk.X)
+
+        v_code = tk.StringVar()
+        v_name = tk.StringVar()
+        v_art = tk.StringVar(value="produkt")
+        v_pct = tk.StringVar(value="0.0000")
+        v_aktiv = tk.BooleanVar(value=True)
+
+        ttk.Entry(edit_frm, textvariable=v_code, width=10).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(edit_frm, textvariable=v_name, width=24).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Combobox(edit_frm, textvariable=v_art, values=["produkt", "dienstleistung"], state="readonly", width=15).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        ttk.Entry(edit_frm, textvariable=v_pct, width=12).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Checkbutton(edit_frm, text="Aktiv", variable=v_aktiv).pack(side=tk.LEFT, padx=(0, 8))
+
+        def on_sel(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            v_code.set(vals[0])
+            v_name.set(vals[1])
+            v_art.set(vals[2])
+            v_pct.set(vals[3])
+            v_aktiv.set(vals[4] == "Ja")
+
+        tree.bind("<<TreeviewSelect>>", on_sel)
+
+        def save_group() -> None:
+            code = v_code.get().strip().upper()
+            if not code:
+                return
+            name = v_name.get().strip() or code
+            art = v_art.get().strip() or "dienstleistung"
+            pct_dec = to_decimal(v_pct.get(), "0")
+            aktiv_int = 1 if v_aktiv.get() else 0
+            conn = self._open_db(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO preis_gruppen(code, name, art, default_pct, aktiv, sort_order)
+                        VALUES(?, ?, ?, ?, ?, 50)
+                        ON CONFLICT(code) DO UPDATE SET
+                            name=excluded.name, art=excluded.art,
+                            default_pct=excluded.default_pct, aktiv=excluded.aktiv
+                        """,
+                        (code, name, art, float(pct_dec), aktiv_int),
+                    )
+            finally:
+                conn.close()
+            dlg.destroy()
+            self._refresh_from_db(keep_checks=True)
+
+        ttk.Button(edit_frm, text="Speichern", command=save_group).pack(side=tk.RIGHT)
+        ttk.Button(edit_frm, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        dlg.grab_set()
 
     def _open_compass_dialog(self) -> None:
         dlg = tk.Toplevel(self)
@@ -1229,8 +1402,11 @@ class PriceRecalcDialog(tk.Toplevel):
             messagebox.showinfo("Hinweis", "Bitte zuerst einen Kunden in der Tabelle auswählen.", parent=self)
             return
 
-        tariff = to_decimal(self.v_tariff.get(), "0")
+        fallback_pct = to_decimal(self.v_tariff.get(), "0")
+        rates = self._current_group_rates_pct()
         tier = self._tiers_map().get(row.tier_code) or _make_quality_tier(code=row.tier_code, label=row.tier_code)
+        group_codes = [""] + [g.code for g in load_price_groups(self.db_path, only_active=False)]
+
         items = [
             CustomerPriceItem(
                 id=it.id,
@@ -1240,6 +1416,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 override_mode=it.override_mode,
                 override_raw=it.override_raw,
                 sort_order=it.sort_order,
+                gruppe_code=it.gruppe_code,
             )
             for it in load_customer_prices(self.db_path, row.kunde_id)
         ]
@@ -1247,8 +1424,8 @@ class PriceRecalcDialog(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title(f"Bestandspreise (1–40+) – {row.firma or row.extern_key}")
         dlg.transient(self)
-        dlg.geometry("860x440")
-        dlg.minsize(760, 360)
+        dlg.geometry("940x440")
+        dlg.minsize(800, 360)
 
         frm = ttk.Frame(dlg, padding=10)
         frm.pack(fill=tk.BOTH, expand=True)
@@ -1262,6 +1439,10 @@ class PriceRecalcDialog(tk.Toplevel):
         v_lbl = tk.StringVar(value="Basispreis")
         ttk.Entry(top, textvariable=v_lbl, width=18).pack(side=tk.LEFT, padx=(4, 8))
 
+        ttk.Label(top, text="Gruppe:").pack(side=tk.LEFT)
+        v_grp = tk.StringVar(value="")
+        ttk.Combobox(top, textvariable=v_grp, values=group_codes, width=9).pack(side=tk.LEFT, padx=(4, 8))
+
         ttk.Label(top, text="Preis (€):").pack(side=tk.LEFT)
         v_price = tk.StringVar(value=f"{row.kunden_preis:.2f}")
         ttk.Entry(top, textvariable=v_price, width=10).pack(side=tk.LEFT, padx=(4, 8))
@@ -1269,7 +1450,7 @@ class PriceRecalcDialog(tk.Toplevel):
         ttk.Label(top, text="Modus:").pack(side=tk.LEFT)
         v_mode_de = tk.StringVar(value=MODE_TO_DE["inherit"])
         ttk.Combobox(
-            top, textvariable=v_mode_de, values=list(MODE_TO_DE.values()), state="readonly", width=16
+            top, textvariable=v_mode_de, values=list(MODE_TO_DE.values()), state="readonly", width=18
         ).pack(side=tk.LEFT, padx=(4, 8))
 
         ttk.Label(top, text="% / Bruch:").pack(side=tk.LEFT)
@@ -1279,15 +1460,16 @@ class PriceRecalcDialog(tk.Toplevel):
         btns = ttk.Frame(frm)
         btns.grid(row=1, column=0, sticky="ew", pady=(0, 8))
 
-        cols = ("idx", "label", "base", "mode", "raw", "eff", "new")
+        cols = ("idx", "label", "grp", "base", "mode", "raw", "eff", "new")
         tree = ttk.Treeview(frm, columns=cols, show="headings", height=8)
         for c, h, w in (
             ("idx", "#", 45),
             ("label", "Bezeichnung", 190),
+            ("grp", "Gruppe", 85),
             ("base", "Basis (€)", 95),
-            ("mode", "Modus", 125),
+            ("mode", "Modus", 145),
             ("raw", "% / Bruch", 95),
-            ("eff", "Eff. %", 90),
+            ("eff", "Eff. %", 95),
             ("new", "Neu (€)", 95),
         ):
             tree.heading(c, text=h)
@@ -1297,10 +1479,8 @@ class PriceRecalcDialog(tk.Toplevel):
         def refresh_tree() -> None:
             tree.delete(*tree.get_children())
             for i, it in enumerate(items, start=1):
-                eff = compute_item_effective_pct(it, tier, tariff)
-                neu = (it.base_price * (Decimal("1") + eff / Decimal("100"))).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
+                eff = compute_item_effective_pct(it, tier, fallback_pct, group_rates_pct=rates)
+                neu = compute_item_new_price_decimal(it.base_price, eff)
                 tree.insert(
                     "",
                     tk.END,
@@ -1308,10 +1488,11 @@ class PriceRecalcDialog(tk.Toplevel):
                     values=(
                         i,
                         it.position_label,
+                        it.gruppe_code or "-",
                         f"{it.base_price:.2f}",
                         MODE_TO_DE.get(it.override_mode, it.override_mode),
                         it.override_raw,
-                        f"{eff:.2f}%",
+                        f"{eff:.4f}%",
                         f"{neu:.2f}",
                     ),
                 )
@@ -1322,6 +1503,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 return
             it = items[int(sel[0])]
             v_lbl.set(it.position_label)
+            v_grp.set(it.gruppe_code or "")
             v_price.set(f"{it.base_price:.2f}")
             v_mode_de.set(MODE_TO_DE.get(it.override_mode, MODE_TO_DE["inherit"]))
             v_raw.set(it.override_raw)
@@ -1333,6 +1515,7 @@ class PriceRecalcDialog(tk.Toplevel):
             return DE_TO_MODE.get(v_mode_de.get(), "inherit")
 
         def add_pos() -> None:
+            grp_val = v_grp.get().strip().upper() or None
             items.append(
                 CustomerPriceItem(
                     id=None,
@@ -1342,6 +1525,7 @@ class PriceRecalcDialog(tk.Toplevel):
                     override_mode=current_mode_code(),
                     override_raw=v_raw.get().strip(),
                     sort_order=(len(items) + 1) * 10,
+                    gruppe_code=grp_val,
                 )
             )
             refresh_tree()
@@ -1352,6 +1536,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 return
             it = items[int(sel[0])]
             it.position_label = v_lbl.get().strip() or it.position_label
+            it.gruppe_code = v_grp.get().strip().upper() or None
             it.base_price = to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             it.override_mode = current_mode_code()
             it.override_raw = v_raw.get().strip()
@@ -1371,6 +1556,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 if 0 <= idx < len(items):
                     it = items[idx]
                     it.position_label = v_lbl.get().strip() or it.position_label
+                    it.gruppe_code = v_grp.get().strip().upper() or None
                     it.base_price = to_decimal(v_price.get()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     it.override_mode = current_mode_code()
                     it.override_raw = v_raw.get().strip()
@@ -1453,7 +1639,8 @@ class PriceRecalcDialog(tk.Toplevel):
         except ValueError:
             jahr = datetime.now().year + 1
 
-        tariff = to_decimal(self.v_tariff.get(), "0")
+        fallback_pct = to_decimal(self.v_tariff.get(), "0")
+        rates = self._current_group_rates_pct()
         tiers = self._tiers_map()
 
         eff_rows: list[tuple[_CustomerPreviewRow, float]] = []
@@ -1468,7 +1655,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 override_raw="",
                 sort_order=10,
             )
-            eff = compute_item_effective_pct(dummy, tier, tariff)
+            eff = compute_item_effective_pct(dummy, tier, fallback_pct, group_rates_pct=rates)
             eff_rows.append((r, float(eff)))
 
         conn = self._open_db(read_only=False)
