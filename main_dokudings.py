@@ -605,15 +605,7 @@ class XPGlossButton(tk.Canvas):
             self._command()
 
     def _redraw(self) -> None:
-        if self._state == tk.DISABLED:
-            pal_key = "disabled"
-        else:
-            pal_key = self._palette
-            if self._pressed:
-                pass
-            elif self._hover:
-                pass
-
+        pal_key = "disabled" if self._state == tk.DISABLED else self._palette
         vis_state = (
             "disabled"
             if self._state == tk.DISABLED
@@ -639,8 +631,8 @@ class DokuDingsApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"DokuDings {APP_VERSION}")
-        self.geometry("1280x900")
-        self.minsize(1060, 760)
+        self.geometry("1120x740")
+        self.minsize(980, 660)
         _trace_boot("APP_INIT_START")
 
         removed_prev, locked_prev = cleanup_preview_dir(max_age_hours=PREVIEW_MAX_AGE_HOURS)
@@ -740,6 +732,15 @@ class DokuDingsApp(tk.Tk):
             "INFO",
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
+
+    # ------------------------------------------------------ Helper für StammdatenView-Reload
+    def _reload_stamm_view(self) -> None:
+        if not hasattr(self, "stamm_view"):
+            return
+        if hasattr(self.stamm_view, "reload_data"):
+            self.stamm_view.reload_data()
+        elif hasattr(self.stamm_view, "reload"):
+            self.stamm_view.reload()
 
     # ------------------------------------------------------ DB-Lock & Heartbeat
     def _start_lock_heartbeat(self, db_path: Path, token: str) -> None:
@@ -1080,7 +1081,7 @@ class DokuDingsApp(tk.Tk):
         self.notebook.add(self.tab_serie, text="Serienbrief")
         self.notebook.add(self.tab_anhang, text="Anlagen & Ausgabe")
         self.notebook.add(self.tab_cfg, text="Profil, Pfade & Logos")
-        self.notebook.add(self.tab_stamm, text="Stammdaten & Preise")
+        self.notebook.add(self.tab_stamm, text="Stammdaten")
         self.notebook.add(self.tab_preise, text="Preise & Anpassungen")
 
         self._build_tab_einzel()
@@ -1092,7 +1093,7 @@ class DokuDingsApp(tk.Tk):
         stamm_top.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
             stamm_top,
-            text="Stammdaten & Preise (gemeinsame Datenbank)",
+            text="Stammdaten (gemeinsame Datenbank)",
             bg="#f2cfcf",
             fg="#5a1717",
             font=("Segoe UI", 10, "bold"),
@@ -1100,7 +1101,7 @@ class DokuDingsApp(tk.Tk):
         self._make_btn(
             stamm_top,
             "Neu laden",
-            lambda: self.stamm_view.reload_data(),
+            self._reload_stamm_view,
             palette="red",
             width=105,
             height=26,
@@ -1169,7 +1170,7 @@ class DokuDingsApp(tk.Tk):
         self._sync_footer_actions()
 
     def _on_after_precalc_tab(self) -> None:
-        self.stamm_view.reload_data()
+        self._reload_stamm_view()
         self._on_versand_puffer_changed()
 
     def _on_versand_puffer_changed(self) -> None:
@@ -1177,7 +1178,7 @@ class DokuDingsApp(tk.Tk):
             self.preise_tab.refresh_buffer_status()
         self._refresh_versand_mode_banner()
 
-    def _open_serie_for_mode(self, mode: str) -> None:
+    def _open_serie_for_mode(self, mode: str = "price_change") -> None:
         if mode == "price_change":
             self.versand_puffer.mode = "price_change"
         self._refresh_versand_mode_banner()
@@ -2119,7 +2120,8 @@ class DokuDingsApp(tk.Tk):
         if not self.data_db_path or not self.data_db_path.exists():
             messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db verbinden.", parent=self)
             return
-        self.stamm_view._open_groups_dialog()
+        if hasattr(self.stamm_view, "_open_groups_dialog"):
+            self.stamm_view._open_groups_dialog()
 
     def _reload_groups_ui(self) -> None:
         for w in self.grp_inner.winfo_children():
@@ -3469,7 +3471,7 @@ class DokuDingsApp(tk.Tk):
         self._reload_profiles()
         self._reload_textbausteine()
         self._refresh_backup_status()
-        self.stamm_view.reload_data()
+        self._reload_stamm_view()
         self.preise_tab.refresh_buffer_status()
         messagebox.showinfo("Erledigt", f"{target.name} wurde wiederhergestellt.", parent=self)
 
@@ -3552,11 +3554,11 @@ class DokuDingsApp(tk.Tk):
             kid = int(kunde_id)
         except (TypeError, ValueError):
             return ""
-        items = self.versand_puffer.price_change_customers.get(kid) or []
-        if not items:
-            return ""
-        lines = [f"- {it.position_label} ({it.base_price:.2f} €)" for it in items]
-        return "\n".join(lines)
+        items = self.versand_puffer.price_change_customers
+        if isinstance(items, dict):
+            pos = items.get(kid) or []
+            return "\n".join(f"- {it.position_label} ({it.base_price:.2f} €)" for it in pos)
+        return ""
 
     def _build_base_and_sample_job(self) -> tuple[str, dict[str, str], str, int, bool] | None:
         logo_height_pt = self._get_logo_height_pt()
@@ -3592,7 +3594,11 @@ class DokuDingsApp(tk.Tk):
         is_serie = not self.v_einzel_aktiv.get()
         if is_serie:
             if self.versand_puffer.mode == "price_change" and self.versand_puffer.price_change_customers:
-                ids = list(self.versand_puffer.price_change_customers.keys())
+                raw_staged = self.versand_puffer.price_change_customers
+                if isinstance(raw_staged, dict):
+                    ids = list(raw_staged.keys())
+                else:
+                    ids = [int(x["id"]) for x in raw_staged if isinstance(x, dict) and "id" in x]
                 chosen = [rec for rec in self.records if int(rec.get("id") or -1) in set(ids)]
                 if not chosen:
                     chosen = [{"id": kid, "Firma": f"Kunde #{kid}"} for kid in ids]
@@ -3983,7 +3989,7 @@ class DokuDingsApp(tk.Tk):
         self._reload_profiles()
         self._reload_groups_ui()
         self._reload_textbausteine()
-        self.stamm_view.reload_data()
+        self._reload_stamm_view()
         self.preise_tab.refresh_buffer_status()
         self.v_source_mode.set("Datenbank (data.db)")
         self._apply_source_visibility()
@@ -4033,7 +4039,7 @@ class DokuDingsApp(tk.Tk):
             if not self._acquire_data_db_lock():
                 self.data_db_readonly = True
                 self.readonly_var.set(True)
-                self.stamm_view.reload_data()
+                self._reload_stamm_view()
                 return
             self.data_db_readonly = False
             if self.data_db_path and self.data_db_path.exists():
@@ -4049,7 +4055,7 @@ class DokuDingsApp(tk.Tk):
                     self._release_data_db_lock()
                     self.data_db_readonly = True
                     self.readonly_var.set(True)
-                    self.stamm_view.reload_data()
+                    self._reload_stamm_view()
                     return
             self.status_var_set("data.db für diese Sitzung gesperrt & entsperrt (Lease aktiv).")
         else:
@@ -4060,7 +4066,7 @@ class DokuDingsApp(tk.Tk):
             save_bootstrap(boot)
             self.status_var_set("data.db wieder auf READ-ONLY gesperrt.")
 
-        self.stamm_view.reload_data()
+        self._reload_stamm_view()
         self.preise_tab.refresh_buffer_status()
         self._mark_dirty()
 
@@ -4078,7 +4084,7 @@ class DokuDingsApp(tk.Tk):
                 self._update_db_path_ui()
                 self._reload_profiles()
                 self._reload_groups_ui()
-                self.stamm_view.reload_data()
+                self._reload_stamm_view()
                 self.preise_tab.refresh_buffer_status()
                 if self.v_source_mode.get() == "Datenbank (data.db)":
                     self.v_source_mode.set("CSV / Excel-Datei")
@@ -4175,7 +4181,7 @@ class DokuDingsApp(tk.Tk):
             init_data_db(self.data_db_path)
 
         self._update_db_path_ui()
-        self.stamm_view.reload_data()
+        self._reload_stamm_view()
         self.preise_tab.refresh_buffer_status()
         self.dirty = False
         ro_txt = "READ-ONLY" if self.data_db_readonly else "Schreibzugriff (nur Sitzung)"
@@ -4332,10 +4338,14 @@ class DokuDingsApp(tk.Tk):
                 and bool(self.versand_puffer.price_change_customers)
             )
             if use_price_change:
-                target_ids = set(self.versand_puffer.price_change_customers.keys())
+                raw_staged = self.versand_puffer.price_change_customers
+                if isinstance(raw_staged, dict):
+                    target_ids = set(raw_staged.keys())
+                else:
+                    target_ids = {int(x["id"]) for x in raw_staged if isinstance(x, dict) and "id" in x}
                 chosen = [rec for rec in self.records if int(rec.get("id") or -1) in target_ids]
                 if not chosen:
-                    chosen = [{"id": kid, "Firma": f"Kunde #{kid}"} for kid in self.versand_puffer.price_change_customers.keys()]
+                    chosen = [{"id": kid, "Firma": f"Kunde #{kid}"} for kid in target_ids]
             else:
                 if not self.records:
                     messagebox.showwarning(
@@ -4527,7 +4537,7 @@ class DokuDingsApp(tk.Tk):
                     self.readonly_var.set(True)
                     self._lock_token = None
                     self._lock_db_path = None
-                    self.stamm_view.reload_data()
+                    self._reload_stamm_view()
                     self.status_var_set("Schreibsperre verloren – data.db zurück auf READ-ONLY.")
                     messagebox.showwarning(
                         "Schreibsperre verloren",
