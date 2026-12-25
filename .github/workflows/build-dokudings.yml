@@ -56,12 +56,13 @@ jobs:
             "preise_anpassungen_tab.py",
             "price_calc_engine.py",
             "ui_dialogs.py",
+            "ui_theme.py",
             "db_core.py",
             "main_dokudings_bootstrap_hook.py",
             "runtime_boot_hook.py"
           )
           python -m py_compile @modules
-          python -c "import importlib; [importlib.import_module(m[:-3]) for m in ('brief_engine.py','image_utils.py','stammdaten_view.py','price_recalc_dialog.py','setup_wizard.py','preise_anpassungen_tab.py','price_calc_engine.py','ui_dialogs.py','db_core.py','main_dokudings_bootstrap_hook.py')]"
+          python -c "import importlib; [importlib.import_module(m[:-3]) for m in ('brief_engine.py','image_utils.py','stammdaten_view.py','price_recalc_dialog.py','setup_wizard.py','preise_anpassungen_tab.py','price_calc_engine.py','ui_dialogs.py','ui_theme.py','db_core.py','main_dokudings_bootstrap_hook.py')]"
 
       - name: Alte Build-Artefakte & Cache aufräumen
         if: inputs.clean_build
@@ -110,6 +111,7 @@ jobs:
             --hidden-import "price_recalc_dialog" `
             --hidden-import "stammdaten_view" `
             --hidden-import "ui_dialogs" `
+            --hidden-import "ui_theme" `
             --exclude-module "matplotlib" `
             --exclude-module "scipy" `
             --exclude-module "pandas" `
