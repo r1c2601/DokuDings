@@ -1,12 +1,12 @@
-name: Build DokuDings 2.1
+name: Build DokuDings 2.2
 
 on:
   workflow_dispatch:
     inputs:
       app_version:
-        description: "Versionskennzeichen (z. B. v2.1)"
+        description: "Versionskennzeichen (z. B. v2.2)"
         required: false
-        default: "v2.1"
+        default: "v2.2"
         type: string
       clean_build:
         description: "Vorher build/, dist/ und PyInstaller-Cache komplett löschen"
