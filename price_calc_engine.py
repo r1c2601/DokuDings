@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, Fraction as _DecimalIgnored, ROUND_HALF_UP
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Optional
@@ -11,6 +11,7 @@ from db_core import connect_sqlite
 
 EUR_QUANT = Decimal("0.01")
 PCT_QUANT = Decimal("0.01")
+RATE_PCT_QUANT = Decimal("0.0001")
 RATIO_PCT_QUANT = Decimal("0.0001")
 
 
@@ -89,6 +90,16 @@ def parse_mode_value(
 
 
 @dataclass
+class PriceGroup:
+    code: str
+    name: str
+    art: str = "dienstleistung"  # "produkt" | "dienstleistung"
+    default_pct: Decimal = Decimal("0.0000")
+    aktiv: bool = True
+    sort_order: int = 100
+
+
+@dataclass
 class QualityTier:
     code: str
     label: str
@@ -134,6 +145,7 @@ class CustomerPriceItem:
     override_mode: str = "inherit"
     override_raw: str = ""
     sort_order: int = 10
+    gruppe_code: Optional[str] = None
 
 
 @dataclass
@@ -180,6 +192,28 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS preis_gruppen (
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            art TEXT NOT NULL DEFAULT 'dienstleistung',
+            default_pct REAL NOT NULL DEFAULT 0,
+            aktiv INTEGER NOT NULL DEFAULT 1,
+            sort_order INTEGER NOT NULL DEFAULT 100
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO preis_gruppen
+            (code, name, art, default_pct, aktiv, sort_order)
+        VALUES
+            ('PG1', 'Produktgruppe 1', 'produkt', 0.0, 1, 10),
+            ('PG2', 'Produktgruppe 2', 'produkt', 0.0, 1, 20),
+            ('DG1', 'Dienstleistung 1', 'dienstleistung', 0.0, 1, 30)
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS kunden_preise (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             kunde_id INTEGER NOT NULL,
@@ -188,14 +222,46 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
             last_base_price REAL,
             override_mode TEXT NOT NULL DEFAULT 'inherit',
             override_raw TEXT NOT NULL DEFAULT '',
+            gruppe_code TEXT,
             sort_order INTEGER NOT NULL DEFAULT 10,
             FOREIGN KEY(kunde_id) REFERENCES kunden(id) ON DELETE CASCADE
         )
         """
     )
+    price_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()}
+    if "gruppe_code" not in price_cols:
+        conn.execute("ALTER TABLE kunden_preise ADD COLUMN gruppe_code TEXT")
+
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
     if "qualitaet_code" not in cols:
         conn.execute("ALTER TABLE kunden ADD COLUMN qualitaet_code TEXT DEFAULT 'PREMIUM'")
+
+
+def load_price_groups(db_path: Path, only_active: bool = True) -> list[PriceGroup]:
+    conn = connect_sqlite(db_path, read_only=False)
+    try:
+        with conn:
+            ensure_price_schema(conn)
+        sql = "SELECT code, name, art, default_pct, aktiv, sort_order FROM preis_gruppen"
+        if only_active:
+            sql += " WHERE aktiv = 1"
+        sql += " ORDER BY sort_order, code"
+        rows = conn.execute(sql).fetchall()
+        return [
+            PriceGroup(
+                code=str(r["code"]),
+                name=str(r["name"] or r["code"]),
+                art=str(r["art"] or "dienstleistung"),
+                default_pct=to_decimal(r["default_pct"], "0").quantize(
+                    RATE_PCT_QUANT, rounding=ROUND_HALF_UP
+                ),
+                aktiv=bool(r["aktiv"]),
+                sort_order=int(r["sort_order"] or 100),
+            )
+            for r in rows
+        ]
+    finally:
+        conn.close()
 
 
 def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem]:
@@ -207,27 +273,42 @@ def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem
             "SELECT * FROM kunden_preise WHERE kunde_id = ? ORDER BY sort_order, id",
             (kunde_id,),
         ).fetchall()
-        return [
-            CustomerPriceItem(
-                id=int(r["id"]),
-                kunde_id=int(r["kunde_id"]),
-                position_label=str(r["position_label"] or "Position"),
-                base_price=to_decimal(r["base_price"]).quantize(
-                    EUR_QUANT, rounding=ROUND_HALF_UP
-                ),
-                override_mode=str(r["override_mode"] or "inherit"),
-                override_raw=str(r["override_raw"] or ""),
-                sort_order=int(r["sort_order"] or 10),
+        result: list[CustomerPriceItem] = []
+        for r in rows:
+            keys = set(r.keys())
+            grp = str(r["gruppe_code"]).strip() if ("gruppe_code" in keys and r["gruppe_code"]) else None
+            result.append(
+                CustomerPriceItem(
+                    id=int(r["id"]),
+                    kunde_id=int(r["kunde_id"]),
+                    position_label=str(r["position_label"] or "Position"),
+                    base_price=to_decimal(r["base_price"]).quantize(
+                        EUR_QUANT, rounding=ROUND_HALF_UP
+                    ),
+                    override_mode=str(r["override_mode"] or "inherit"),
+                    override_raw=str(r["override_raw"] or ""),
+                    sort_order=int(r["sort_order"] or 10),
+                    gruppe_code=grp,
+                )
             )
-            for r in rows
-        ]
+        return result
     finally:
         conn.close()
 
 
 def compute_item_effective_pct(
-    item: CustomerPriceItem, tier: QualityTier, tariff_pct: Decimal
+    item: CustomerPriceItem,
+    tier: QualityTier,
+    tariff_pct: Decimal,
+    group_rates_pct: Optional[dict[str, Decimal]] = None,
 ) -> Decimal:
+    """Liefert den direkten %-Satz für eine Position.
+
+    Priorität in v2.2:
+    1. Explizite Position-Overrides (pct / ratio)
+    2. Direkter Gruppen-Prozentsatz aus `group_rates_pct` (z. B. PG1: 1.5663, DG1: 2.4563)
+    3. Fallback auf Tier/Tarif-Logik (Abwärtskompatibilität)
+    """
     mode = (item.override_mode or "inherit").strip().lower()
     if mode in ("pct", "ratio") and item.override_raw.strip():
         try:
@@ -241,4 +322,19 @@ def compute_item_effective_pct(
             return pct_val
         except Exception:
             pass
+
+    if group_rates_pct and item.gruppe_code:
+        code = item.gruppe_code.strip().upper()
+        if code in group_rates_pct:
+            return group_rates_pct[code]
+
     return tier.effective_pct(tariff_pct)
+
+
+def compute_item_new_price_decimal(
+    base_price: Decimal,
+    effective_pct: Decimal,
+) -> Decimal:
+    """Rechnet exakt mit Decimal und rundet erst am Ende auf EUR_QUANT."""
+    factor = Decimal("1") + (effective_pct / Decimal("100"))
+    return (base_price * factor).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
