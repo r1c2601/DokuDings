@@ -348,14 +348,25 @@ class PreiseAnpassungenTab(ttk.Frame):
 
         try:
             db_path = Path(self.get_db_path())
-            write_log("INFO", f"Öffne PriceRecalcDialog | db={db_path} | jahr={self.var_jahr.get().strip()} | tarif={tarif}")
-            dlg = PriceRecalcDialog(
-                parent=self.winfo_toplevel(),
-                db_path=db_path,
-                default_tarif_pct=tarif,
-                target_year=self.var_jahr.get().strip(),
-                on_completed=self._after_recalc,
+            target_year = self.var_jahr.get().strip()
+            write_log(
+                "INFO",
+                f"Öffne PriceRecalcDialog | db={db_path} | jahr={target_year} | tarif={tarif}",
             )
+            try:
+                dlg = PriceRecalcDialog(
+                    parent=self.winfo_toplevel(),
+                    db_path=db_path,
+                    default_tarif_pct=tarif,
+                    target_year=target_year,
+                    on_completed=self._after_recalc,
+                )
+            except TypeError:
+                dlg = PriceRecalcDialog(
+                    self.winfo_toplevel(),
+                    db_path=db_path,
+                    on_completed=self._after_recalc,
+                )
             dlg.wait_window()
         except Exception as exc:
             tb = traceback.format_exc()
