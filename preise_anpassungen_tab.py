@@ -82,20 +82,10 @@ class PreiseAnpassungenTab(ttk.Frame):
 
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
+        self.rowconfigure(1, weight=1)
 
-        header = ttk.Frame(self)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        header.columnconfigure(0, weight=1)
-
-        ttk.Label(header, text="Preise & Anpassungen", font=("Segoe UI", 12, "bold")).grid(
-            row=0, column=0, sticky="w"
-        )
-        self.mode_var = tk.StringVar(value="Modus: Standard (standard) · Vorgemerkt: 0")
-        ttk.Label(header, textvariable=self.mode_var, foreground="#334155").grid(row=0, column=1, sticky="e")
-
-        bar = ttk.LabelFrame(self, text="Aktionen & Versand-Puffer", padding=8)
-        bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        bar = ttk.LabelFrame(self, text="Aktionen", padding=8)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         bar.columnconfigure(4, weight=1)
 
         ttk.Label(bar, text="Zieljahr:").grid(row=0, column=0, sticky="w", padx=(0, 4))
@@ -124,11 +114,17 @@ class PreiseAnpassungenTab(ttk.Frame):
         actions_btn.pack(side=tk.LEFT)
         self._register_write(actions_btn)
 
-        btn_mail = ttk.Button(bar, text="Zum Preis-Serienbrief", command=self._go_to_mail_tab)
-        btn_mail.grid(row=0, column=5, sticky="e")
+        right_box = ttk.Frame(bar)
+        right_box.grid(row=0, column=5, sticky="e")
+
+        self.mode_var = tk.StringVar(value="Vorgemerkt: 0")
+        ttk.Label(right_box, textvariable=self.mode_var, foreground="#334155").pack(side=tk.LEFT, padx=(0, 10))
+
+        btn_mail = ttk.Button(right_box, text="Zum Preis-Serienbrief", command=self._go_to_mail_tab)
+        btn_mail.pack(side=tk.LEFT)
 
         table_frame = ttk.LabelFrame(self, text="Kundenpreis-Übersicht", padding=6)
-        table_frame.grid(row=2, column=0, sticky="nsew")
+        table_frame.grid(row=1, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(1, weight=1)
 
@@ -186,7 +182,8 @@ class PreiseAnpassungenTab(ttk.Frame):
 
     def refresh_buffer_status(self) -> None:
         cnt = len(self.puffer.price_change_customers)
-        self.mode_var.set(f"Modus: {self.puffer.mode.capitalize()} ({self.puffer.mode}) · Vorgemerkt: {cnt}")
+        suffix = " (Preisänderung)" if self.puffer.mode == "price_change" and cnt > 0 else ""
+        self.mode_var.set(f"Vorgemerkt: {cnt}{suffix}")
         self._render_tree()
 
     def _reset_filters(self) -> None:
