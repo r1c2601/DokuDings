@@ -440,7 +440,7 @@ class DokuDingsApp(tk.Tk):
         else:
             hdr_txt = "Aktuelle Sperre: keine aktive Schreibsperre"
 
-        ttk.Label(frm, text=hdr_txt, font=("Segoe UI", 9.5, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(frm, text=hdr_txt, font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 8))
 
         tree = ttk.Treeview(
             frm,
@@ -825,7 +825,7 @@ class DokuDingsApp(tk.Tk):
         )
         self.btn_einzel_dialog.grid(row=0, column=1, sticky="w", padx=(10, 16))
 
-        ttk.Label(top, text="Betreff:", font=("Segoe UI", 9.5, "bold")).grid(row=0, column=2, sticky="e", padx=(0, 6))
+        ttk.Label(top, text="Betreff:", font=("Segoe UI", 10, "bold")).grid(row=0, column=2, sticky="e", padx=(0, 6))
         ttk.Entry(top, textvariable=self.v_betreff).grid(row=0, column=3, sticky="ew")
 
         self.lbl_einzel_summary = ttk.Label(
@@ -988,7 +988,7 @@ class DokuDingsApp(tk.Tk):
             text="Textbausteine (Klick = Einfügen · ✎ = Umbenennen · × = Löschen)",
             bg=PALETTE["bg_subtle"],
             fg=PALETTE["text"],
-            font=("Segoe UI", 8.5, "bold"),
+            font=("Segoe UI", 9, "bold"),
         ).pack(side=tk.LEFT)
         tk.Button(
             top_hdr,
