@@ -615,14 +615,17 @@ class CsvStudioDialog(tk.Toplevel):
         self.v_status.set(f"Spalten aktiv: {active_cnt} / {len(self.columns)} · Zeilen: {len(self.rows)}")
         return invalid
 
-
     def _force_preview_paint(self) -> None:
         if not self.winfo_exists():
             return
-        if self.columns and self.rows and not self.tree.get_children():
-            self._rebuild_tree()
+        if self.columns and self.rows:
+            if not self.tree.get_children():
+                self._rebuild_tree()
+            else:
+                first_item = self.tree.get_children()[0]
+                self.tree.see(first_item)
         try:
-            self.tree.update_idletasks()
+            self.update_idletasks()
             self.col_canvas.configure(scrollregion=self.col_canvas.bbox("all"))
         except tk.TclError:
             pass
@@ -638,9 +641,17 @@ class CsvStudioDialog(tk.Toplevel):
                 prefix = "" if flag else "[AUS] "
                 self.tree.heading(cid, text=f"{prefix}{hdr_name}")
                 self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
-            for row in self.rows[:500]:
+
+            first_iid: Optional[str] = None
+            for r_idx, row in enumerate(self.rows[:500]):
                 vals = tuple(row[i] if i < len(row) else "" for i in range(len(self.columns)))
-                self.tree.insert("", tk.END, values=vals)
+                iid = self.tree.insert("", tk.END, iid=f"row_{r_idx}", values=vals)
+                if first_iid is None:
+                    first_iid = iid
+
+            if first_iid is not None:
+                self.tree.see(first_iid)
+
             inserted = len(self.tree.get_children())
             if hasattr(self, "tbl_frame"):
                 self.tbl_frame.configure(text=f"Datenvorschau ({len(self.rows)} Zeilen, {inserted} Tree-Items)")
