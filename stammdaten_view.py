@@ -809,11 +809,9 @@ class StammdatenView(ttk.Frame):
         if self._detail_visible:
             self.paned.forget(self.detail_panel)
             self._detail_visible = False
-            pass
         else:
             self.paned.add(self.detail_panel, weight=1)
             self._detail_visible = True
-            pass
             self._refresh_detail_panel()
 
     def _load_price_history_badge(self, conn: sqlite3.Connection, kid: int) -> tuple[str, str, str]:
