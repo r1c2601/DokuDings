@@ -1228,7 +1228,8 @@ class StammdatenView(ttk.Frame):
             self.on_versand_puffer_changed()
 
     def _delete_selected(self) -> None:
-        if self.read_only or not self._has_db():
+        is_ro = bool(self._get_read_only()) if callable(self._get_read_only) else self.read_only
+        if is_ro or not self._has_db():
             return
         kid = self._selected_id()
         if kid is None:
