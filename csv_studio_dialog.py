@@ -13,6 +13,32 @@ from db_core import connect_sqlite, init_me_db, resolve_me_db_path
 from ui_theme import PALETTE
 
 
+NUMERIC_COLS = {
+    "id",
+    "klasse_code",
+    "sendung_aktiv",
+    "aktiv",
+    "sort_order",
+    "alter_preis",
+    "neuer_preis",
+    "differenz",
+    "steigerung_prozent",
+    "kostensteigerung_pct",
+    "basis_preis",
+    "mwst_pct",
+}
+DECIMAL_PREVIEW_COLS = {
+    "alter_preis",
+    "neuer_preis",
+    "differenz",
+    "steigerung_prozent",
+    "kostensteigerung_pct",
+    "basis_preis",
+    "mwst_pct",
+}
+COL_WIDTH = 152
+
+
 class CsvStudioDialog(tk.Toplevel):
     """Fullsize CSV Studio fuer Import & Export inkl. mitscrollender Spaltenleiste,
     Drag-and-Drop, Checkboxen pro Spalte, Spalten-Nach-Vorn-Sortierung, Schema-Vorlagen,
@@ -71,6 +97,8 @@ class CsvStudioDialog(tk.Toplevel):
         self.v_schema_name = tk.StringVar(value="")
         self.v_status = tk.StringVar(value="Bereit.")
         self.v_lock_info = tk.StringVar(value="")
+        self.v_schema_example = tk.StringVar(value="Spalte anklicken für DB-Beispiel.")
+        self._schema_visible: bool = (self.mode == "import")
 
         self._ensure_schema_store()
         self._reload_saved_schemas()
@@ -301,16 +329,23 @@ class CsvStudioDialog(tk.Toplevel):
         )
         self.btn_save_schema.pack(side=tk.LEFT, padx=(0, 8))
 
+        self.btn_toggle_schema = ttk.Button(
+            top,
+            text="DB-Spalten ◂" if self._schema_visible else "DB-Spalten ▸",
+            command=self._toggle_schema_panel,
+        )
+        self.btn_toggle_schema.pack(side=tk.LEFT, padx=(0, 8))
+
         self.btn_exec_top = ttk.Button(top, text=exec_label, style="Primary.TButton", command=exec_cmd)
         self.btn_exec_top.pack(side=tk.RIGHT, padx=(6, 0))
 
         self.lbl_lock = ttk.Label(top, textvariable=self.v_lock_info, font=("Segoe UI", 9, "bold"))
         self.lbl_lock.pack(side=tk.RIGHT, padx=(8, 0))
 
-        pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
-        pane.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 6))
+        self.pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        self.pane.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 6))
 
-        left = ttk.Frame(pane)
+        left = ttk.Frame(self.pane)
         left.columnconfigure(0, weight=1)
         left.rowconfigure(1, weight=1, minsize=240)
 
@@ -348,45 +383,76 @@ class CsvStudioDialog(tk.Toplevel):
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
 
-        pane.add(left, weight=4)
+        self.pane.add(left, weight=4)
 
-        schema_box = ttk.LabelFrame(pane, text=f"DB-Spalten ({self.table_name})", padding=6)
-        schema_box.columnconfigure(0, weight=1)
-        schema_box.rowconfigure(2, weight=1)
+        self.schema_box = ttk.LabelFrame(self.pane, text=f"DB-Spalten ({self.table_name})", padding=6)
+        self.schema_box.columnconfigure(0, weight=1)
+        self.schema_box.rowconfigure(2, weight=1)
 
         ttk.Label(
-            schema_box,
-            text="Doppelklick oder Button uebernimmt Spaltennamen in die aktive Spalte:",
+            self.schema_box,
+            text="Doppelklick übernimmt in aktive Spalte:",
             style="Muted.TLabel",
-            wraplength=290,
+            wraplength=190,
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
 
         if self.table_name == "kunden":
             ttk.Checkbutton(
-                schema_box,
-                text="Legacy-Alias „email“ einblenden (nutze „mail“)",
+                self.schema_box,
+                text="Legacy „email“ zeigen",
                 variable=self.v_show_legacy,
                 command=self._rebuild_schema_tree,
             ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 4))
 
-        self.schema_tree = ttk.Treeview(schema_box, columns=("col", "example"), show="headings", height=20)
+        self.schema_tree = ttk.Treeview(self.schema_box, columns=("col",), show="headings", height=18)
         self.schema_tree.heading("col", text="Spalte")
-        self.schema_tree.heading("example", text="Beispiel (DB)")
-        self.schema_tree.column("col", width=130, anchor=tk.W)
-        self.schema_tree.column("example", width=165, anchor=tk.W)
+        self.schema_tree.column("col", width=175, minwidth=120, anchor=tk.W, stretch=True)
         self.schema_tree.grid(row=2, column=0, sticky="nsew")
-        ssb = ttk.Scrollbar(schema_box, orient="vertical", command=self.schema_tree.yview)
+        ssb = ttk.Scrollbar(self.schema_box, orient="vertical", command=self.schema_tree.yview)
         self.schema_tree.configure(yscrollcommand=ssb.set)
         ssb.grid(row=2, column=1, sticky="ns")
 
         self._rebuild_schema_tree()
 
+        self.schema_tree.bind("<<TreeviewSelect>>", self._on_schema_select)
         self.schema_tree.bind("<Double-1>", lambda _e: self._apply_schema_col_to_focused())
-        ttk.Button(schema_box, text="In aktive Spalte uebernehmen", command=self._apply_schema_col_to_focused).grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0)
-        )
 
-        pane.add(schema_box, weight=1)
+        ex_box = tk.Frame(
+            self.schema_box,
+            bg=PALETTE["bg_subtle"],
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+            padx=6,
+            pady=5,
+        )
+        ex_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        tk.Label(
+            ex_box,
+            text="DB-Beispiel:",
+            bg=PALETTE["bg_subtle"],
+            fg=PALETTE["text_muted"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            ex_box,
+            textvariable=self.v_schema_example,
+            bg=PALETTE["bg_subtle"],
+            fg=PALETTE["text"],
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=180,
+        ).pack(fill=tk.X, pady=(2, 0))
+
+        ttk.Button(
+            self.schema_box,
+            text="In aktive Spalte übernehmen",
+            command=self._apply_schema_col_to_focused,
+        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+
+        if self._schema_visible:
+            self.pane.add(self.schema_box, weight=0)
 
         bottom = ttk.Frame(self, padding=(10, 6, 10, 10))
         bottom.grid(row=2, column=0, sticky="ew")
@@ -721,12 +787,34 @@ class CsvStudioDialog(tk.Toplevel):
             finally:
                 self._syncing_scroll = False
 
+    def _toggle_schema_panel(self) -> None:
+        if self._schema_visible:
+            try:
+                self.pane.forget(self.schema_box)
+            except tk.TclError:
+                pass
+            self._schema_visible = False
+            self.btn_toggle_schema.configure(text="DB-Spalten ▸")
+        else:
+            self.pane.add(self.schema_box, weight=0)
+            self._schema_visible = True
+            self.btn_toggle_schema.configure(text="DB-Spalten ◂")
+        self.update_idletasks()
+
+    def _on_schema_select(self, _event: Any = None) -> None:
+        sel = self.schema_tree.selection()
+        if not sel:
+            self.v_schema_example.set("Spalte anklicken für DB-Beispiel.")
+            return
+        cname = str(sel[0])
+        ex = self.schema_examples.get(cname, "(leer)")
+        self.v_schema_example.set(f"{cname}: {ex}")
+
     def _rebuild_schema_tree(self) -> None:
         self.schema_tree.delete(*self.schema_tree.get_children())
         for item in self._visible_schema_cols():
             cname = str(item["name"])
-            ex = self.schema_examples.get(cname, "-")
-            self.schema_tree.insert("", tk.END, iid=cname, values=(cname, f"({ex})"))
+            self.schema_tree.insert("", tk.END, iid=cname, values=(cname,))
 
     def _set_all_col_checks(self, enabled: bool) -> None:
         for var in self.header_enabled_vars:
@@ -856,10 +944,13 @@ class CsvStudioDialog(tk.Toplevel):
                 bg=PALETTE["bg_subtle"],
                 highlightbackground=PALETTE["border"],
                 highlightthickness=1,
+                width=COL_WIDTH - 4,
+                height=86,
                 padx=6,
                 pady=4,
             )
-            card.grid(row=0, column=idx, padx=(0, 6), sticky="ns")
+            card.pack_propagate(False)
+            card.grid(row=0, column=idx, padx=(0, 4), sticky="ns")
             self.card_frames.append(card)
 
             top_row = tk.Frame(card, bg=PALETTE["bg_subtle"])
@@ -1007,21 +1098,40 @@ class CsvStudioDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
+    @staticmethod
+    def _format_preview_cell(col_name: str, raw_val: str) -> str:
+        s = (raw_val or "").strip()
+        if not s:
+            return ""
+        if col_name.lower() in DECIMAL_PREVIEW_COLS:
+            try:
+                num = float(s.replace(",", "."))
+                return f"{num:.2f}"
+            except ValueError:
+                return s
+        return s
+
     def _rebuild_tree(self) -> None:
         try:
             self.tree.delete(*self.tree.get_children())
             col_ids = [f"col_{i}" for i in range(len(self.columns))]
             self.tree.configure(columns=col_ids, displaycolumns=col_ids, height=18)
+            col_names_lower: list[str] = []
             for idx, cid in enumerate(col_ids):
                 hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
+                col_names_lower.append(hdr_name.lower())
                 flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
                 prefix = "" if flag else "[AUS] "
-                self.tree.heading(cid, text=f"{prefix}{hdr_name}")
-                self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
+                anchor = tk.E if hdr_name.lower() in NUMERIC_COLS else tk.W
+                self.tree.heading(cid, text=f"{prefix}{hdr_name}", anchor=anchor)
+                self.tree.column(cid, width=COL_WIDTH, minwidth=90, anchor=anchor, stretch=False)
 
             first_iid: Optional[str] = None
             for r_idx, row in enumerate(self.rows[:500]):
-                vals = tuple(row[i] if i < len(row) else "" for i in range(len(self.columns)))
+                vals = tuple(
+                    self._format_preview_cell(col_names_lower[i], row[i] if i < len(row) else "")
+                    for i in range(len(self.columns))
+                )
                 iid = self.tree.insert("", tk.END, iid=f"row_{r_idx}", values=vals)
                 if first_iid is None:
                     first_iid = iid
