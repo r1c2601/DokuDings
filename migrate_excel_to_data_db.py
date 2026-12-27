@@ -27,6 +27,17 @@ def _parse_float(value: object) -> Optional[float]:
         return None
 
 
+def _parse_klasse_code(value: object, default: int = 1) -> int:
+    s = str(value or "").strip().replace(",", ".")
+    if not s:
+        return default
+    try:
+        parsed = int(float(s))
+        return parsed if parsed in (1, 2, 3, 4, 5) else default
+    except ValueError:
+        return default
+
+
 def _compute_prices(
     alt: Optional[float],
     pct_in: Optional[float],
@@ -77,7 +88,7 @@ def migrate_excel_files(excel_paths: list[Path], target_db: Path) -> int:
                         pick_value(rec, "NeuerPreis", "Neuer Preis", "bm_neuerPreis")
                     )
                     pct, neu, diff = _compute_prices(alt, pct_in, neu_in)
-                    klasse = pick_value(rec, "Klasse", "klasse_code", "Kategorie") or "1"
+                    klasse = _parse_klasse_code(pick_value(rec, "Klasse", "klasse_code", "Kategorie"), 1)
 
                     conn.execute(
                         """
@@ -92,7 +103,7 @@ def migrate_excel_files(excel_paths: list[Path], target_db: Path) -> int:
                             plz=COALESCE(NULLIF(excluded.plz, ''), kunden.plz),
                             ort=COALESCE(NULLIF(excluded.ort, ''), kunden.ort),
                             region=COALESCE(NULLIF(excluded.region, ''), kunden.region),
-                            klasse_code=COALESCE(NULLIF(excluded.klasse_code, ''), kunden.klasse_code),
+                            klasse_code=COALESCE(excluded.klasse_code, kunden.klasse_code),
                             kategorie=COALESCE(NULLIF(excluded.kategorie, ''), kunden.kategorie),
                             alter_preis=COALESCE(excluded.alter_preis, kunden.alter_preis),
                             steigerung_prozent=COALESCE(excluded.steigerung_prozent, kunden.steigerung_prozent),
