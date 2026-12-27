@@ -631,7 +631,7 @@ class CsvStudioDialog(tk.Toplevel):
         try:
             self.tree.delete(*self.tree.get_children())
             col_ids = [f"col_{i}" for i in range(len(self.columns))]
-            self.tree.configure(columns=col_ids, displaycolumns=col_ids)
+            self.tree.configure(columns=col_ids, displaycolumns=col_ids, height=18)
             for idx, cid in enumerate(col_ids):
                 hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
                 flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
