@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import tempfile
 from pathlib import Path
 
 from db_core import detect_repair_reasons, ensure_runtime_dirs, get_log_path, load_bootstrap, needs_first_run
@@ -14,7 +15,12 @@ def write_boot_log(message: str) -> None:
         with target.open("a", encoding="utf-8") as f:
             f.write(f"[{ts}] {message}\n")
     except OSError:
-        pass
+        try:
+            fallback = Path(tempfile.gettempdir()) / "dokudings_boot.log"
+            with fallback.open("a", encoding="utf-8") as f:
+                f.write(message + "\n")
+        except OSError:
+            pass
 
 
 def should_run_setup_wizard() -> tuple[bool, list[str]]:

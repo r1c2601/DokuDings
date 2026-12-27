@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -24,6 +25,48 @@ def add_footer(parent: tk.Widget) -> ttk.Frame:
     ttk.Separator(bar, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(0, 4))
     ttk.Label(bar, text=FOOTER_TEXT, foreground="#555555").pack(side=tk.RIGHT)
     return bar
+
+
+def ask_unlock_data_db_pin(parent: tk.Misc, action_label: str = "Schreibmodus entsperren") -> bool:
+    """Fragt die Tages-PIN (TTMMJJ) zur Bestätigung für Schreibzugriff auf data.db ab."""
+    expected_pin = datetime.datetime.now().strftime("%d%m%y")
+    dlg = tk.Toplevel(parent)
+    dlg.title(f"{APP_NAME} – Admin-Guard (TTMMJJ)")
+    dlg.transient(parent)
+    dlg.resizable(False, False)
+
+    frm = ttk.Frame(dlg, padding=14)
+    frm.pack(fill=tk.BOTH, expand=True)
+    ttk.Label(
+        frm,
+        text=f"Aktion: {action_label}\nBitte Tages-PIN (TTMMJJ) eingeben:",
+        justify=tk.LEFT,
+    ).pack(anchor=tk.W, pady=(0, 6))
+
+    v_pin = tk.StringVar()
+    ent = ttk.Entry(frm, textvariable=v_pin, show="*", width=18)
+    ent.pack(anchor=tk.W, pady=(0, 10))
+    ent.focus_set()
+
+    approved = {"ok": False}
+
+    def check_pin(_e=None) -> None:
+        if v_pin.get().strip() == expected_pin:
+            approved["ok"] = True
+            dlg.destroy()
+        else:
+            messagebox.showerror("Falscher PIN", "Die TTMMJJ-PIN stimmt nicht.", parent=dlg)
+
+    btns = ttk.Frame(frm)
+    btns.pack(fill=tk.X)
+    ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT)
+    ttk.Button(btns, text="Bestätigen", command=check_pin).pack(side=tk.RIGHT, padx=(0, 6))
+
+    ent.bind("<Return>", check_pin)
+    dlg.bind("<Escape>", lambda _e: dlg.destroy())
+    dlg.grab_set()
+    dlg.wait_window()
+    return bool(approved["ok"])
 
 
 def confirm_unsaved_changes(parent: tk.Misc, action_label: str = "Fortfahren") -> str:
