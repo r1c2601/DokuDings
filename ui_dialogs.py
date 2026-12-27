@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -217,3 +218,60 @@ def run_first_start_wizard(parent: tk.Misc) -> bool:
     dlg.protocol("WM_DELETE_WINDOW", on_cancel)
     dlg.wait_window()
     return bool(result["ok"])
+
+
+def ask_unlock_data_db_pin(
+    parent: tk.Misc,
+    action_label: str = "data.db Schreibmodus entsperren",
+) -> bool:
+    """Fragt die Tages-PIN (TTMMJJ) zum Entsperren der data.db ab."""
+    expected_pin = datetime.now().strftime("%d%m%y")
+
+    dlg = tk.Toplevel(parent)
+    dlg.title(f"{APP_NAME} – PIN erforderlich")
+    dlg.transient(parent)
+    dlg.grab_set()
+    dlg.resizable(False, False)
+
+    frame = ttk.Frame(dlg, padding=16)
+    frame.pack(fill=tk.BOTH, expand=True)
+
+    ttk.Label(
+        frame,
+        text=f"{action_label}\nBitte Tages-PIN (TTMMJJ) eingeben:",
+        justify=tk.LEFT,
+    ).pack(anchor=tk.W, pady=(0, 8))
+
+    v_pin = tk.StringVar()
+    entry = ttk.Entry(frame, textvariable=v_pin, show="*", width=18)
+    entry.pack(anchor=tk.W, pady=(0, 12))
+    entry.focus_set()
+
+    approved = {"ok": False}
+
+    def check_pin(_event: tk.Event | None = None) -> None:
+        if v_pin.get().strip() == expected_pin:
+            approved["ok"] = True
+            dlg.destroy()
+        else:
+            messagebox.showerror(
+                "Ungültige PIN",
+                "Die eingegebene Tages-PIN (TTMMJJ) stimmt nicht.",
+                parent=dlg,
+            )
+            entry.select_range(0, tk.END)
+            entry.focus_set()
+
+    def cancel() -> None:
+        approved["ok"] = False
+        dlg.destroy()
+
+    btns = ttk.Frame(frame)
+    btns.pack(fill=tk.X)
+    ttk.Button(btns, text="Abbrechen", command=cancel).pack(side=tk.RIGHT, padx=(6, 0))
+    ttk.Button(btns, text="Entsperren", command=check_pin).pack(side=tk.RIGHT)
+
+    entry.bind("<Return>", check_pin)
+    dlg.protocol("WM_DELETE_WINDOW", cancel)
+    dlg.wait_window()
+    return bool(approved["ok"])
