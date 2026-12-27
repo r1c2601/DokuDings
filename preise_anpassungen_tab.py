@@ -552,10 +552,12 @@ class PreiseAnpassungenTab(ttk.Frame):
             self._render_tree()
             return
 
-        conn = self._connect(read_only=False)
+        is_ro = bool(self.get_read_only()) if callable(self.get_read_only) else False
+        conn = self._connect(read_only=is_ro)
         try:
-            with conn:
-                ensure_price_schema(conn)
+            if not is_ro:
+                with conn:
+                    ensure_price_schema(conn)
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
             steig_expr = "COALESCE(steigerung_prozent, 0)" if "steigerung_prozent" in cols else "0"
             alt_expr = "COALESCE(alter_preis, 0)" if "alter_preis" in cols else "0"
@@ -822,6 +824,8 @@ class PreiseAnpassungenTab(ttk.Frame):
                 target_year=target_year,
                 on_completed=self._after_recalc,
                 on_positions_for_doc=self._stage_positions_from_dialog,
+                get_read_only=self.get_read_only,
+                on_unlock_request=self.on_unlock_request,
             )
             if subview in ("products", "catalog"):
                 for attr in ("_open_products_dialog", "_open_catalog_dialog"):
