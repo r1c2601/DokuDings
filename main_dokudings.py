@@ -3598,7 +3598,7 @@ class DokuDingsApp(tk.Tk):
             if choice == "cancel":
                 return
             if choice == "save":
-                self._save_settings_from_ui()
+                        self._save_settings_from_ui()
 
         path_str = filedialog.asksaveasfilename(
             parent=self,
