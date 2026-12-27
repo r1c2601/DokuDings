@@ -253,8 +253,8 @@ class CsvStudioDialog(tk.Toplevel):
 
         self.tree = ttk.Treeview(tbl_frame, show="headings", selectmode="browse")
         self.tree.grid(row=0, column=0, sticky="nsew")
-        ysb = FlatScrollbar(tbl_frame, orient="vertical", command=self.tree.yview)
-        xsb = FlatScrollbar(tbl_frame, orient="horizontal", command=self._on_shared_xview)
+        ysb = FlatScrollbar(tbl_frame, orient="vertical", command=self.tree.yview, auto_hide=False)
+        xsb = FlatScrollbar(tbl_frame, orient="horizontal", command=self._on_shared_xview, auto_hide=False)
         self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=self._on_tree_xscroll)
         self.col_canvas.configure(xscrollcommand=self._on_canvas_xscroll)
         ysb.grid(row=0, column=1, sticky="ns")
@@ -420,7 +420,7 @@ class CsvStudioDialog(tk.Toplevel):
         finally:
             conn.close()
         self._rebuild_column_studio_and_tree()
-        self.after_idle(self._rebuild_tree)
+        self.update_idletasks()
         self.v_status.set(f"{len(self.rows)} Datensaetze aus {self.table_name} geladen (Spalten: {len(self.columns)}).")
 
     def _browse_import_file(self) -> None:
@@ -454,7 +454,7 @@ class CsvStudioDialog(tk.Toplevel):
         self.columns = cols
         self.rows = [["" if rec.get(c) is None else str(rec.get(c)) for c in cols] for rec in records]
         self._rebuild_column_studio_and_tree()
-        self.after_idle(self._rebuild_tree)
+        self.update_idletasks()
         self.v_status.set(f"{len(self.rows)} Datensaetze uebernommen (Spalten: {len(self.columns)}).")
 
     def _rebuild_column_studio_and_tree(self) -> None:
@@ -638,6 +638,7 @@ class CsvStudioDialog(tk.Toplevel):
         self.tree.delete(*self.tree.get_children())
         col_ids = [f"col_{i}" for i in range(len(self.columns))]
         self.tree["columns"] = col_ids
+        self.tree["displaycolumns"] = col_ids
         for idx, cid in enumerate(col_ids):
             hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
             flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
