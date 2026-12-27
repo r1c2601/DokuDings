@@ -79,7 +79,12 @@ class CsvStudioDialog(tk.Toplevel):
         else:
             self.after(60, self._browse_import_file)
 
-        self.grab_set()
+        self.update_idletasks()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.after(80, self._force_preview_paint)
 
     def _connect(self, read_only: bool = True) -> sqlite3.Connection:
         return connect_sqlite(self.db_path, read_only=read_only)
@@ -610,12 +615,23 @@ class CsvStudioDialog(tk.Toplevel):
         self.v_status.set(f"Spalten aktiv: {active_cnt} / {len(self.columns)} · Zeilen: {len(self.rows)}")
         return invalid
 
+
+    def _force_preview_paint(self) -> None:
+        if not self.winfo_exists():
+            return
+        if self.columns and self.rows and not self.tree.get_children():
+            self._rebuild_tree()
+        try:
+            self.tree.update_idletasks()
+            self.col_canvas.configure(scrollregion=self.col_canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
     def _rebuild_tree(self) -> None:
         try:
             self.tree.delete(*self.tree.get_children())
             col_ids = [f"col_{i}" for i in range(len(self.columns))]
-            self.tree["columns"] = col_ids
-            self.tree["displaycolumns"] = col_ids
+            self.tree.configure(columns=col_ids, displaycolumns=col_ids)
             for idx, cid in enumerate(col_ids):
                 hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
                 flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
