@@ -8,6 +8,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Optional
 
+from csv_studio_dialog import CsvStudioDialog
 from db_core import connect_sqlite
 from price_calc_engine import (
     CALC_EUR_QUANT,
@@ -557,6 +558,7 @@ class StammdatenView(ttk.Frame):
         on_groups_changed: Optional[Callable[[], None]] = None,
         get_versand_puffer: Optional[Callable[[], Any]] = None,
         on_versand_puffer_changed: Optional[Callable[[], None]] = None,
+        on_unlock_request: Optional[Callable[[tk.Misc], bool]] = None,
         **kwargs,
     ) -> None:
         super().__init__(parent, padding=6)
@@ -569,6 +571,7 @@ class StammdatenView(ttk.Frame):
         self.on_groups_changed = on_groups_changed
         self._get_versand_puffer = get_versand_puffer
         self.on_versand_puffer_changed = on_versand_puffer_changed
+        self.on_unlock_request = on_unlock_request
         self.read_only = bool(get_read_only()) if callable(get_read_only) else False
 
         self.all_rows: list[dict[str, str]] = []
@@ -660,17 +663,10 @@ class StammdatenView(ttk.Frame):
         btn_del.pack(side=tk.LEFT, padx=(0, 8))
         self._register_write(btn_del)
 
-        data_btn = ttk.Menubutton(toolbar, text="Daten")
-        data_menu = tk.Menu(data_btn, tearoff=False)
-        data_menu.add_command(label="Neu laden", command=self.reload)
-        data_menu.add_command(label="Gruppen verwalten…", command=self._open_groups_dialog)
-        data_menu.add_separator()
-        data_menu.add_command(label="CSV exportieren…", command=self._export_csv)
-        data_btn["menu"] = data_menu
-        data_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.btn_toggle_detail = ttk.Button(toolbar, text="Details ausblenden", command=self._toggle_detail_panel)
-        self.btn_toggle_detail.pack(side=tk.LEFT, padx=(0, 6))
+        actions_btn = ttk.Menubutton(toolbar, text="Aktionen")
+        self.actions_menu = tk.Menu(actions_btn, tearoff=False, postcommand=self._rebuild_actions_menu)
+        actions_btn["menu"] = self.actions_menu
+        actions_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_reset_filters = ttk.Button(toolbar, text="Filter zurücksetzen")
         self.btn_reset_filters.pack(side=tk.RIGHT)
@@ -813,11 +809,11 @@ class StammdatenView(ttk.Frame):
         if self._detail_visible:
             self.paned.forget(self.detail_panel)
             self._detail_visible = False
-            self.btn_toggle_detail.configure(text="Details einblenden")
+            pass
         else:
             self.paned.add(self.detail_panel, weight=1)
             self._detail_visible = True
-            self.btn_toggle_detail.configure(text="Details ausblenden")
+            pass
             self._refresh_detail_panel()
 
     def _load_price_history_badge(self, conn: sqlite3.Connection, kid: int) -> tuple[str, str, str]:
@@ -1165,6 +1161,42 @@ class StammdatenView(ttk.Frame):
         ttk.Button(edit, text="Löschen", style="Danger.TButton", command=del_group).pack(side=tk.RIGHT, padx=(0, 4))
         ttk.Button(edit, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
         dlg.grab_set()
+
+    def _rebuild_actions_menu(self) -> None:
+        m = self.actions_menu
+        m.delete(0, tk.END)
+        detail_lbl = "Details ausblenden" if self._detail_visible else "Details einblenden"
+        m.add_command(label=detail_lbl, command=self._toggle_detail_panel)
+        m.add_command(label="Neu laden", command=self.reload)
+        m.add_command(label="Gruppen verwalten…", command=self._open_groups_dialog)
+        m.add_separator()
+        m.add_command(label="CSV Studio (Import)…", command=lambda: self._open_csv_studio("import"))
+        m.add_command(label="CSV Studio (Export)…", command=lambda: self._open_csv_studio("export"))
+        m.add_separator()
+        is_ro = bool(self._get_read_only()) if callable(self._get_read_only) else self.read_only
+        lock_lbl = "DaBa entsperren… (PIN TTMMJJ)" if is_ro else "DaBa sperren"
+        m.add_command(label=lock_lbl, command=self._request_unlock_toggle)
+
+    def _request_unlock_toggle(self) -> None:
+        if callable(self.on_unlock_request):
+            if self.on_unlock_request(self.winfo_toplevel()):
+                self.reload()
+        else:
+            messagebox.showinfo("Hinweis", "Entsperren ist im Hauptfenster verfügbar.", parent=self.winfo_toplevel())
+
+    def _open_csv_studio(self, mode: str) -> None:
+        if not self._has_db():
+            messagebox.showinfo("Hinweis", "Keine data.db verbunden.", parent=self.winfo_toplevel())
+            return
+        CsvStudioDialog(
+            parent=self.winfo_toplevel(),
+            db_path=self.db_path,
+            table_name="kunden",
+            mode=mode,
+            get_read_only=lambda: bool(self._get_read_only()) if callable(self._get_read_only) else self.read_only,
+            on_unlock_request=self.on_unlock_request,
+            on_completed=lambda _m, _n: (self.reload(), self.on_data_changed() if callable(self.on_data_changed) else None),
+        )
 
     def _new_contact(self) -> None:
         if self.read_only or not self._has_db():

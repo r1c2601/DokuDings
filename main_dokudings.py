@@ -91,6 +91,7 @@ from preise_anpassungen_tab import PreiseAnpassungenTab, VersandPuffer
 from stammdaten_view import StammdatenView
 from ui_dialogs import (
     add_footer,
+    ask_unlock_data_db_pin,
     confirm_disconnect_db,
     confirm_unsaved_changes,
     run_first_start_wizard,
@@ -674,7 +675,6 @@ class DokuDingsApp(tk.Tk):
             foreground=PALETTE["accent"],
             font=("Segoe UI", 10, "bold"),
         ).pack(side=tk.LEFT)
-        ttk.Button(stamm_top, text="Neu laden", command=self._reload_stamm_view).pack(side=tk.RIGHT)
 
         self.stamm_view = StammdatenView(
             self.tab_stamm,
@@ -684,6 +684,7 @@ class DokuDingsApp(tk.Tk):
             on_groups_changed=self._on_groups_changed_from_stamm,
             get_versand_puffer=lambda: self.versand_puffer,
             on_versand_puffer_changed=self._on_versand_puffer_changed,
+            on_unlock_request=self.toggle_data_db_write_mode,
         )
         self.stamm_view.pack(fill=tk.BOTH, expand=True)
 
@@ -694,6 +695,7 @@ class DokuDingsApp(tk.Tk):
             puffer=self.versand_puffer,
             on_after_recalc=self._on_after_precalc_tab,
             on_open_mail_tab=self._open_serie_for_mode,
+            on_unlock_request=self.toggle_data_db_write_mode,
         )
         self.preise_tab.pack(fill=tk.BOTH, expand=True)
 
@@ -2702,12 +2704,12 @@ class DokuDingsApp(tk.Tk):
         ttk.Button(db_box, text="data.db wählen…", command=self._choose_data_db).grid(row=0, column=2)
 
         self.readonly_var = tk.BooleanVar(value=self.data_db_readonly)
-        ttk.Checkbutton(
-            db_box,
-            text="Nur lesend öffnen (Abteilungs-Share – Entsperrung gilt nur für diese Sitzung)",
-            variable=self.readonly_var,
-            command=self._on_readonly_toggle,
-        ).grid(row=1, column=1, sticky="w", pady=(6, 0))
+        ro_row = ttk.Frame(db_box)
+        ro_row.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        self.v_db_mode_label = tk.StringVar(value="Modus: 🔒 Nur lesend (Sitzungs-Entsperrung per PIN TTMMJJ)")
+        ttk.Label(ro_row, textvariable=self.v_db_mode_label, style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_toggle_db_lock = ttk.Button(ro_row, text="DaBa entsperren…", command=lambda: self.toggle_data_db_write_mode(self))
+        self.btn_toggle_db_lock.pack(side=tk.LEFT)
 
         self.local_link_var = tk.BooleanVar(value=False)
         self.local_link_chk = ttk.Checkbutton(
@@ -3598,8 +3600,8 @@ class DokuDingsApp(tk.Tk):
             if choice == "cancel":
                 return
             if choice == "save":
-                        self._save_settings_from_ui()
-
+                self._save_settings_from_ui()
+                
         path_str = filedialog.asksaveasfilename(
             parent=self,
             title="me.db auswählen oder neu anlegen",
@@ -3629,6 +3631,55 @@ class DokuDingsApp(tk.Tk):
         self.dirty = False
         self.status_var_set(f"me.db gewechselt zu {chosen.name} | {APP_VERSION}")
         write_log("INFO", f"me.db gewechselt zu {chosen}")
+
+    def toggle_data_db_write_mode(self, parent_window: tk.Misc | None = None) -> bool:
+        """Schaltet den Schreibmodus für data.db per Tages-PIN (TTMMJJ) + Lease-Lock um."""
+        parent = parent_window or self
+        if not self.data_db_path or not self.data_db_path.exists():
+            messagebox.showwarning("Keine data.db", "Bitte zuerst eine data.db auswählen.", parent=parent)
+            return False
+
+        if self.data_db_readonly:
+            if not ask_unlock_data_db_pin(parent, action_label="data.db Schreibmodus entsperren"):
+                return False
+            if not self._acquire_data_db_lock():
+                return False
+            try:
+                init_data_db(self.data_db_path)
+            except Exception as exc:
+                write_log("ERROR", f"init_data_db beim Entsperren fehlgeschlagen: {exc}")
+                messagebox.showerror("Schreibzugriff fehlgeschlagen", str(exc), parent=parent)
+                self._release_data_db_lock()
+                return False
+            self.data_db_readonly = False
+            self.readonly_var.set(False)
+            self.status_var_set("data.db für diese Sitzung entsperrt (Lease aktiv).")
+        else:
+            self._release_data_db_lock()
+            self.data_db_readonly = True
+            self.readonly_var.set(True)
+            boot = load_bootstrap()
+            boot["data_db_readonly"] = True
+            save_bootstrap(boot)
+            self.status_var_set("data.db wieder auf Nur lesend gesperrt.")
+
+        self._sync_lock_ui()
+        self._reload_stamm_view()
+        if hasattr(self, "preise_tab"):
+            self.preise_tab.set_read_only(self.data_db_readonly)
+            self.preise_tab.refresh_buffer_status()
+        return True
+
+    def _sync_lock_ui(self) -> None:
+        if hasattr(self, "v_db_mode_label"):
+            if self.data_db_readonly:
+                self.v_db_mode_label.set("Modus: 🔒 Nur lesend (Entsperrung per PIN TTMMJJ)")
+            else:
+                self.v_db_mode_label.set("Modus: 🔓 Schreibmodus aktiv (nur diese Sitzung)")
+        if hasattr(self, "btn_toggle_db_lock"):
+            self.btn_toggle_db_lock.configure(
+                text="DaBa entsperren…" if self.data_db_readonly else "DaBa sperren"
+            )
 
     def _on_readonly_toggle(self) -> None:
         locked = bool(self.readonly_var.get())
@@ -3713,6 +3764,7 @@ class DokuDingsApp(tk.Tk):
         self.v_num_anhang.set(cfg.get("num_anhang", "0") == "1")
         self.v_center_anhang.set(cfg.get("center_anhang", "0") == "1")
         self.readonly_var.set(self.data_db_readonly)
+        self._sync_lock_ui()
 
         self.v_sign_enabled.set(cfg.get("unterschrift_aktiv", "1") == "1")
         rel_sign = cfg.get("unterschrift_relpath", "")

@@ -13,6 +13,7 @@ from tkinter import messagebox, ttk
 from types import SimpleNamespace
 from typing import Callable, Optional
 
+from csv_studio_dialog import CsvStudioDialog
 from db_core import connect_sqlite
 from price_calc_engine import (
     CALC_EUR_QUANT,
@@ -389,6 +390,8 @@ class PriceRecalcDialog(tk.Toplevel):
         target_year: Optional[str] = None,
         on_completed: Optional[Callable[[], None]] = None,
         on_positions_for_doc: Optional[Callable[[int, list[CustomerPriceItem]], None]] = None,
+        get_read_only: Optional[Callable[[], bool]] = None,
+        on_unlock_request: Optional[Callable[[tk.Misc], bool]] = None,
     ) -> None:
         super().__init__(parent)
         self.db_path = Path(db_path)
@@ -396,6 +399,8 @@ class PriceRecalcDialog(tk.Toplevel):
         self._init_target_year = (target_year or "").strip()
         self.on_completed = on_completed
         self.on_positions_for_doc = on_positions_for_doc
+        self.get_read_only = get_read_only
+        self.on_unlock_request = on_unlock_request
 
         self.title("Neuberechnung Preise !!!Achtung!!!")
         self.transient(parent)
@@ -640,6 +645,8 @@ class PriceRecalcDialog(tk.Toplevel):
         opts_btn = ttk.Menubutton(row1, text="Optionen")
         opts_menu = tk.Menu(opts_btn, tearoff=False)
         opts_menu.add_command(label="Produkt-DB / Katalog…", command=self._open_products_dialog)
+        opts_menu.add_command(label="CSV Studio (Katalog Import)…", command=lambda: self._open_catalog_studio("import"))
+        opts_menu.add_command(label="CSV Studio (Katalog Export)…", command=lambda: self._open_catalog_studio("export"))
         opts_menu.add_command(label="Rabatt- & Skontogruppen…", command=self._open_discount_groups_dialog)
         opts_menu.add_command(label="MwSt.-Sätze verwalten…", command=self._open_vat_rates_dialog)
         opts_menu.add_command(label="Qualitäts-Kompass…", command=self._open_compass_dialog)
@@ -651,6 +658,8 @@ class PriceRecalcDialog(tk.Toplevel):
         opts_menu.add_separator()
         opts_menu.add_command(label="Markierte: Weiterreichen Ja", command=lambda: self._bulk_set_pass(True))
         opts_menu.add_command(label="Markierte: Weiterreichen Nein", command=lambda: self._bulk_set_pass(False))
+        opts_menu.add_separator()
+        opts_menu.add_command(label="DaBa entsperren… (PIN TTMMJJ)", command=self._request_unlock_from_dialog)
         opts_btn["menu"] = opts_menu
         opts_btn.pack(side=tk.LEFT)
 
@@ -1438,6 +1447,22 @@ class PriceRecalcDialog(tk.Toplevel):
             menu.add_cascade(label="Stufe setzen", menu=tier_menu)
 
         menu.tk_popup(event.x_root, event.y_root)
+
+    def _request_unlock_from_dialog(self) -> None:
+        if callable(self.on_unlock_request):
+            if self.on_unlock_request(self):
+                self._refresh_from_db(keep_checks=True)
+
+    def _open_catalog_studio(self, mode: str) -> None:
+        CsvStudioDialog(
+            parent=self,
+            db_path=self.db_path,
+            table_name="katalog",
+            mode=mode,
+            get_read_only=self.get_read_only or (lambda: False),
+            on_unlock_request=self.on_unlock_request,
+            on_completed=lambda _m, _n: self._refresh_from_db(keep_checks=True),
+        )
 
     def _open_products_dialog(self) -> None:
         self._open_catalog_dialog()

@@ -10,6 +10,7 @@ from tkinter import messagebox, ttk
 from typing import Callable, Optional
 
 from brief_engine import write_log
+from csv_studio_dialog import CsvStudioDialog
 from db_core import connect_sqlite
 from price_calc_engine import CustomerPriceItem, ensure_price_schema, load_customer_discount_groups
 from price_recalc_dialog import PriceRecalcDialog
@@ -237,6 +238,7 @@ class PreiseAnpassungenTab(ttk.Frame):
         puffer: Optional[VersandPuffer] = None,
         on_after_recalc: Optional[Callable[[], None]] = None,
         on_open_mail_tab: Optional[Callable[[str], None]] = None,
+        on_unlock_request: Optional[Callable[[tk.Misc], bool]] = None,
     ) -> None:
         super().__init__(parent, padding=8)
         self.get_db_path = get_db_path
@@ -244,6 +246,7 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.puffer = puffer if puffer is not None else VersandPuffer()
         self.on_after_recalc = on_after_recalc
         self.on_open_mail_tab = on_open_mail_tab
+        self.on_unlock_request = on_unlock_request
 
         self._rows: list[dict[str, object]] = []
         self._write_widgets: list[tk.Widget] = []
@@ -307,19 +310,9 @@ class PreiseAnpassungenTab(ttk.Frame):
         self._register_write(btn_recalc)
 
         actions_btn = ttk.Menubutton(left_btns, text="Aktionen", style="Compact.TMenubutton")
-        actions_menu = tk.Menu(actions_btn, tearoff=False)
-        actions_menu.add_command(label="Geänderte vormerken", command=self._stage_changed)
-        actions_menu.add_command(label="Markierte vormerken", command=self._stage_selected)
-        actions_menu.add_command(label="Auswahl leeren", command=self._clear_buffer)
-        actions_menu.add_separator()
-        actions_menu.add_command(label="Produkt-DB…", command=lambda: self._open_recalc("products"))
-        actions_menu.add_command(label="Rabatt- & Skontogruppen…", command=lambda: self._open_recalc("discounts"))
-        actions_menu.add_command(label="MwSt.-Sätze verwalten…", command=lambda: self._open_recalc("vat"))
-        actions_menu.add_separator()
-        actions_menu.add_command(label="Neu laden", command=self.reload_data)
-        actions_btn["menu"] = actions_menu
+        self.actions_menu = tk.Menu(actions_btn, tearoff=False, postcommand=self._rebuild_actions_menu)
+        actions_btn["menu"] = self.actions_menu
         actions_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self._register_write(actions_btn)
 
         btn_prod_db = ttk.Button(
             left_btns,
@@ -677,6 +670,46 @@ class PreiseAnpassungenTab(ttk.Frame):
         elif candidates:
             self.tree.selection_set(str(candidates[0][0]["id"]))
         self._refresh_detail_panel()
+
+    def _rebuild_actions_menu(self) -> None:
+        m = self.actions_menu
+        m.delete(0, tk.END)
+        ro = bool(self.get_read_only())
+        st = tk.DISABLED if ro else tk.NORMAL
+        m.add_command(label="Geänderte vormerken", command=self._stage_changed, state=st)
+        m.add_command(label="Markierte vormerken", command=self._stage_selected, state=st)
+        m.add_command(label="Auswahl leeren", command=self._clear_buffer, state=st)
+        m.add_separator()
+        m.add_command(label="Produkt-DB…", command=lambda: self._open_recalc("products"), state=st)
+        m.add_command(label="Rabatt- & Skontogruppen…", command=lambda: self._open_recalc("discounts"), state=st)
+        m.add_command(label="MwSt.-Sätze verwalten…", command=lambda: self._open_recalc("vat"), state=st)
+        m.add_separator()
+        m.add_command(label="CSV Studio (Katalog Import)…", command=lambda: self._open_catalog_studio("import"), state=st)
+        m.add_command(label="CSV Studio (Katalog Export)…", command=lambda: self._open_catalog_studio("export"))
+        m.add_command(label="Neu laden", command=self.reload_data)
+        m.add_separator()
+        lock_lbl = "DaBa entsperren… (PIN TTMMJJ)" if ro else "DaBa sperren"
+        m.add_command(label=lock_lbl, command=self._request_unlock_toggle)
+
+    def _request_unlock_toggle(self) -> None:
+        if callable(self.on_unlock_request):
+            if self.on_unlock_request(self.winfo_toplevel()):
+                self.reload_data()
+
+    def _open_catalog_studio(self, mode: str) -> None:
+        db_path = self.get_db_path()
+        if not db_path or not Path(db_path).exists():
+            messagebox.showinfo("Hinweis", "Keine data.db verbunden.", parent=self.winfo_toplevel())
+            return
+        CsvStudioDialog(
+            parent=self.winfo_toplevel(),
+            db_path=Path(db_path),
+            table_name="katalog",
+            mode=mode,
+            get_read_only=self.get_read_only,
+            on_unlock_request=self.on_unlock_request,
+            on_completed=lambda _m, _n: self._after_recalc(),
+        )
 
     def _stage_changed(self) -> None:
         if self.get_read_only():
