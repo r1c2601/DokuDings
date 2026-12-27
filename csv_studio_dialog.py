@@ -8,7 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Optional
 
 from db_core import connect_sqlite
-from ui_theme import FlatScrollbar, PALETTE
+from ui_theme import PALETTE
 
 
 class CsvStudioDialog(tk.Toplevel):
@@ -20,7 +20,7 @@ class CsvStudioDialog(tk.Toplevel):
         parent: tk.Misc,
         db_path: Path,
         table_name: str,
-        mode: str = "import",  # "import" | "export"
+        mode: str = "import",
         get_read_only: Optional[Callable[[], bool]] = None,
         on_unlock_request: Optional[Callable[[tk.Misc], bool]] = None,
         on_completed: Optional[Callable[[str, int], None]] = None,
@@ -41,10 +41,6 @@ class CsvStudioDialog(tk.Toplevel):
         self.geometry("1320x800")
         self.minsize(960, 580)
         self.configure(bg=PALETTE["bg_app"])
-        try:
-            self.state("zoomed")
-        except tk.TclError:
-            pass
 
         self.schema_cols: list[dict[str, Any]] = []
         self.schema_names: set[str] = set()
@@ -65,7 +61,7 @@ class CsvStudioDialog(tk.Toplevel):
 
         self.v_delimiter = tk.StringVar(value=";")
         self.v_encoding = tk.StringVar(value="utf-8-sig")
-        self.v_conflict = tk.StringVar(value="upsert")  # upsert | skip | insert_only
+        self.v_conflict = tk.StringVar(value="upsert")
         self.v_show_legacy = tk.BooleanVar(value=False)
         self.v_preset = tk.StringVar(value="Alle Spalten")
         self.v_status = tk.StringVar(value="Bereit.")
@@ -77,11 +73,10 @@ class CsvStudioDialog(tk.Toplevel):
 
         if self.mode == "export":
             self._load_table_for_export()
+        elif self._initial_rows:
+            self._load_records_into_studio(self._initial_rows)
         else:
-            if self._initial_rows:
-                self._load_records_into_studio(self._initial_rows)
-            else:
-                self.after(60, self._browse_import_file)
+            self.after(60, self._browse_import_file)
 
         self.grab_set()
 
@@ -164,7 +159,6 @@ class CsvStudioDialog(tk.Toplevel):
         exec_label = "Export jetzt" if self.mode == "export" else "Import jetzt"
         exec_cmd = self._execute_export if self.mode == "export" else self._execute_import
 
-        # Top-Leiste
         top = ttk.Frame(self, padding=(10, 8, 10, 6))
         top.grid(row=0, column=0, sticky="ew")
 
@@ -187,9 +181,7 @@ class CsvStudioDialog(tk.Toplevel):
             ).pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Label(top, text="Trenn:").pack(side=tk.LEFT, padx=(2, 2))
-        ttk.Combobox(top, textvariable=self.v_delimiter, width=3, values=[";", ",", "\t"]).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
+        ttk.Combobox(top, textvariable=self.v_delimiter, width=3, values=[";", ",", "\t"]).pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Label(top, text="Enc:").pack(side=tk.LEFT, padx=(2, 2))
         ttk.Combobox(
@@ -207,9 +199,7 @@ class CsvStudioDialog(tk.Toplevel):
         self.cmb_preset.pack(side=tk.LEFT, padx=(0, 6))
         self.cmb_preset.bind("<<ComboboxSelected>>", self._apply_preset)
 
-        ttk.Button(top, text="Markierte nach vorn", command=self._move_checked_columns_to_front).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
+        ttk.Button(top, text="Markierte nach vorn", command=self._move_checked_columns_to_front).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(top, text="Reset", command=self._reset_columns).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(top, text="Alle ☑", command=lambda: self._set_all_col_checks(True)).pack(side=tk.LEFT, padx=(0, 2))
         ttk.Button(top, text="Alle ☐", command=lambda: self._set_all_col_checks(False)).pack(side=tk.LEFT, padx=(0, 8))
@@ -220,24 +210,26 @@ class CsvStudioDialog(tk.Toplevel):
         self.lbl_lock = ttk.Label(top, textvariable=self.v_lock_info, font=("Segoe UI", 9, "bold"))
         self.lbl_lock.pack(side=tk.RIGHT, padx=(8, 0))
 
-        # Hauptbereich: PanedWindow
         pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         pane.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 6))
 
         left = ttk.Frame(pane)
         left.columnconfigure(0, weight=1)
-        left.rowconfigure(1, weight=1)
+        left.rowconfigure(1, weight=1, minsize=240)
 
         col_bar_frame = ttk.LabelFrame(
             left,
-            text="Spalten-Studio (rollt synchron mit · Ziehen zum Sortieren · Umbenennen · Haken = Im-/Export)",
+            text="Spalten-Studio (Ziehen zum Sortieren · Umbenennen · Haken = Im-/Export)",
             padding=6,
         )
         col_bar_frame.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         col_bar_frame.columnconfigure(0, weight=1)
 
-        self.col_canvas = tk.Canvas(col_bar_frame, height=98, bg=PALETTE["bg_surface"], highlightthickness=0)
+        self.col_canvas = tk.Canvas(col_bar_frame, height=96, bg=PALETTE["bg_surface"], highlightthickness=0)
         self.col_canvas.grid(row=0, column=0, sticky="ew")
+        col_xsb = ttk.Scrollbar(col_bar_frame, orient="horizontal", command=self.col_canvas.xview)
+        col_xsb.grid(row=1, column=0, sticky="ew")
+        self.col_canvas.configure(xscrollcommand=col_xsb.set)
 
         self.col_inner = ttk.Frame(self.col_canvas)
         self.col_canvas.create_window((0, 0), window=self.col_inner, anchor="nw")
@@ -253,17 +245,14 @@ class CsvStudioDialog(tk.Toplevel):
 
         self.tree = ttk.Treeview(tbl_frame, show="headings", selectmode="browse")
         self.tree.grid(row=0, column=0, sticky="nsew")
-        ysb = FlatScrollbar(tbl_frame, orient="vertical", command=self.tree.yview, auto_hide=False)
-        xsb = FlatScrollbar(tbl_frame, orient="horizontal", command=self._on_shared_xview, auto_hide=False)
-        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=self._on_tree_xscroll)
-        self.col_canvas.configure(xscrollcommand=self._on_canvas_xscroll)
+        ysb = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(tbl_frame, orient="horizontal", command=self._on_tree_xview_cmd)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
-        self._xsb = xsb
 
         pane.add(left, weight=4)
 
-        # Rechte Seitenleiste: DB-Spalten + Beispielwerte
         schema_box = ttk.LabelFrame(pane, text=f"DB-Spalten ({self.table_name})", padding=6)
         schema_box.columnconfigure(0, weight=1)
         schema_box.rowconfigure(2, weight=1)
@@ -289,7 +278,7 @@ class CsvStudioDialog(tk.Toplevel):
         self.schema_tree.column("col", width=130, anchor=tk.W)
         self.schema_tree.column("example", width=165, anchor=tk.W)
         self.schema_tree.grid(row=2, column=0, sticky="nsew")
-        ssb = FlatScrollbar(schema_box, orient="vertical", command=self.schema_tree.yview)
+        ssb = ttk.Scrollbar(schema_box, orient="vertical", command=self.schema_tree.yview)
         self.schema_tree.configure(yscrollcommand=ssb.set)
         ssb.grid(row=2, column=1, sticky="ns")
 
@@ -302,12 +291,10 @@ class CsvStudioDialog(tk.Toplevel):
 
         pane.add(schema_box, weight=1)
 
-        # Fusszeile mit explizitem Ausloese-Button
         bottom = ttk.Frame(self, padding=(10, 6, 10, 10))
         bottom.grid(row=2, column=0, sticky="ew")
 
         ttk.Label(bottom, textvariable=self.v_status, style="Muted.TLabel").pack(side=tk.LEFT)
-
         ttk.Button(bottom, text="Abbrechen", command=self.destroy).pack(side=tk.RIGHT)
         self.btn_exec = ttk.Button(bottom, text=exec_label, style="Primary.TButton", command=exec_cmd)
         self.btn_exec.pack(side=tk.RIGHT, padx=(0, 8))
@@ -315,29 +302,13 @@ class CsvStudioDialog(tk.Toplevel):
         ttk.Separator(bottom, orient=tk.VERTICAL).pack(side=tk.RIGHT, fill=tk.Y, padx=10)
         ttk.Button(bottom, text="DaBa entsperren…", command=self._unlock_db_clicked).pack(side=tk.RIGHT)
 
-    def _on_shared_xview(self, *args: Any) -> None:
-        self._syncing_scroll = True
-        try:
-            self.tree.xview(*args)
-            self.col_canvas.xview(*args)
-        finally:
-            self._syncing_scroll = False
-
-    def _on_tree_xscroll(self, first: str, last: str) -> None:
-        self._xsb.set(first, last)
+    def _on_tree_xview_cmd(self, *args: Any) -> None:
+        self.tree.xview(*args)
         if not self._syncing_scroll:
             self._syncing_scroll = True
             try:
+                first = self.tree.xview()[0]
                 self.col_canvas.xview_moveto(first)
-            finally:
-                self._syncing_scroll = False
-
-    def _on_canvas_xscroll(self, first: str, last: str) -> None:
-        self._xsb.set(first, last)
-        if not self._syncing_scroll:
-            self._syncing_scroll = True
-            try:
-                self.tree.xview_moveto(first)
             finally:
                 self._syncing_scroll = False
 
@@ -354,7 +325,6 @@ class CsvStudioDialog(tk.Toplevel):
         self._validate_headers()
 
     def _move_checked_columns_to_front(self) -> None:
-        """Schiebt alle angehakten (aktiven) Spalten nach vorn und aktualisiert Tabelle + Scrollposition."""
         if not self.columns or not self.header_enabled_vars:
             return
         checked_idx = [i for i, v in enumerate(self.header_enabled_vars) if bool(v.get())]
@@ -362,11 +332,8 @@ class CsvStudioDialog(tk.Toplevel):
         if not checked_idx or not unchecked_idx:
             return
         order = checked_idx + unchecked_idx
-        names_after = [
-            (self.header_vars[i].get().strip() or self.columns[i]) for i in order
-        ]
+        self.columns = [(self.header_vars[i].get().strip() or self.columns[i]) for i in order]
         enabled_after = [bool(self.header_enabled_vars[i].get()) for i in order]
-        self.columns = names_after
         self.rows = [[row[i] if i < len(row) else "" for i in order] for row in self.rows]
         self._rebuild_column_studio_and_tree()
         for i, flag in enumerate(enabled_after):
@@ -407,16 +374,18 @@ class CsvStudioDialog(tk.Toplevel):
     def _load_table_for_export(self) -> None:
         conn = self._connect(read_only=True)
         try:
-            cols = [str(r["name"]) for r in self._visible_schema_cols()]
+            cols = [str(r["name"]) for r in self._visible_schema_cols()] or [str(r["name"]) for r in self.schema_cols]
             if not cols:
-                cols = [str(r["name"]) for r in self.schema_cols]
-            if not cols:
+                self.v_status.set("Keine Spalten im Schema gefunden.")
                 return
             quoted = ", ".join(f'"{c}"' for c in cols)
-            sql = f"SELECT {quoted} FROM {self.table_name}"
-            fetched = conn.execute(sql).fetchall()
+            fetched = conn.execute(f"SELECT {quoted} FROM {self.table_name}").fetchall()
             self.columns = cols
             self.rows = [["" if r[i] is None else str(r[i]) for i in range(len(cols))] for r in fetched]
+        except Exception as exc:
+            self.v_status.set(f"Ladefehler: {exc}")
+            messagebox.showerror("Ladefehler", f"Tabelle {self.table_name} konnte nicht geladen werden:\n{exc}", parent=self)
+            return
         finally:
             conn.close()
         self._rebuild_column_studio_and_tree()
@@ -431,7 +400,7 @@ class CsvStudioDialog(tk.Toplevel):
         )
         if not path:
             return
-        delim = "	" if self.v_delimiter.get() == "	" else (self.v_delimiter.get() or ";")
+        delim = "\t" if self.v_delimiter.get() == "\t" else (self.v_delimiter.get() or ";")
         enc = self.v_encoding.get() or "utf-8-sig"
         try:
             with Path(path).open("r", encoding=enc, newline="") as f:
@@ -447,6 +416,7 @@ class CsvStudioDialog(tk.Toplevel):
         self.columns = headers
         self.rows = data_rows
         self._rebuild_column_studio_and_tree()
+        self.update_idletasks()
         self.v_status.set(f"{len(self.rows)} Zeilen aus {Path(path).name} geladen.")
 
     def _load_records_into_studio(self, records: list[dict[str, Any]]) -> None:
@@ -650,9 +620,7 @@ class CsvStudioDialog(tk.Toplevel):
             self.tree.insert("", tk.END, values=vals)
 
     def _selected_column_indices(self) -> list[int]:
-        return [
-            i for i, var in enumerate(self.header_enabled_vars) if bool(var.get())
-        ]
+        return [i for i, var in enumerate(self.header_enabled_vars) if bool(var.get())]
 
     def _execute_export(self) -> None:
         idxs = self._selected_column_indices()
@@ -669,7 +637,7 @@ class CsvStudioDialog(tk.Toplevel):
         )
         if not out_path:
             return
-        delim = "	" if self.v_delimiter.get() == "	" else (self.v_delimiter.get() or ";")
+        delim = "\t" if self.v_delimiter.get() == "\t" else (self.v_delimiter.get() or ";")
         enc = self.v_encoding.get() or "utf-8-sig"
         try:
             with Path(out_path).open("w", encoding=enc, newline="") as f:
