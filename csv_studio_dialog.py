@@ -493,11 +493,11 @@ class CsvStudioDialog(tk.Toplevel):
             self.header_enabled_vars.append(chk_var)
             self.header_status_labels.append(lbl_st)
 
+        self._rebuild_tree()
         if hasattr(self, "v_preset") and self.v_preset.get() != "Alle Spalten":
             self._apply_preset()
         else:
             self._validate_headers()
-        self._rebuild_tree()
 
     def _on_drag_start(self, event: tk.Event, idx: int) -> None:
         self._drag_col_idx = idx
@@ -605,8 +605,11 @@ class CsvStudioDialog(tk.Toplevel):
                     card.configure(highlightbackground="#fca5a5", highlightthickness=1)
 
         if hasattr(self, "tree") and self.columns:
+            existing_cols = set(self.tree["columns"] or ())
             col_ids = [f"col_{i}" for i in range(len(self.columns))]
             for idx, cid in enumerate(col_ids):
+                if cid not in existing_cols:
+                    continue
                 hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
                 flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
                 prefix = "" if flag else "[AUS] "
@@ -615,17 +618,14 @@ class CsvStudioDialog(tk.Toplevel):
         self.v_status.set(f"Spalten aktiv: {active_cnt} / {len(self.columns)} · Zeilen: {len(self.rows)}")
         return invalid
 
+
     def _force_preview_paint(self) -> None:
         if not self.winfo_exists():
             return
-        if self.columns and self.rows:
-            if not self.tree.get_children():
-                self._rebuild_tree()
-            else:
-                first_item = self.tree.get_children()[0]
-                self.tree.see(first_item)
+        if self.columns and self.rows and not self.tree.get_children():
+            self._rebuild_tree()
         try:
-            self.update_idletasks()
+            self.tree.update_idletasks()
             self.col_canvas.configure(scrollregion=self.col_canvas.bbox("all"))
         except tk.TclError:
             pass
@@ -641,17 +641,9 @@ class CsvStudioDialog(tk.Toplevel):
                 prefix = "" if flag else "[AUS] "
                 self.tree.heading(cid, text=f"{prefix}{hdr_name}")
                 self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
-
-            first_iid: Optional[str] = None
-            for r_idx, row in enumerate(self.rows[:500]):
+            for row in self.rows[:500]:
                 vals = tuple(row[i] if i < len(row) else "" for i in range(len(self.columns)))
-                iid = self.tree.insert("", tk.END, iid=f"row_{r_idx}", values=vals)
-                if first_iid is None:
-                    first_iid = iid
-
-            if first_iid is not None:
-                self.tree.see(first_iid)
-
+                self.tree.insert("", tk.END, values=vals)
             inserted = len(self.tree.get_children())
             if hasattr(self, "tbl_frame"):
                 self.tbl_frame.configure(text=f"Datenvorschau ({len(self.rows)} Zeilen, {inserted} Tree-Items)")
