@@ -315,6 +315,7 @@ class DokuDingsApp(tk.Tk):
         self._baustein_popup: tk.Toplevel | None = None
 
         self.dirty = False
+        self._saved_config_snapshot: tuple[str, ...] | None = None
         self.sign_preview_img: ImageTk.PhotoImage | None = None
         self.logo_preview_img: ImageTk.PhotoImage | None = None
         self._is_running = False
@@ -325,6 +326,8 @@ class DokuDingsApp(tk.Tk):
         self._build_ui()
         self._load_settings_into_ui()
         self._refresh_printer_choices()
+        self._saved_config_snapshot = self._config_snapshot()
+        self.dirty = False
         self._update_db_path_ui()
         self._reload_profiles()
         self._reload_textbausteine()
@@ -341,6 +344,32 @@ class DokuDingsApp(tk.Tk):
             "INFO",
             f"DokuDings {APP_VERSION} gestartet | me.db={self.me_db_path} | data.db={self.data_db_path} (ro={self.data_db_readonly})",
         )
+
+    def _config_snapshot(self) -> tuple[str, ...]:
+        return (
+            self.v_me_name.get().strip(),
+            self.v_me_pos.get().strip(),
+            self.v_me_abt.get().strip(),
+            self.v_me_tel.get().strip(),
+            self.v_me_fax.get().strip(),
+            self.v_me_mail.get().strip(),
+            self.v_dir_import.get().strip(),
+            self.v_dir_anhang.get().strip(),
+            self.v_pdf_dir.get().strip(),
+            self.v_tpl_path.get().strip(),
+            self.v_mail_tpl_path.get().strip(),
+            self.v_sign_rel.get().strip(),
+            "1" if self.v_sign_enabled.get() else "0",
+            self.v_logo_file.get().strip(),
+            str(self._get_logo_height_pt()),
+            self.v_printer_choice.get().strip() if hasattr(self, "v_printer_choice") else "",
+            "1" if self.v_num_anhang.get() else "0",
+            "1" if self.v_center_anhang.get() else "0",
+        )
+
+    def _sync_dirty_from_snapshot(self) -> None:
+        if self._saved_config_snapshot is not None:
+            self.dirty = self._config_snapshot() != self._saved_config_snapshot
 
     # ------------------------------------------------------ Helper für StammdatenView-Reload
     def _reload_stamm_view(self) -> None:
@@ -2759,7 +2788,7 @@ class DokuDingsApp(tk.Tk):
             ttk.Label(f, text=label).grid(row=idx, column=0, sticky="w", pady=2, padx=(0, 8))
             entry = ttk.Entry(f, textvariable=var)
             entry.grid(row=idx, column=1, sticky="ew", pady=2)
-            entry.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+            entry.bind("<KeyRelease>", lambda _e: self._sync_dirty_from_snapshot())
             if "Standardordner" in label:
                 ttk.Button(f, text="…", width=4, command=lambda v=var: self._browse_dir_into(v)).grid(
                     row=idx, column=2, padx=(6, 0)
@@ -2783,7 +2812,7 @@ class DokuDingsApp(tk.Tk):
             media_box,
             text="Unterschrift in Brief & Mail einsetzen (wenn Haken aus, wird [bm_Unterschrift] leer entfernt)",
             variable=self.v_sign_enabled,
-            command=self._mark_dirty,
+            command=self._sync_dirty_from_snapshot,
         ).grid(row=1, column=1, columnspan=2, sticky="w", pady=(4, 0))
 
         ttk.Label(media_box, text="Logo-Datei:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
@@ -2878,7 +2907,7 @@ class DokuDingsApp(tk.Tk):
 
     def _on_logo_height_changed(self) -> None:
         self._refresh_logo_preview()
-        self._mark_dirty()
+        self._sync_dirty_from_snapshot()
 
     def _refresh_logo_choices(self) -> None:
         logo_dir = resolve_company_images_dir(self.data_db_path)
@@ -2912,7 +2941,7 @@ class DokuDingsApp(tk.Tk):
             clear_image_cache()
             self.v_logo_file.set(dest.name)
             self._refresh_logo_choices()
-            self._mark_dirty()
+            self._sync_dirty_from_snapshot()
             self.status_var_set(f"Logo abgelegt: {dest}")
         except Exception as exc:
             messagebox.showerror("Logo-Fehler", f"Logo konnte nicht kopiert werden:\n{exc}", parent=self)
@@ -2920,11 +2949,11 @@ class DokuDingsApp(tk.Tk):
     def _clear_logo(self) -> None:
         self.v_logo_file.set("")
         self._refresh_logo_preview()
-        self._mark_dirty()
+        self._sync_dirty_from_snapshot()
 
     def _on_logo_combo_changed(self) -> None:
         self._refresh_logo_preview()
-        self._mark_dirty()
+        self._sync_dirty_from_snapshot()
 
     def _refresh_logo_preview(self) -> None:
         logo_path = resolve_logo_path(
@@ -2988,6 +3017,8 @@ class DokuDingsApp(tk.Tk):
         shutil.copy2(src, target)
         self._load_settings_into_ui()
         self._refresh_printer_choices()
+        self._saved_config_snapshot = self._config_snapshot()
+        self.dirty = False
         self._reload_profiles()
         self._reload_textbausteine()
         self._refresh_backup_status()
@@ -3068,7 +3099,6 @@ class DokuDingsApp(tk.Tk):
         return prog_id or "Standard-Betrachter"
 
     def _staged_price_change_map(self) -> dict[int, dict[str, Any]]:
-        """Normalisiert VersandPuffer.price_change_customers (list[dict]) auf {kunde_id: entry}."""
         staged_map: dict[int, dict[str, Any]] = {}
         raw = self.versand_puffer.price_change_customers
         if isinstance(raw, list):
@@ -3440,7 +3470,7 @@ class DokuDingsApp(tk.Tk):
         d = filedialog.askdirectory(parent=self, initialdir=var.get() or str(Path.home()))
         if d:
             var.set(d)
-            self._mark_dirty()
+            self._sync_dirty_from_snapshot()
 
     def _choose_template(self) -> None:
         p = filedialog.askopenfilename(
@@ -3455,7 +3485,7 @@ class DokuDingsApp(tk.Tk):
         cfg = load_bootstrap()
         cfg["vorlage_path"] = p
         save_bootstrap(cfg)
-        self._mark_dirty()
+        self._sync_dirty_from_snapshot()
         self.status_var_set(f"Word-Vorlage gesetzt: {self.tpl_path.name}")
 
     def _choose_mail_template(self) -> None:
@@ -3473,7 +3503,7 @@ class DokuDingsApp(tk.Tk):
         )
         if p:
             self.v_mail_tpl_path.set(p)
-            self._mark_dirty()
+            self._sync_dirty_from_snapshot()
             self._refresh_mail_tpl_hint()
 
     def _upload_signature(self) -> None:
@@ -3496,7 +3526,7 @@ class DokuDingsApp(tk.Tk):
             rel_path = f"images/{out_png.name}"
             self.v_sign_rel.set(rel_path)
             self._show_signature_preview(out_png)
-            self._mark_dirty()
+            self._sync_dirty_from_snapshot()
             self.status_var_set(f"Unterschrift freigestellt & gespeichert: {rel_path}")
         except Exception as exc:
             messagebox.showerror("Fehler beim Bild-Upload", str(exc), parent=self)
@@ -3562,6 +3592,7 @@ class DokuDingsApp(tk.Tk):
         self.status_var_set(f"Verbunden mit {chosen.name} | {APP_VERSION}")
 
     def _choose_me_db(self) -> None:
+        self._sync_dirty_from_snapshot()
         if self.dirty:
             choice = confirm_unsaved_changes(self, action_label="me.db wechseln")
             if choice == "cancel":
@@ -3591,6 +3622,7 @@ class DokuDingsApp(tk.Tk):
 
         self._load_settings_into_ui()
         self._refresh_printer_choices()
+        self._saved_config_snapshot = self._config_snapshot()
         self._update_db_path_ui()
         self._reload_profiles()
         self._reload_textbausteine()
@@ -3633,7 +3665,7 @@ class DokuDingsApp(tk.Tk):
 
         self._reload_stamm_view()
         self.preise_tab.refresh_buffer_status()
-        self._mark_dirty()
+        self._sync_dirty_from_snapshot()
 
     def _on_local_link_toggle(self) -> None:
         if not self.local_link_var.get() and self.data_db_path:
@@ -3659,7 +3691,7 @@ class DokuDingsApp(tk.Tk):
                 self.local_link_var.set(True)
 
     def _mark_dirty(self) -> None:
-        self.dirty = True
+        self._sync_dirty_from_snapshot()
 
     def _load_settings_into_ui(self) -> None:
         cfg = self._get_me_settings()
@@ -3706,6 +3738,8 @@ class DokuDingsApp(tk.Tk):
                         write_log("WARN", f"Letzte Tabelle konnte nicht automatisch geladen werden ({imp_path}): {exc}")
 
         self._refresh_mail_tpl_hint()
+        self._saved_config_snapshot = self._config_snapshot()
+        self.dirty = False
 
     def _save_settings_from_ui(self) -> None:
         printer_choice = self.v_printer_choice.get().strip() if hasattr(self, "v_printer_choice") else ""
@@ -3735,8 +3769,7 @@ class DokuDingsApp(tk.Tk):
 
         self.data_db_readonly = bool(self.readonly_var.get())
         boot = load_bootstrap()
-        if self.data_db_readonly:
-            boot["data_db_readonly"] = True
+        boot["data_db_readonly"] = self.data_db_readonly
         if self.v_tpl_path.get().strip():
             self.tpl_path = Path(self.v_tpl_path.get().strip())
             boot["vorlage_path"] = str(self.tpl_path)
@@ -3748,6 +3781,7 @@ class DokuDingsApp(tk.Tk):
         self._update_db_path_ui()
         self._reload_stamm_view()
         self.preise_tab.refresh_buffer_status()
+        self._saved_config_snapshot = self._config_snapshot()
         self.dirty = False
         ro_txt = "READ-ONLY" if self.data_db_readonly else "Schreibzugriff (nur Sitzung)"
         self.status_var_set(f"Einstellungen gespeichert ({ro_txt}).")
@@ -4138,6 +4172,7 @@ class DokuDingsApp(tk.Tk):
         self._close_baustein_popup()
         if self._is_running:
             self._stop_event.set()
+        self._sync_dirty_from_snapshot()
         if self.dirty:
             choice = confirm_unsaved_changes(self, action_label="Beenden")
             if choice == "cancel":
