@@ -7,6 +7,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Optional
 
+from brief_engine import write_log
 from db_core import connect_sqlite
 from ui_theme import PALETTE
 
@@ -238,15 +239,15 @@ class CsvStudioDialog(tk.Toplevel):
             lambda _e: self.col_canvas.configure(scrollregion=self.col_canvas.bbox("all")),
         )
 
-        tbl_frame = ttk.LabelFrame(left, text="Datenvorschau", padding=6)
-        tbl_frame.grid(row=1, column=0, sticky="nsew")
-        tbl_frame.columnconfigure(0, weight=1)
-        tbl_frame.rowconfigure(0, weight=1)
+        self.tbl_frame = ttk.LabelFrame(left, text="Datenvorschau", padding=6)
+        self.tbl_frame.grid(row=1, column=0, sticky="nsew")
+        self.tbl_frame.columnconfigure(0, weight=1)
+        self.tbl_frame.rowconfigure(0, weight=1)
 
-        self.tree = ttk.Treeview(tbl_frame, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(self.tbl_frame, show="headings", selectmode="browse")
         self.tree.grid(row=0, column=0, sticky="nsew")
-        ysb = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.tree.yview)
-        xsb = ttk.Scrollbar(tbl_frame, orient="horizontal", command=self._on_tree_xview_cmd)
+        ysb = ttk.Scrollbar(self.tbl_frame, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(self.tbl_frame, orient="horizontal", command=self._on_tree_xview_cmd)
         self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
@@ -377,6 +378,7 @@ class CsvStudioDialog(tk.Toplevel):
             cols = [str(r["name"]) for r in self._visible_schema_cols()] or [str(r["name"]) for r in self.schema_cols]
             if not cols:
                 self.v_status.set("Keine Spalten im Schema gefunden.")
+                write_log("WARN", f"CsvStudio {self.table_name}: keine Schema-Spalten gefunden.")
                 return
             quoted = ", ".join(f'"{c}"' for c in cols)
             fetched = conn.execute(f"SELECT {quoted} FROM {self.table_name}").fetchall()
@@ -384,10 +386,12 @@ class CsvStudioDialog(tk.Toplevel):
             self.rows = [["" if r[i] is None else str(r[i]) for i in range(len(cols))] for r in fetched]
         except Exception as exc:
             self.v_status.set(f"Ladefehler: {exc}")
+            write_log("ERROR", f"CsvStudio {self.table_name} Ladefehler: {exc}")
             messagebox.showerror("Ladefehler", f"Tabelle {self.table_name} konnte nicht geladen werden:\n{exc}", parent=self)
             return
         finally:
             conn.close()
+        write_log("INFO", f"CsvStudio loaded {self.table_name}: rows={len(self.rows)} cols={len(self.columns)}")
         self._rebuild_column_studio_and_tree()
         self.update_idletasks()
         self.v_status.set(f"{len(self.rows)} Datensaetze aus {self.table_name} geladen (Spalten: {len(self.columns)}).")
@@ -417,6 +421,7 @@ class CsvStudioDialog(tk.Toplevel):
         self.rows = data_rows
         self._rebuild_column_studio_and_tree()
         self.update_idletasks()
+        write_log("INFO", f"CsvStudio import loaded {Path(path).name}: rows={len(self.rows)} cols={len(self.columns)}")
         self.v_status.set(f"{len(self.rows)} Zeilen aus {Path(path).name} geladen.")
 
     def _load_records_into_studio(self, records: list[dict[str, Any]]) -> None:
@@ -425,6 +430,7 @@ class CsvStudioDialog(tk.Toplevel):
         self.rows = [["" if rec.get(c) is None else str(rec.get(c)) for c in cols] for rec in records]
         self._rebuild_column_studio_and_tree()
         self.update_idletasks()
+        write_log("INFO", f"CsvStudio records loaded: rows={len(self.rows)} cols={len(self.columns)}")
         self.v_status.set(f"{len(self.rows)} Datensaetze uebernommen (Spalten: {len(self.columns)}).")
 
     def _rebuild_column_studio_and_tree(self) -> None:
@@ -605,19 +611,27 @@ class CsvStudioDialog(tk.Toplevel):
         return invalid
 
     def _rebuild_tree(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        col_ids = [f"col_{i}" for i in range(len(self.columns))]
-        self.tree["columns"] = col_ids
-        self.tree["displaycolumns"] = col_ids
-        for idx, cid in enumerate(col_ids):
-            hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
-            flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
-            prefix = "" if flag else "[AUS] "
-            self.tree.heading(cid, text=f"{prefix}{hdr_name}")
-            self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
-        for row in self.rows[:500]:
-            vals = tuple(row[i] if i < len(row) else "" for i in range(len(self.columns)))
-            self.tree.insert("", tk.END, values=vals)
+        try:
+            self.tree.delete(*self.tree.get_children())
+            col_ids = [f"col_{i}" for i in range(len(self.columns))]
+            self.tree["columns"] = col_ids
+            self.tree["displaycolumns"] = col_ids
+            for idx, cid in enumerate(col_ids):
+                hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
+                flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
+                prefix = "" if flag else "[AUS] "
+                self.tree.heading(cid, text=f"{prefix}{hdr_name}")
+                self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
+            for row in self.rows[:500]:
+                vals = tuple(row[i] if i < len(row) else "" for i in range(len(self.columns)))
+                self.tree.insert("", tk.END, values=vals)
+            inserted = len(self.tree.get_children())
+            if hasattr(self, "tbl_frame"):
+                self.tbl_frame.configure(text=f"Datenvorschau ({len(self.rows)} Zeilen, {inserted} Tree-Items)")
+            write_log("INFO", f"CsvStudio _rebuild_tree {self.table_name}: rows={len(self.rows)} inserted={inserted}")
+        except Exception as exc:
+            write_log("ERROR", f"CsvStudio _rebuild_tree Fehler: {exc}")
+            messagebox.showerror("Vorschau-Fehler", f"Datenvorschau konnte nicht aufgebaut werden:\n{exc}", parent=self)
 
     def _selected_column_indices(self) -> list[int]:
         return [i for i, var in enumerate(self.header_enabled_vars) if bool(var.get())]
