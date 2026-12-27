@@ -13,7 +13,7 @@ from ui_theme import FlatScrollbar, PALETTE
 
 class CsvStudioDialog(tk.Toplevel):
     """Fullsize CSV Studio fuer Import & Export inkl. mitscrollender Spaltenleiste,
-    Drag-and-Drop, Checkboxen pro Spalte, Schema-Referenz & Pruefung."""
+    Drag-and-Drop, Checkboxen pro Spalte, Spalten-Nach-Vorn-Sortierung, Schema-Referenz & Pruefung."""
 
     def __init__(
         self,
@@ -38,8 +38,8 @@ class CsvStudioDialog(tk.Toplevel):
         self.title(f"CSV Studio - {self.table_name} ({'Export' if self.mode == 'export' else 'Import'})")
         self.transient(parent)
         self.resizable(True, True)
-        self.geometry("1280x780")
-        self.minsize(920, 560)
+        self.geometry("1320x800")
+        self.minsize(960, 580)
         self.configure(bg=PALETTE["bg_app"])
         try:
             self.state("zoomed")
@@ -117,7 +117,6 @@ class CsvStudioDialog(tk.Toplevel):
         out: list[dict[str, Any]] = []
         for item in self.schema_cols:
             cname = str(item["name"])
-            # Legacy-Alias 'email' in 'kunden' ausblenden, da E-Mail-Adressen in 'mail' liegen
             if self.table_name == "kunden" and cname == "email" and not show_legacy:
                 continue
             out.append(item)
@@ -134,14 +133,17 @@ class CsvStudioDialog(tk.Toplevel):
             self.v_lock_info.set("DaBa: Nur lesend (Import gesperrt)")
             if hasattr(self, "lbl_lock"):
                 self.lbl_lock.configure(foreground="#b91c1c")
-            if hasattr(self, "btn_exec"):
-                self.btn_exec.configure(state=tk.DISABLED if self.mode == "import" else tk.NORMAL)
+            state_import = tk.DISABLED if self.mode == "import" else tk.NORMAL
+            for btn_name in ("btn_exec", "btn_exec_top"):
+                if hasattr(self, btn_name):
+                    getattr(self, btn_name).configure(state=state_import)
         else:
             self.v_lock_info.set("DaBa: Schreibmodus aktiv")
             if hasattr(self, "lbl_lock"):
                 self.lbl_lock.configure(foreground="#15803d")
-            if hasattr(self, "btn_exec"):
-                self.btn_exec.configure(state=tk.NORMAL)
+            for btn_name in ("btn_exec", "btn_exec_top"):
+                if hasattr(self, btn_name):
+                    getattr(self, btn_name).configure(state=tk.NORMAL)
 
     def _unlock_db_clicked(self) -> None:
         if not callable(self.on_unlock_request):
@@ -159,56 +161,66 @@ class CsvStudioDialog(tk.Toplevel):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
+        exec_label = "Export jetzt" if self.mode == "export" else "Import jetzt"
+        exec_cmd = self._execute_export if self.mode == "export" else self._execute_import
+
         # Top-Leiste
         top = ttk.Frame(self, padding=(10, 8, 10, 6))
         top.grid(row=0, column=0, sticky="ew")
 
         ttk.Label(
             top,
-            text=f"CSV Studio · Tabelle: {self.table_name} · {'EXPORT' if self.mode == 'export' else 'IMPORT'}",
+            text=f"CSV Studio · {self.table_name} ({'EXPORT' if self.mode == 'export' else 'IMPORT'})",
             font=("Segoe UI", 11, "bold"),
             foreground=PALETTE["accent"],
-        ).pack(side=tk.LEFT, padx=(0, 14))
+        ).pack(side=tk.LEFT, padx=(0, 10))
 
         if self.mode == "import":
             ttk.Button(top, text="CSV/Excel laden…", command=self._browse_import_file).pack(side=tk.LEFT, padx=(0, 6))
-            ttk.Label(top, text="Konflikt:").pack(side=tk.LEFT, padx=(6, 2))
+            ttk.Label(top, text="Konflikt:").pack(side=tk.LEFT, padx=(4, 2))
             ttk.Combobox(
                 top,
                 textvariable=self.v_conflict,
                 state="readonly",
-                width=14,
+                width=12,
                 values=["upsert", "skip", "insert_only"],
-            ).pack(side=tk.LEFT, padx=(0, 8))
+            ).pack(side=tk.LEFT, padx=(0, 6))
 
-        ttk.Label(top, text="Trennzeichen:").pack(side=tk.LEFT, padx=(4, 2))
-        ttk.Combobox(top, textvariable=self.v_delimiter, width=4, values=[";", ",", "\t"]).pack(
-            side=tk.LEFT, padx=(0, 8)
+        ttk.Label(top, text="Trenn:").pack(side=tk.LEFT, padx=(2, 2))
+        ttk.Combobox(top, textvariable=self.v_delimiter, width=3, values=[";", ",", "\t"]).pack(
+            side=tk.LEFT, padx=(0, 6)
         )
 
-        ttk.Label(top, text="Encoding:").pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Label(top, text="Enc:").pack(side=tk.LEFT, padx=(2, 2))
         ttk.Combobox(
-            top, textvariable=self.v_encoding, state="readonly", width=10, values=["utf-8-sig", "cp1252", "utf-8"]
-        ).pack(side=tk.LEFT, padx=(0, 8))
+            top, textvariable=self.v_encoding, state="readonly", width=9, values=["utf-8-sig", "cp1252", "utf-8"]
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
-        ttk.Label(top, text="Vorlage:").pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Label(top, text="Vorlage:").pack(side=tk.LEFT, padx=(2, 2))
         self.cmb_preset = ttk.Combobox(
             top,
             textvariable=self.v_preset,
             state="readonly",
-            width=15,
+            width=13,
             values=self._preset_options_for_table(),
         )
         self.cmb_preset.pack(side=tk.LEFT, padx=(0, 6))
         self.cmb_preset.bind("<<ComboboxSelected>>", self._apply_preset)
-        ttk.Button(top, text="Spalten zuruecksetzen", command=self._reset_columns).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Button(top, text="Markierte nach vorn", command=self._move_checked_columns_to_front).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        ttk.Button(top, text="Reset", command=self._reset_columns).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(top, text="Alle ☑", command=lambda: self._set_all_col_checks(True)).pack(side=tk.LEFT, padx=(0, 2))
-        ttk.Button(top, text="Alle ☐", command=lambda: self._set_all_col_checks(False)).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(top, text="Alle ☐", command=lambda: self._set_all_col_checks(False)).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_exec_top = ttk.Button(top, text=exec_label, style="Primary.TButton", command=exec_cmd)
+        self.btn_exec_top.pack(side=tk.RIGHT, padx=(6, 0))
 
         self.lbl_lock = ttk.Label(top, textvariable=self.v_lock_info, font=("Segoe UI", 9, "bold"))
         self.lbl_lock.pack(side=tk.RIGHT, padx=(8, 0))
 
-        # Hauptbereich: PanedWindow (links Studio + Tabelle, rechts DB-Schema-Referenz)
+        # Hauptbereich: PanedWindow
         pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         pane.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 6))
 
@@ -216,7 +228,6 @@ class CsvStudioDialog(tk.Toplevel):
         left.columnconfigure(0, weight=1)
         left.rowconfigure(1, weight=1)
 
-        # Mitscrollende Spalten-Studio-Leiste (Drag & Drop, Umbenennen, Checkbox pro Spalte)
         col_bar_frame = ttk.LabelFrame(
             left,
             text="Spalten-Studio (rollt synchron mit · Ziehen zum Sortieren · Umbenennen · Haken = Im-/Export)",
@@ -225,7 +236,7 @@ class CsvStudioDialog(tk.Toplevel):
         col_bar_frame.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         col_bar_frame.columnconfigure(0, weight=1)
 
-        self.col_canvas = tk.Canvas(col_bar_frame, height=96, bg=PALETTE["bg_surface"], highlightthickness=0)
+        self.col_canvas = tk.Canvas(col_bar_frame, height=98, bg=PALETTE["bg_surface"], highlightthickness=0)
         self.col_canvas.grid(row=0, column=0, sticky="ew")
 
         self.col_inner = ttk.Frame(self.col_canvas)
@@ -235,7 +246,6 @@ class CsvStudioDialog(tk.Toplevel):
             lambda _e: self.col_canvas.configure(scrollregion=self.col_canvas.bbox("all")),
         )
 
-        # Datenvorschau-Tabelle mit gekoppelter horizontaler Scrollleiste
         tbl_frame = ttk.LabelFrame(left, text="Datenvorschau", padding=6)
         tbl_frame.grid(row=1, column=0, sticky="nsew")
         tbl_frame.columnconfigure(0, weight=1)
@@ -299,8 +309,6 @@ class CsvStudioDialog(tk.Toplevel):
         ttk.Label(bottom, textvariable=self.v_status, style="Muted.TLabel").pack(side=tk.LEFT)
 
         ttk.Button(bottom, text="Abbrechen", command=self.destroy).pack(side=tk.RIGHT)
-        exec_label = "Export jetzt" if self.mode == "export" else "Import jetzt"
-        exec_cmd = self._execute_export if self.mode == "export" else self._execute_import
         self.btn_exec = ttk.Button(bottom, text=exec_label, style="Primary.TButton", command=exec_cmd)
         self.btn_exec.pack(side=tk.RIGHT, padx=(0, 8))
 
@@ -345,6 +353,30 @@ class CsvStudioDialog(tk.Toplevel):
             var.set(enabled)
         self._validate_headers()
 
+    def _move_checked_columns_to_front(self) -> None:
+        """Schiebt alle angehakten (aktiven) Spalten nach vorn und aktualisiert Tabelle + Scrollposition."""
+        if not self.columns or not self.header_enabled_vars:
+            return
+        checked_idx = [i for i, v in enumerate(self.header_enabled_vars) if bool(v.get())]
+        unchecked_idx = [i for i, v in enumerate(self.header_enabled_vars) if not bool(v.get())]
+        if not checked_idx or not unchecked_idx:
+            return
+        order = checked_idx + unchecked_idx
+        names_after = [
+            (self.header_vars[i].get().strip() or self.columns[i]) for i in order
+        ]
+        enabled_after = [bool(self.header_enabled_vars[i].get()) for i in order]
+        self.columns = names_after
+        self.rows = [[row[i] if i < len(row) else "" for i in order] for row in self.rows]
+        self._rebuild_column_studio_and_tree()
+        for i, flag in enumerate(enabled_after):
+            if i < len(self.header_enabled_vars):
+                self.header_enabled_vars[i].set(flag)
+        self._validate_headers()
+        self.col_canvas.xview_moveto(0.0)
+        self.tree.xview_moveto(0.0)
+        self.v_status.set(f"{len(checked_idx)} markierte Spalten nach vorn verschoben.")
+
     def _apply_schema_col_to_focused(self) -> None:
         sel = self.schema_tree.selection()
         if not sel or not self.header_vars:
@@ -377,8 +409,11 @@ class CsvStudioDialog(tk.Toplevel):
         try:
             cols = [str(r["name"]) for r in self._visible_schema_cols()]
             if not cols:
+                cols = [str(r["name"]) for r in self.schema_cols]
+            if not cols:
                 return
-            sql = f"SELECT {', '.join(cols)} FROM {self.table_name}"
+            quoted = ", ".join(f'"{c}"' for c in cols)
+            sql = f"SELECT {quoted} FROM {self.table_name}"
             fetched = conn.execute(sql).fetchall()
             self.columns = cols
             self.rows = [["" if r[i] is None else str(r[i]) for i in range(len(cols))] for r in fetched]
@@ -395,7 +430,7 @@ class CsvStudioDialog(tk.Toplevel):
         )
         if not path:
             return
-        delim = "\t" if self.v_delimiter.get() == "\t" else (self.v_delimiter.get() or ";")
+        delim = "	" if self.v_delimiter.get() == "	" else (self.v_delimiter.get() or ";")
         enc = self.v_encoding.get() or "utf-8-sig"
         try:
             with Path(path).open("r", encoding=enc, newline="") as f:
@@ -531,7 +566,6 @@ class CsvStudioDialog(tk.Toplevel):
                 self.header_enabled_vars[i].set(flag)
         self._validate_headers()
 
-
     def _preset_options_for_table(self) -> list[str]:
         if self.table_name == "kunden":
             return ["Alle Spalten", "Kontakt-Kern"]
@@ -588,24 +622,26 @@ class CsvStudioDialog(tk.Toplevel):
                     card.configure(highlightbackground="#fca5a5", highlightthickness=1)
 
         if hasattr(self, "tree") and self.columns:
-            for idx, c in enumerate(self.columns):
-                hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else c
+            col_ids = [f"col_{i}" for i in range(len(self.columns))]
+            for idx, cid in enumerate(col_ids):
+                hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
                 flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
                 prefix = "" if flag else "[AUS] "
-                self.tree.heading(c, text=f"{prefix}{hdr_name}")
+                self.tree.heading(cid, text=f"{prefix}{hdr_name}")
 
         self.v_status.set(f"Spalten aktiv: {active_cnt} / {len(self.columns)} · Zeilen: {len(self.rows)}")
         return invalid
 
     def _rebuild_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
-        self.tree["columns"] = self.columns
-        for idx, c in enumerate(self.columns):
-            hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else c
+        col_ids = [f"col_{i}" for i in range(len(self.columns))]
+        self.tree["columns"] = col_ids
+        for idx, cid in enumerate(col_ids):
+            hdr_name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else self.columns[idx]
             flag = self.header_enabled_vars[idx].get() if idx < len(self.header_enabled_vars) else True
             prefix = "" if flag else "[AUS] "
-            self.tree.heading(c, text=f"{prefix}{hdr_name}")
-            self.tree.column(c, width=165, minwidth=90, anchor=tk.W, stretch=False)
+            self.tree.heading(cid, text=f"{prefix}{hdr_name}")
+            self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
         for row in self.rows[:500]:
             vals = [row[i] if i < len(row) else "" for i in range(len(self.columns))]
             self.tree.insert("", tk.END, values=vals)
@@ -630,7 +666,7 @@ class CsvStudioDialog(tk.Toplevel):
         )
         if not out_path:
             return
-        delim = "\t" if self.v_delimiter.get() == "\t" else (self.v_delimiter.get() or ";")
+        delim = "	" if self.v_delimiter.get() == "	" else (self.v_delimiter.get() or ";")
         enc = self.v_encoding.get() or "utf-8-sig"
         try:
             with Path(out_path).open("w", encoding=enc, newline="") as f:
