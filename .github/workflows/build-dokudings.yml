@@ -38,6 +38,21 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      - name: APP_VERSION in db_core.py synchronisieren
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.app_version }}".Trim()
+          if ($ver) {
+            $dbCore = Get-Content "db_core.py" -Raw
+            $dbCore = [regex]::Replace($dbCore, '(?m)^APP_VERSION\s*=\s*".*"', "APP_VERSION = `"$ver`"")
+            Set-Content "db_core.py" -Value $dbCore -NoNewline -Encoding UTF8
+          }
+
+      - name: Diagnose brief_engine.py
+        shell: pwsh
+        run: |
+          python -c "import brief_engine; print('FILE:', brief_engine.__file__); print('HAS_WRITE_LOG:', hasattr(brief_engine, 'write_log'))"
+
       - name: Syntax- & Modul-Check
         shell: pwsh
         run: |
