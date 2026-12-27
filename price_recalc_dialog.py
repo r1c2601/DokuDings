@@ -110,7 +110,6 @@ def _option_to_brutto_flag(opt: str) -> Optional[bool]:
 
 
 def _attach_simple_sort(tree: ttk.Treeview, numeric_cols: set[str] | None = None) -> None:
-    """Schlanke Klick-Sortierung (auf/ab) für Verwaltungs-Unterdialoge."""
     num_cols = numeric_cols or set()
     state: dict[str, bool] = {}
 
@@ -181,8 +180,6 @@ class _HoverTooltip:
 
 
 class TreeviewHeaderFilter:
-    """Excel-ähnliche Kopfmenü-Filter + Sortierung für ttk.Treeview."""
-
     def __init__(
         self,
         tree: ttk.Treeview,
@@ -520,7 +517,6 @@ class PriceRecalcDialog(tk.Toplevel):
         return grouped
 
     def _load_all_customer_discounts_map(self) -> dict[int, list[DiscountGroup]]:
-        """Lädt alle aktiven Rabatt-/Skontogruppen-Zuordnungen gebündelt in einer Query."""
         grouped: dict[int, list[DiscountGroup]] = {}
         conn = self._open_db(read_only=True)
         try:
@@ -1557,7 +1553,7 @@ class PriceRecalcDialog(tk.Toplevel):
             art = v_art.get().strip() or "produkt"
             grp = v_grp.get().strip().upper() or None
             basis = to_decimal(v_basis.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
-            mwst = to_decimal(v_mwst.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            mwst = to_decimal(v_mwst.get(), "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
             aktiv_int = 1 if v_aktiv.get() else 0
             conn = self._open_db(read_only=False)
             try:
@@ -1704,7 +1700,7 @@ class PriceRecalcDialog(tk.Toplevel):
             typ = v_typ.get().strip().upper()
             if typ not in ("RABATT", "SKONTO"):
                 typ = "RABATT"
-            pct = float(to_decimal(v_pct.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP))
+            pct = float(to_decimal(v_pct.get(), "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP))
             try:
                 reihenfolge = int(v_order.get().strip() or "100")
             except ValueError:
@@ -1841,7 +1837,7 @@ class PriceRecalcDialog(tk.Toplevel):
             if not code:
                 return
             label = v_label.get().strip() or code
-            rate = to_decimal(v_rate.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            rate = to_decimal(v_rate.get(), "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
             land = v_land.get().strip().upper()
             aktiv_int = 1 if v_aktiv.get() else 0
             conn = self._open_db(read_only=False)
@@ -2120,7 +2116,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 art = v_art.get().strip() or "produkt"
                 grp = v_pgrp.get().strip().upper() or None
                 basis_4 = to_decimal(v_pbasis.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
-                mwst_2 = to_decimal(v_pmwst.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+                mwst_2 = to_decimal(v_pmwst.get(), "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
 
                 conn = self._open_db(read_only=False)
                 try:
@@ -2273,7 +2269,7 @@ class PriceRecalcDialog(tk.Toplevel):
         def build_item_from_inputs(existing: Optional[CustomerPriceItem] = None) -> CustomerPriceItem:
             basis_4 = to_decimal(v_price.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
             delta_4 = to_decimal(v_delta.get(), "0").quantize(RATE_PCT_QUANT, rounding=ROUND_HALF_UP)
-            mwst_2 = to_decimal(v_mwst.get(), "0").quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+            mwst_2 = to_decimal(v_mwst.get(), "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
             brutto_flag = _option_to_brutto_flag(v_brutto_opt.get())
             grp_val = v_grp.get().strip().upper() or None
             snap_val = selected_snapshot["val"] if selected_catalog_id["id"] is not None else None
@@ -2406,25 +2402,43 @@ class PriceRecalcDialog(tk.Toplevel):
         for r in selected:
             tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
             disc = self.discounts_map.get(r.kunde_id, [])
-            dummy = CustomerPriceItem(
-                id=None,
-                kunde_id=r.kunde_id,
-                position_label="Basis",
-                base_price=r.alter_preis,
-                override_mode="inherit",
-                override_raw="",
-                sort_order=10,
-                brutto_aktiv=None,
-            )
-            res = compute_position_pricing_decimal(
-                dummy,
-                tier,
-                fallback_pct,
-                group_rates_pct=rates,
-                customer_brutto_aktiv=r.brutto_aktiv,
-                discount_groups=disc,
-            )
-            eff_rows.append((r, float(res.group_pct)))
+            items = self.prices_map.get(r.kunde_id, [])
+
+            if items:
+                pct_values: list[Decimal] = []
+                for it in items:
+                    res = compute_position_pricing_decimal(
+                        it,
+                        tier,
+                        fallback_pct,
+                        group_rates_pct=rates,
+                        customer_brutto_aktiv=r.brutto_aktiv,
+                        discount_groups=disc,
+                    )
+                    pct_values.append(res.group_pct)
+                eff_val = float(sum(pct_values, Decimal("0")) / Decimal(len(pct_values)))
+            else:
+                dummy = CustomerPriceItem(
+                    id=None,
+                    kunde_id=r.kunde_id,
+                    position_label="Basis",
+                    base_price=r.alter_preis,
+                    override_mode="inherit",
+                    override_raw="",
+                    sort_order=10,
+                    mwst_pct=Decimal("19.00"),
+                    brutto_aktiv=None,
+                )
+                res = compute_position_pricing_decimal(
+                    dummy,
+                    tier,
+                    fallback_pct,
+                    group_rates_pct=rates,
+                    customer_brutto_aktiv=r.brutto_aktiv,
+                    discount_groups=disc,
+                )
+                eff_val = float(res.group_pct)
+            eff_rows.append((r, eff_val))
 
         conn = self._open_db(read_only=False)
         try:
