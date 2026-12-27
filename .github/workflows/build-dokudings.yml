@@ -114,6 +114,7 @@ jobs:
             --hidden-import "win32print" `
             --hidden-import "win32api" `
             --hidden-import "pypdf" `
+            --hidden-import "csv_studio_dialog" `
             --hidden-import "setup_wizard" `
             --hidden-import "preise_anpassungen_tab" `
             --hidden-import "price_calc_engine" `
