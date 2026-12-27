@@ -420,7 +420,8 @@ class CsvStudioDialog(tk.Toplevel):
         finally:
             conn.close()
         self._rebuild_column_studio_and_tree()
-        self.v_status.set(f"{len(self.rows)} Datensaetze aus {self.table_name} geladen.")
+        self.after_idle(self._rebuild_tree)
+        self.v_status.set(f"{len(self.rows)} Datensaetze aus {self.table_name} geladen (Spalten: {len(self.columns)}).")
 
     def _browse_import_file(self) -> None:
         path = filedialog.askopenfilename(
@@ -453,7 +454,8 @@ class CsvStudioDialog(tk.Toplevel):
         self.columns = cols
         self.rows = [["" if rec.get(c) is None else str(rec.get(c)) for c in cols] for rec in records]
         self._rebuild_column_studio_and_tree()
-        self.v_status.set(f"{len(self.rows)} Datensaetze uebernommen.")
+        self.after_idle(self._rebuild_tree)
+        self.v_status.set(f"{len(self.rows)} Datensaetze uebernommen (Spalten: {len(self.columns)}).")
 
     def _rebuild_column_studio_and_tree(self) -> None:
         for w in self.col_inner.winfo_children():
@@ -617,7 +619,7 @@ class CsvStudioDialog(tk.Toplevel):
             else:
                 invalid.append(name or f"(Spalte {idx + 1})")
                 if lbl:
-                    lbl.configure(text="X Unbekannt", fg="#b91c1c")
+                    lbl.configure(text="Unbekannt", fg="#b91c1c")
                 if card:
                     card.configure(highlightbackground="#fca5a5", highlightthickness=1)
 
@@ -643,7 +645,7 @@ class CsvStudioDialog(tk.Toplevel):
             self.tree.heading(cid, text=f"{prefix}{hdr_name}")
             self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
         for row in self.rows[:500]:
-            vals = [row[i] if i < len(row) else "" for i in range(len(self.columns))]
+            vals = tuple(row[i] if i < len(row) else "" for i in range(len(self.columns)))
             self.tree.insert("", tk.END, values=vals)
 
     def _selected_column_indices(self) -> list[int]:
