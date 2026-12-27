@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import sqlite3
 import tkinter as tk
 from pathlib import Path
@@ -8,13 +9,14 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Optional
 
 from brief_engine import write_log
-from db_core import connect_sqlite
+from db_core import connect_sqlite, init_me_db, resolve_me_db_path
 from ui_theme import PALETTE
 
 
 class CsvStudioDialog(tk.Toplevel):
     """Fullsize CSV Studio fuer Import & Export inkl. mitscrollender Spaltenleiste,
-    Drag-and-Drop, Checkboxen pro Spalte, Spalten-Nach-Vorn-Sortierung, Schema-Referenz & Pruefung."""
+    Drag-and-Drop, Checkboxen pro Spalte, Spalten-Nach-Vorn-Sortierung, Schema-Vorlagen,
+    Schema-Referenz & Pruefung."""
 
     def __init__(
         self,
@@ -59,15 +61,19 @@ class CsvStudioDialog(tk.Toplevel):
         self._drag_col_idx: Optional[int] = None
         self._drag_start_x: int = 0
         self._syncing_scroll: bool = False
+        self._schema_popup: Optional[tk.Toplevel] = None
+        self._saved_schemas: list[dict[str, Any]] = []
 
         self.v_delimiter = tk.StringVar(value=";")
         self.v_encoding = tk.StringVar(value="utf-8-sig")
         self.v_conflict = tk.StringVar(value="upsert")
         self.v_show_legacy = tk.BooleanVar(value=False)
-        self.v_preset = tk.StringVar(value="Alle Spalten")
+        self.v_schema_name = tk.StringVar(value="")
         self.v_status = tk.StringVar(value="Bereit.")
         self.v_lock_info = tk.StringVar(value="")
 
+        self._ensure_schema_store()
+        self._reload_saved_schemas()
         self._load_schema_and_examples()
         self._build_ui()
         self._refresh_lock_badge()
@@ -79,6 +85,7 @@ class CsvStudioDialog(tk.Toplevel):
         else:
             self.after(60, self._browse_import_file)
 
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.update_idletasks()
         try:
             self.grab_set()
@@ -86,8 +93,72 @@ class CsvStudioDialog(tk.Toplevel):
             pass
         self.after(80, self._force_preview_paint)
 
+    def _on_close(self) -> None:
+        self._close_schema_popup()
+        self.destroy()
+
     def _connect(self, read_only: bool = True) -> sqlite3.Connection:
         return connect_sqlite(self.db_path, read_only=read_only)
+
+    def _connect_me(self) -> sqlite3.Connection:
+        me_path = resolve_me_db_path()
+        init_me_db(me_path)
+        return connect_sqlite(me_path, read_only=False)
+
+    def _ensure_schema_store(self) -> None:
+        try:
+            conn = self._connect_me()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS csv_studio_schemas (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            table_name TEXT NOT NULL,
+                            name TEXT NOT NULL,
+                            payload_json TEXT NOT NULL,
+                            aktualisiert_am TEXT DEFAULT (datetime('now', 'localtime')),
+                            UNIQUE(table_name, name)
+                        )
+                        """
+                    )
+            finally:
+                conn.close()
+        except Exception as exc:
+            write_log("WARN", f"CsvStudio Schema-Speicher konnte nicht initialisiert werden: {exc}")
+
+    def _reload_saved_schemas(self) -> None:
+        self._saved_schemas = []
+        try:
+            conn = self._connect_me()
+            try:
+                rows = conn.execute(
+                    "SELECT id, name, payload_json FROM csv_studio_schemas "
+                    "WHERE table_name = ? ORDER BY name COLLATE NOCASE",
+                    (self.table_name,),
+                ).fetchall()
+                self._saved_schemas = [dict(r) for r in rows]
+            finally:
+                conn.close()
+        except Exception as exc:
+            write_log("WARN", f"CsvStudio Schemas konnten nicht geladen werden: {exc}")
+        if self._schema_popup is not None and self._schema_popup.winfo_exists():
+            self._rebuild_schema_popup_rows()
+
+    def _current_schema_payload(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for idx, col in enumerate(self.columns):
+            name = self.header_vars[idx].get().strip() if idx < len(self.header_vars) else col
+            enabled = bool(self.header_enabled_vars[idx].get()) if idx < len(self.header_enabled_vars) else True
+            items.append({"name": name or col, "enabled": enabled})
+        return items
+
+    def _canonical_payload_json(self, payload: list[dict[str, Any]]) -> str:
+        normalized = [
+            {"name": str(it.get("name") or "").strip(), "enabled": bool(it.get("enabled", True))}
+            for it in payload
+        ]
+        return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
 
     def _load_schema_and_examples(self) -> None:
         conn = self._connect(read_only=True)
@@ -192,23 +263,43 @@ class CsvStudioDialog(tk.Toplevel):
         ttk.Label(top, text="Enc:").pack(side=tk.LEFT, padx=(2, 2))
         ttk.Combobox(
             top, textvariable=self.v_encoding, state="readonly", width=9, values=["utf-8-sig", "cp1252", "utf-8"]
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        ).pack(side=tk.LEFT, padx=(0, 8))
 
-        ttk.Label(top, text="Vorlage:").pack(side=tk.LEFT, padx=(2, 2))
-        self.cmb_preset = ttk.Combobox(
+        # Beruhigter Aktionen-Button (Markierte nach vorn / Reset / Alle an / Alle aus)
+        actions_btn = ttk.Menubutton(top, text="Aktionen")
+        actions_menu = tk.Menu(actions_btn, tearoff=False)
+        actions_menu.add_command(label="Markierte nach vorn", command=self._move_checked_columns_to_front)
+        actions_menu.add_command(label="Reset (Standardreihenfolge)", command=self._reset_columns)
+        actions_menu.add_separator()
+        actions_menu.add_command(label="Alle aktivieren (☑)", command=lambda: self._set_all_col_checks(True))
+        actions_menu.add_command(label="Alle deaktivieren (☐)", command=lambda: self._set_all_col_checks(False))
+        actions_btn["menu"] = actions_menu
+        actions_btn.pack(side=tk.LEFT, padx=(0, 10))
+
+        # Schema-Vorlagen: beim Oeffnen leer, eigener Name tippbar, Dropdown mit × zum Loeschen, gruener Haken zum Speichern
+        ttk.Label(top, text="Schema:").pack(side=tk.LEFT, padx=(0, 4))
+        self.ent_schema = ttk.Entry(top, textvariable=self.v_schema_name, width=18)
+        self.ent_schema.pack(side=tk.LEFT, padx=(0, 2))
+        self.ent_schema.bind("<Return>", lambda _e: self._save_current_schema())
+
+        self.btn_schema_popup = ttk.Button(top, text="▼", width=3, command=self._toggle_schema_popup)
+        self.btn_schema_popup.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.btn_save_schema = tk.Button(
             top,
-            textvariable=self.v_preset,
-            state="readonly",
-            width=13,
-            values=self._preset_options_for_table(),
+            text="✓",
+            command=self._save_current_schema,
+            bg="#15803d",
+            activebackground="#166534",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10, "bold"),
+            padx=7,
+            pady=1,
+            cursor="hand2",
         )
-        self.cmb_preset.pack(side=tk.LEFT, padx=(0, 6))
-        self.cmb_preset.bind("<<ComboboxSelected>>", self._apply_preset)
-
-        ttk.Button(top, text="Markierte nach vorn", command=self._move_checked_columns_to_front).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(top, text="Reset", command=self._reset_columns).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(top, text="Alle ☑", command=lambda: self._set_all_col_checks(True)).pack(side=tk.LEFT, padx=(0, 2))
-        ttk.Button(top, text="Alle ☐", command=lambda: self._set_all_col_checks(False)).pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_save_schema.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_exec_top = ttk.Button(top, text=exec_label, style="Primary.TButton", command=exec_cmd)
         self.btn_exec_top.pack(side=tk.RIGHT, padx=(6, 0))
@@ -301,12 +392,324 @@ class CsvStudioDialog(tk.Toplevel):
         bottom.grid(row=2, column=0, sticky="ew")
 
         ttk.Label(bottom, textvariable=self.v_status, style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Button(bottom, text="Abbrechen", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(bottom, text="Abbrechen", command=self._on_close).pack(side=tk.RIGHT)
         self.btn_exec = ttk.Button(bottom, text=exec_label, style="Primary.TButton", command=exec_cmd)
         self.btn_exec.pack(side=tk.RIGHT, padx=(0, 8))
 
         ttk.Separator(bottom, orient=tk.VERTICAL).pack(side=tk.RIGHT, fill=tk.Y, padx=10)
         ttk.Button(bottom, text="DaBa entsperren…", command=self._unlock_db_clicked).pack(side=tk.RIGHT)
+
+    # ------------------------------------------------------ Schema-Vorlagen Popup
+    def _close_schema_popup(self) -> None:
+        if self._schema_popup is not None:
+            try:
+                if self._schema_popup.winfo_exists():
+                    self._schema_popup.destroy()
+            except Exception:
+                pass
+            self._schema_popup = None
+
+    def _toggle_schema_popup(self) -> None:
+        if self._schema_popup is not None and self._schema_popup.winfo_exists():
+            self._close_schema_popup()
+            return
+
+        self._reload_saved_schemas()
+        self.update_idletasks()
+
+        pop = tk.Toplevel(self)
+        pop.wm_overrideredirect(True)
+        pop.configure(bg=PALETTE["border_strong"], padx=1, pady=1)
+
+        x = self.ent_schema.winfo_rootx()
+        y = self.btn_schema_popup.winfo_rooty() + self.btn_schema_popup.winfo_height() + 2
+        w = max(290, (self.btn_save_schema.winfo_rootx() + self.btn_save_schema.winfo_width()) - x)
+        pop.wm_geometry(f"{w}x250+{x}+{y}")
+
+        top_hdr = tk.Frame(pop, bg=PALETTE["bg_subtle"], padx=6, pady=3)
+        top_hdr.pack(fill=tk.X)
+        tk.Label(
+            top_hdr,
+            text="Schema-Vorlagen (Klick = Laden · × = Löschen)",
+            bg=PALETTE["bg_subtle"],
+            fg=PALETTE["text"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            top_hdr,
+            text="×",
+            relief=tk.FLAT,
+            bg=PALETTE["bg_subtle"],
+            fg=PALETTE["text_muted"],
+            font=("Segoe UI", 9, "bold"),
+            command=self._close_schema_popup,
+        ).pack(side=tk.RIGHT)
+
+        inner = tk.Frame(pop, bg=PALETTE["bg_surface"])
+        inner.pack(fill=tk.BOTH, expand=True)
+        inner.columnconfigure(0, weight=1)
+        inner.rowconfigure(0, weight=1)
+
+        canvas = tk.Canvas(inner, bg=PALETTE["bg_surface"], highlightthickness=0)
+        sb = ttk.Scrollbar(inner, orient="vertical", command=canvas.yview)
+        rows_frame = tk.Frame(canvas, bg=PALETTE["bg_surface"])
+        rows_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+
+        self._schema_popup = pop
+        self._schema_rows_frame = rows_frame
+        self._rebuild_schema_popup_rows()
+
+        pop.lift()
+        try:
+            pop.attributes("-topmost", True)
+            pop.after(120, lambda: pop.winfo_exists() and pop.attributes("-topmost", False))
+        except Exception:
+            pass
+        pop.bind("<Escape>", lambda _e: self._close_schema_popup())
+
+    def _rebuild_schema_popup_rows(self) -> None:
+        if not hasattr(self, "_schema_rows_frame") or not self._schema_rows_frame.winfo_exists():
+            return
+        for w in self._schema_rows_frame.winfo_children():
+            w.destroy()
+
+        builtins = self._builtin_presets_for_table()
+        for preset_name in builtins:
+            row = tk.Frame(self._schema_rows_frame, bg=PALETTE["bg_surface"], padx=6, pady=2)
+            row.pack(fill=tk.X)
+            tk.Button(
+                row,
+                text=f"[Standard] {preset_name}",
+                anchor="w",
+                relief=tk.FLAT,
+                bg=PALETTE["bg_surface"],
+                activebackground=PALETTE["accent_soft"],
+                fg=PALETTE["text_muted"],
+                font=("Segoe UI", 9),
+                command=lambda pn=preset_name: self._apply_builtin_preset(pn),
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            tk.Frame(self._schema_rows_frame, bg=PALETTE["bg_subtle"], height=1).pack(fill=tk.X)
+
+        if not self._saved_schemas:
+            tk.Label(
+                self._schema_rows_frame,
+                text="(Noch keine eigenen Schemas gespeichert)",
+                bg=PALETTE["bg_surface"],
+                fg=PALETTE["text_muted"],
+                pady=8,
+                font=("Segoe UI", 8),
+            ).pack(fill=tk.X)
+            return
+
+        for rec in self._saved_schemas:
+            sname = str(rec["name"])
+            row = tk.Frame(self._schema_rows_frame, bg=PALETTE["bg_surface"], padx=6, pady=2)
+            row.pack(fill=tk.X)
+
+            tk.Button(
+                row,
+                text=sname,
+                anchor="w",
+                relief=tk.FLAT,
+                bg=PALETTE["bg_surface"],
+                activebackground=PALETTE["accent_soft"],
+                fg=PALETTE["text"],
+                font=("Segoe UI", 9),
+                command=lambda r=rec: self._apply_saved_schema(r),
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            tk.Button(
+                row,
+                text="×",
+                width=2,
+                relief=tk.FLAT,
+                bg=PALETTE["danger_hover"],
+                fg=PALETTE["danger"],
+                activebackground="#fecaca",
+                font=("Segoe UI", 9, "bold"),
+                command=lambda n=sname: self._delete_saved_schema(n),
+            ).pack(side=tk.RIGHT, padx=(2, 0))
+
+            tk.Frame(self._schema_rows_frame, bg=PALETTE["bg_subtle"], height=1).pack(fill=tk.X)
+
+    def _save_current_schema(self) -> None:
+        if not self.columns:
+            messagebox.showwarning("Keine Spalten", "Es sind noch keine Spalten geladen.", parent=self)
+            return
+        name = self.v_schema_name.get().strip()
+        if not name:
+            messagebox.showwarning("Name fehlt", "Bitte zuerst einen Namen für das neue Schema eingeben.", parent=self)
+            self.ent_schema.focus_set()
+            return
+
+        payload = self._current_schema_payload()
+        payload_json = self._canonical_payload_json(payload)
+
+        self._reload_saved_schemas()
+        # Inhalts-Duplikat abfangen
+        for existing in self._saved_schemas:
+            ex_name = str(existing["name"])
+            ex_json = str(existing["payload_json"])
+            if ex_json == payload_json:
+                if ex_name.lower() == name.lower():
+                    messagebox.showinfo(
+                        "Bereits gespeichert",
+                        f"Das Schema „{ex_name}“ ist mit genau diesem Inhalt bereits gespeichert.",
+                        parent=self,
+                    )
+                else:
+                    messagebox.showwarning(
+                        "Inhalt bereits vorhanden",
+                        f"Genau diese Spaltenanordnung und -auswahl ist bereits unter dem Namen „{ex_name}“ gespeichert.",
+                        parent=self,
+                    )
+                return
+
+        # Namenskollision bei anderem Inhalt abfragen
+        existing_same_name = next(
+            (str(r["name"]) for r in self._saved_schemas if str(r["name"]).lower() == name.lower()),
+            None,
+        )
+        if existing_same_name is not None:
+            if not messagebox.askyesno(
+                "Schema überschreiben?",
+                f"Ein Schema namens „{existing_same_name}“ existiert bereits mit anderem Inhalt.\nÜberschreiben?",
+                parent=self,
+            ):
+                return
+            name = existing_same_name
+
+        try:
+            conn = self._connect_me()
+            try:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO csv_studio_schemas(table_name, name, payload_json) VALUES(?, ?, ?) "
+                        "ON CONFLICT(table_name, name) DO UPDATE SET "
+                        "payload_json=excluded.payload_json, aktualisiert_am=datetime('now', 'localtime')",
+                        (self.table_name, name, payload_json),
+                    )
+            finally:
+                conn.close()
+        except Exception as exc:
+            write_log("ERROR", f"CsvStudio Schema speichern fehlgeschlagen ({name}): {exc}")
+            messagebox.showerror("Speicherfehler", f"Schema konnte nicht gespeichert werden:\n{exc}", parent=self)
+            return
+
+        self._reload_saved_schemas()
+        self.v_schema_name.set(name)
+        write_log("INFO", f"CsvStudio Schema gespeichert ({self.table_name}): {name}")
+        self.v_status.set(f"Schema „{name}“ gespeichert.")
+
+    def _delete_saved_schema(self, schema_name: str) -> None:
+        parent_win = self._schema_popup if (self._schema_popup and self._schema_popup.winfo_exists()) else self
+        if not messagebox.askyesno(
+            "Schema löschen",
+            f"Schema „{schema_name}“ wirklich unwiderruflich löschen?",
+            parent=parent_win,
+        ):
+            return
+        try:
+            conn = self._connect_me()
+            try:
+                with conn:
+                    conn.execute(
+                        "DELETE FROM csv_studio_schemas WHERE table_name = ? AND name = ?",
+                        (self.table_name, schema_name),
+                    )
+            finally:
+                conn.close()
+        except Exception as exc:
+            messagebox.showerror("Löschfehler", f"Schema konnte nicht gelöscht werden:\n{exc}", parent=parent_win)
+            return
+
+        if self.v_schema_name.get().strip().lower() == schema_name.lower():
+            self.v_schema_name.set("")
+        self._reload_saved_schemas()
+        self.v_status.set(f"Schema „{schema_name}“ gelöscht.")
+
+    def _apply_saved_schema(self, rec: dict[str, Any]) -> None:
+        self._close_schema_popup()
+        if not self.columns:
+            return
+        sname = str(rec["name"])
+        try:
+            spec = json.loads(str(rec["payload_json"]))
+        except Exception as exc:
+            messagebox.showerror("Schema-Fehler", f"Schema „{sname}“ ist beschädigt:\n{exc}", parent=self)
+            return
+        if not isinstance(spec, list):
+            return
+
+        current_names = [
+            (self.header_vars[i].get().strip() or self.columns[i]) for i in range(len(self.columns))
+        ]
+        unused_indices = list(range(len(self.columns)))
+        new_order: list[int] = []
+        new_names: list[str] = []
+        new_enabled: list[bool] = []
+
+        for entry in spec:
+            target = str(entry.get("name") or "").strip()
+            flag = bool(entry.get("enabled", True))
+            match_idx = next((i for i in unused_indices if current_names[i] == target), None)
+            if match_idx is None:
+                match_idx = next((i for i in unused_indices if current_names[i].lower() == target.lower()), None)
+            if match_idx is not None:
+                unused_indices.remove(match_idx)
+                new_order.append(match_idx)
+                new_names.append(target or current_names[match_idx])
+                new_enabled.append(flag)
+
+        for rem_idx in unused_indices:
+            new_order.append(rem_idx)
+            new_names.append(current_names[rem_idx])
+            new_enabled.append(False)
+
+        self.columns = new_names
+        self.rows = [[row[i] if i < len(row) else "" for i in new_order] for row in self.rows]
+        self._rebuild_column_studio_and_tree()
+        for i, flag in enumerate(new_enabled):
+            if i < len(self.header_enabled_vars):
+                self.header_enabled_vars[i].set(flag)
+        self._validate_headers()
+        self.col_canvas.xview_moveto(0.0)
+        self.tree.xview_moveto(0.0)
+        self.v_schema_name.set(sname)
+        self.v_status.set(f"Schema „{sname}“ angewendet.")
+
+    def _builtin_presets_for_table(self) -> list[str]:
+        if self.table_name == "kunden":
+            return ["Alle Spalten", "Kontakt-Kern"]
+        if self.table_name == "katalog":
+            return ["Alle Spalten", "Katalog-Kern"]
+        return ["Alle Spalten"]
+
+    def _apply_builtin_preset(self, preset: str) -> None:
+        self._close_schema_popup()
+        if not self.header_enabled_vars:
+            return
+        if preset == "Alle Spalten":
+            for var in self.header_enabled_vars:
+                var.set(True)
+        elif preset == "Kontakt-Kern":
+            core = {"extern_key", "firma", "person", "nachname", "vorname", "strasse", "plz", "ort", "mail", "sendung_aktiv"}
+            for idx, var in enumerate(self.header_enabled_vars):
+                col_name = (self.header_vars[idx].get().strip() or self.columns[idx]).lower()
+                var.set(col_name in core)
+        elif preset == "Katalog-Kern":
+            core = {"code", "bezeichnung", "art", "gruppe_code", "basis_preis", "mwst_pct", "aktiv"}
+            for idx, var in enumerate(self.header_enabled_vars):
+                col_name = (self.header_vars[idx].get().strip() or self.columns[idx]).lower()
+                var.set(col_name in core)
+        self._validate_headers()
+        self.v_schema_name.set("")
+        self.v_status.set(f"Standard-Vorlage „{preset}“ angewendet.")
 
     def _on_tree_xview_cmd(self, *args: Any) -> None:
         self.tree.xview(*args)
@@ -494,10 +897,7 @@ class CsvStudioDialog(tk.Toplevel):
             self.header_status_labels.append(lbl_st)
 
         self._rebuild_tree()
-        if hasattr(self, "v_preset") and self.v_preset.get() != "Alle Spalten":
-            self._apply_preset()
-        else:
-            self._validate_headers()
+        self._validate_headers()
 
     def _on_drag_start(self, event: tk.Event, idx: int) -> None:
         self._drag_col_idx = idx
@@ -549,32 +949,6 @@ class CsvStudioDialog(tk.Toplevel):
                 self.header_enabled_vars[i].set(flag)
         self._validate_headers()
 
-    def _preset_options_for_table(self) -> list[str]:
-        if self.table_name == "kunden":
-            return ["Alle Spalten", "Kontakt-Kern"]
-        if self.table_name == "katalog":
-            return ["Alle Spalten", "Katalog-Kern"]
-        return ["Alle Spalten"]
-
-    def _apply_preset(self, _event: Any = None) -> None:
-        preset = self.v_preset.get() if hasattr(self, "v_preset") else "Alle Spalten"
-        if not self.header_enabled_vars:
-            return
-        if preset == "Alle Spalten":
-            for var in self.header_enabled_vars:
-                var.set(True)
-        elif preset == "Kontakt-Kern":
-            core = {"extern_key", "firma", "person", "nachname", "vorname", "strasse", "plz", "ort", "mail", "sendung_aktiv"}
-            for idx, var in enumerate(self.header_enabled_vars):
-                col_name = (self.header_vars[idx].get().strip() or self.columns[idx]).lower()
-                var.set(col_name in core)
-        elif preset == "Katalog-Kern":
-            core = {"code", "bezeichnung", "art", "gruppe_code", "basis_preis", "mwst_pct", "aktiv"}
-            for idx, var in enumerate(self.header_enabled_vars):
-                col_name = (self.header_vars[idx].get().strip() or self.columns[idx]).lower()
-                var.set(col_name in core)
-        self._validate_headers()
-
     def _validate_headers(self) -> list[str]:
         invalid: list[str] = []
         active_cnt = 0
@@ -618,14 +992,17 @@ class CsvStudioDialog(tk.Toplevel):
         self.v_status.set(f"Spalten aktiv: {active_cnt} / {len(self.columns)} · Zeilen: {len(self.rows)}")
         return invalid
 
-
     def _force_preview_paint(self) -> None:
         if not self.winfo_exists():
             return
-        if self.columns and self.rows and not self.tree.get_children():
-            self._rebuild_tree()
+        if self.columns and self.rows:
+            if not self.tree.get_children():
+                self._rebuild_tree()
+            else:
+                first_item = self.tree.get_children()[0]
+                self.tree.see(first_item)
         try:
-            self.tree.update_idletasks()
+            self.update_idletasks()
             self.col_canvas.configure(scrollregion=self.col_canvas.bbox("all"))
         except tk.TclError:
             pass
@@ -641,9 +1018,17 @@ class CsvStudioDialog(tk.Toplevel):
                 prefix = "" if flag else "[AUS] "
                 self.tree.heading(cid, text=f"{prefix}{hdr_name}")
                 self.tree.column(cid, width=165, minwidth=90, anchor=tk.W, stretch=False)
-            for row in self.rows[:500]:
+
+            first_iid: Optional[str] = None
+            for r_idx, row in enumerate(self.rows[:500]):
                 vals = tuple(row[i] if i < len(row) else "" for i in range(len(self.columns)))
-                self.tree.insert("", tk.END, values=vals)
+                iid = self.tree.insert("", tk.END, iid=f"row_{r_idx}", values=vals)
+                if first_iid is None:
+                    first_iid = iid
+
+            if first_iid is not None:
+                self.tree.see(first_iid)
+
             inserted = len(self.tree.get_children())
             if hasattr(self, "tbl_frame"):
                 self.tbl_frame.configure(text=f"Datenvorschau ({len(self.rows)} Zeilen, {inserted} Tree-Items)")
@@ -684,7 +1069,7 @@ class CsvStudioDialog(tk.Toplevel):
         if callable(self.on_completed):
             self.on_completed("export", len(self.rows))
         messagebox.showinfo("Export fertig", f"{len(self.rows)} Zeilen nach {Path(out_path).name} exportiert.", parent=self)
-        self.destroy()
+        self._on_close()
 
     def _execute_import(self) -> None:
         if self._is_read_only():
@@ -761,4 +1146,4 @@ class CsvStudioDialog(tk.Toplevel):
         if callable(self.on_completed):
             self.on_completed("import", imported)
         messagebox.showinfo("Import fertig", f"{imported} Datensaetze in {self.table_name} importiert.", parent=self)
-        self.destroy()
+        self._on_close()
