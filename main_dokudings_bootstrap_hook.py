@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-import tempfile
+import datetime
 from pathlib import Path
 
-from db_core import detect_repair_reasons, ensure_runtime_dirs, load_bootstrap, needs_first_run
+from db_core import detect_repair_reasons, ensure_runtime_dirs, get_log_path, load_bootstrap, needs_first_run
 
 
 def write_boot_log(message: str) -> None:
     try:
-        target = Path(tempfile.gettempdir()) / "dokudings_boot.log"
+        target = get_log_path().parent / "boot_trace.log"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with target.open("a", encoding="utf-8") as f:
-            f.write(message + "\n")
+            f.write(f"[{ts}] {message}\n")
     except OSError:
         pass
 
