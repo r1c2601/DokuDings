@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DokuDings"
-APP_VERSION = "v2.1"
+APP_VERSION = "v2.2"
 DEFAULT_DB_NAME = "me.db"
 DEFAULT_DATA_DB_NAME = "data.db"
 PORTABLE_MARKER = "portable.txt"
