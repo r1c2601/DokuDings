@@ -2469,13 +2469,23 @@ class PriceRecalcDialog(tk.Toplevel):
         try:
             with conn:
                 for r, eff_val in eff_rows:
+                    steig_pct = float(
+                        to_decimal(eff_val, "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+                    )
                     conn.execute(
                         """
                         UPDATE kunden
-                        SET alter_preis=?, neuer_preis=?, differenz=?, qualitaet_code=?
+                        SET alter_preis=?, neuer_preis=?, differenz=?, steigerung_prozent=?, qualitaet_code=?
                         WHERE id=?
                         """,
-                        (float(r.alter_preis), float(r.neuer_preis), float(r.differenz), r.tier_code, r.kunde_id),
+                        (
+                            float(r.alter_preis),
+                            float(r.neuer_preis),
+                            float(r.differenz),
+                            steig_pct,
+                            r.tier_code,
+                            r.kunde_id,
+                        ),
                     )
                     conn.execute(
                         """

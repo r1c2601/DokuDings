@@ -4,6 +4,7 @@ import sqlite3
 import tkinter as tk
 import traceback
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -15,6 +16,31 @@ from db_core import connect_sqlite
 from price_calc_engine import CustomerPriceItem, ensure_price_schema, load_customer_discount_groups
 from price_recalc_dialog import PriceRecalcDialog
 from ui_theme import FlatScrollbar, PALETTE
+
+
+def _format_db_date(raw: object) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(txt[:19], fmt).strftime("%d.%m.%Y")
+        except ValueError:
+            continue
+    return txt[:10]
+
+
+def _classify_position_art(kat_art: object, grp_art: object, grp_code: object) -> str:
+    for candidate in (kat_art, grp_art):
+        val = str(candidate or "").strip().lower()
+        if val in ("dienstleistung", "dl", "service"):
+            return "dienstleistung"
+        if val in ("produkt", "product", "artikel", "ware"):
+            return "produkt"
+    code = str(grp_code or "").strip().upper()
+    if code.startswith("DG"):
+        return "dienstleistung"
+    return "produkt"
 
 
 @dataclass
@@ -49,7 +75,7 @@ class VersandPuffer:
 
 
 class _PriceTabHeaderFilter:
-    """Excel-ähnliche Kopfmenü-Filter + Sortierung für die Kundenpreis-Übersicht."""
+    """Excel-ähnliche Kopfmenü-Filter + Sortierung für die Kunden-Übersicht."""
 
     def __init__(
         self,
@@ -216,18 +242,25 @@ class _PriceTabHeaderFilter:
 
 
 class PreiseAnpassungenTab(ttk.Frame):
-    """Eigener Tab für Preisberechnung, Vormerken in den VersandPuffer und Sprung zum Preis-Serienbrief."""
+    """Master-Detail-Tab für Kundenübersicht, zugeordnete Produkte/DL, Vormerken und Sprung zum Preis-Serienbrief."""
 
-    COLUMNS = ["id", "firma", "klasse", "alt", "steigerung", "neu", "diff", "vorgemerkt"]
+    COLUMNS = ["firma", "person", "prod_cnt", "dl_cnt", "vorgemerkt"]
     HEADERS = {
-        "id": "ID",
         "firma": "Firma / Kunde",
-        "klasse": "Klasse",
-        "alt": "Alt (€)",
-        "steigerung": "Steigerung %",
-        "neu": "Neu (€)",
-        "diff": "Diff (€)",
+        "person": "Ansprechpartner",
+        "prod_cnt": "Prod.",
+        "dl_cnt": "DL",
         "vorgemerkt": "Vorgemerkt",
+    }
+
+    POS_COLUMNS = ["label", "art", "gruppe", "basis", "delta", "mwst"]
+    POS_HEADERS = {
+        "label": "Bezeichnung",
+        "art": "Art",
+        "gruppe": "Gruppe",
+        "basis": "Basis (€)",
+        "delta": "Kunde Δ%",
+        "mwst": "MwSt.",
     }
 
     def __init__(
@@ -249,6 +282,7 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.on_unlock_request = on_unlock_request
 
         self._rows: list[dict[str, object]] = []
+        self._positions_by_kunde: dict[int, list[dict[str, object]]] = {}
         self._write_widgets: list[tk.Widget] = []
         self._detail_visible: bool = True
 
@@ -337,7 +371,8 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         self.paned.grid(row=1, column=0, sticky="nsew")
 
-        table_frame = ttk.LabelFrame(self.paned, text="Kundenpreis-Übersicht", padding=6)
+        # Master: schlanke Kundenliste links
+        table_frame = ttk.LabelFrame(self.paned, text="Kunden-Übersicht", padding=6)
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(1, weight=1)
 
@@ -346,7 +381,7 @@ class PreiseAnpassungenTab(ttk.Frame):
 
         ttk.Label(filter_row, text="Suche:").pack(side=tk.LEFT, padx=(0, 4))
         self.var_search = tk.StringVar()
-        ent_search = ttk.Entry(filter_row, textvariable=self.var_search, width=24)
+        ent_search = ttk.Entry(filter_row, textvariable=self.var_search, width=22)
         ent_search.pack(side=tk.LEFT, padx=(0, 8))
         ent_search.bind("<KeyRelease>", lambda _e: self._render_tree())
 
@@ -373,25 +408,28 @@ class PreiseAnpassungenTab(ttk.Frame):
             selectmode="extended",
         )
         widths = {
-            "id": 58,
-            "firma": 205,
-            "klasse": 65,
-            "alt": 88,
-            "steigerung": 96,
-            "neu": 88,
-            "diff": 88,
+            "firma": 210,
+            "person": 150,
+            "prod_cnt": 58,
+            "dl_cnt": 52,
             "vorgemerkt": 88,
         }
         for col in self.COLUMNS:
-            anchor = tk.W if col == "firma" else tk.E if col in ("alt", "steigerung", "neu", "diff") else tk.CENTER
+            anchor = tk.W if col in ("firma", "person") else tk.CENTER
             self.tree.heading(col, text=self.HEADERS[col])
-            self.tree.column(col, width=widths[col], minwidth=52, anchor=anchor, stretch=False)
+            self.tree.column(
+                col,
+                width=widths[col],
+                minwidth=48 if col in ("prod_cnt", "dl_cnt") else 80,
+                anchor=anchor,
+                stretch=(col == "firma"),
+            )
 
         self.header_filter = _PriceTabHeaderFilter(
             tree=self.tree,
             columns=self.COLUMNS,
             headers=self.HEADERS,
-            text_columns={"id", "firma"},
+            text_columns={"firma", "person"},
             on_change=self._render_tree,
         )
         self.header_filter.register_reset_button(self.btn_reset_filters)
@@ -409,12 +447,14 @@ class PreiseAnpassungenTab(ttk.Frame):
         ysb.grid(row=1, column=1, sticky="ns")
         xsb.grid(row=2, column=0, sticky="ew")
 
-        self.detail_panel = ttk.Frame(self.paned, padding=(8, 0, 0, 0), width=290)
+        # Detail: Kunden-Rahmendaten + Produkt-/DL-Tabelle rechts
+        self.detail_panel = ttk.Frame(self.paned, padding=(8, 0, 0, 0), width=470)
         self.detail_panel.columnconfigure(0, weight=1)
+        self.detail_panel.rowconfigure(2, weight=1)
         self._build_detail_panel(self.detail_panel)
 
-        self.paned.add(table_frame, weight=3)
-        self.paned.add(self.detail_panel, weight=1)
+        self.paned.add(table_frame, weight=2)
+        self.paned.add(self.detail_panel, weight=3)
 
         self.refresh_buffer_status()
 
@@ -425,38 +465,71 @@ class PreiseAnpassungenTab(ttk.Frame):
         ttk.Label(hdr, text="Kunden-Detail", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Button(hdr, text="×", width=3, command=self._toggle_detail_panel).grid(row=0, column=1, sticky="e")
 
-        box = ttk.LabelFrame(parent, text="Preis & Vormerkung", padding=8)
+        box = ttk.LabelFrame(parent, text="Kunden-Rahmendaten", padding=8)
         box.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         box.columnconfigure(1, weight=1)
 
         self._detail_vars: dict[str, tk.StringVar] = {
             "kunde": tk.StringVar(value="–"),
-            "klasse": tk.StringVar(value="–"),
-            "alt": tk.StringVar(value="–"),
-            "neu": tk.StringVar(value="–"),
-            "diff": tk.StringVar(value="–"),
-            "vorgemerkt": tk.StringVar(value="–"),
+            "ort": tk.StringVar(value="–"),
+            "mail": tk.StringVar(value="–"),
+            "mwst_std": tk.StringVar(value="–"),
             "rabatte": tk.StringVar(value="–"),
-            "positionen": tk.StringVar(value="–"),
+            "skonto": tk.StringVar(value="–"),
             "historie": tk.StringVar(value="–"),
         }
 
         rows_spec = [
             ("Kunde:", "kunde"),
-            ("Klasse:", "klasse"),
-            ("Alt:", "alt"),
-            ("Neu:", "neu"),
-            ("Differenz:", "diff"),
-            ("Vorgemerkt:", "vorgemerkt"),
-            ("Rabatte/Skonto:", "rabatte"),
-            ("Positionen:", "positionen"),
+            ("Ort:", "ort"),
+            ("E-Mail:", "mail"),
+            ("MwSt.-Standard:", "mwst_std"),
+            ("Rabatte:", "rabatte"),
+            ("Skonto:", "skonto"),
             ("Letzte Buchung:", "historie"),
         ]
         for idx, (lbl, key) in enumerate(rows_spec):
-            ttk.Label(box, text=lbl, style="Muted.TLabel").grid(row=idx, column=0, sticky="nw", pady=2, padx=(0, 6))
-            ttk.Label(box, textvariable=self._detail_vars[key], wraplength=185, justify=tk.LEFT).grid(
+            ttk.Label(box, text=lbl, style="Muted.TLabel").grid(row=idx, column=0, sticky="nw", pady=2, padx=(0, 8))
+            ttk.Label(box, textvariable=self._detail_vars[key], wraplength=340, justify=tk.LEFT).grid(
                 row=idx, column=1, sticky="w", pady=2
             )
+
+        self.pos_box = ttk.LabelFrame(parent, text="Produkte & Dienstleistungen", padding=6)
+        self.pos_box.grid(row=2, column=0, sticky="nsew")
+        self.pos_box.columnconfigure(0, weight=1)
+        self.pos_box.rowconfigure(0, weight=1)
+
+        self.pos_tree = ttk.Treeview(
+            self.pos_box,
+            columns=self.POS_COLUMNS,
+            show="headings",
+            selectmode="browse",
+        )
+        pos_widths = {
+            "label": 175,
+            "art": 74,
+            "gruppe": 66,
+            "basis": 82,
+            "delta": 78,
+            "mwst": 102,
+        }
+        for col in self.POS_COLUMNS:
+            anchor = tk.W if col in ("label", "gruppe") else tk.E if col in ("basis", "delta") else tk.CENTER
+            self.pos_tree.heading(col, text=self.POS_HEADERS[col])
+            self.pos_tree.column(
+                col,
+                width=pos_widths[col],
+                minwidth=55,
+                anchor=anchor,
+                stretch=(col == "label"),
+            )
+
+        self.pos_tree.grid(row=0, column=0, sticky="nsew")
+        pysb = FlatScrollbar(self.pos_box, orient="vertical", command=self.pos_tree.yview)
+        pxsb = FlatScrollbar(self.pos_box, orient="horizontal", command=self.pos_tree.xview)
+        self.pos_tree.configure(yscrollcommand=pysb.set, xscrollcommand=pxsb.set)
+        pysb.grid(row=0, column=1, sticky="ns")
+        pxsb.grid(row=1, column=0, sticky="ew")
 
     def _toggle_detail_panel(self) -> None:
         if self._detail_visible:
@@ -464,7 +537,7 @@ class PreiseAnpassungenTab(ttk.Frame):
             self._detail_visible = False
             self.btn_toggle_detail.configure(text="Details einblenden")
         else:
-            self.paned.add(self.detail_panel, weight=1)
+            self.paned.add(self.detail_panel, weight=3)
             self._detail_visible = True
             self.btn_toggle_detail.configure(text="Details ausblenden")
             self._refresh_detail_panel()
@@ -476,6 +549,8 @@ class PreiseAnpassungenTab(ttk.Frame):
         if not sel:
             for v in self._detail_vars.values():
                 v.set("–")
+            self.pos_box.configure(text="Produkte & Dienstleistungen")
+            self.pos_tree.delete(*self.pos_tree.get_children())
             return
         try:
             kid = int(sel[0])
@@ -486,52 +561,85 @@ class PreiseAnpassungenTab(ttk.Frame):
         if not rec:
             return
 
-        staged_ids = {int(x["id"]) for x in self.puffer.price_change_customers if "id" in x}
-        self._detail_vars["kunde"].set(f"{rec['firma']} (#{kid})")
-        self._detail_vars["klasse"].set(str(rec["klasse"] or "–"))
-        self._detail_vars["alt"].set(f"{float(rec['alt']):.2f} €")
-        self._detail_vars["neu"].set(f"{float(rec['neu']):.2f} €")
-        self._detail_vars["diff"].set(f"{float(rec['diff']):+.2f} €")
-        self._detail_vars["vorgemerkt"].set("Ja (Preisänderung)" if kid in staged_ids else "Nein")
+        plz = str(rec.get("plz") or "").strip()
+        ort = str(rec.get("ort") or "").strip()
+        ort_txt = " ".join(p for p in (plz, ort) if p) or "–"
+        mail_txt = str(rec.get("mail") or "").strip() or "– (fehlt)"
+        brutto_std = bool(rec.get("brutto_aktiv", False))
+
+        self._detail_vars["kunde"].set(str(rec["firma"] or "–"))
+        self._detail_vars["ort"].set(ort_txt)
+        self._detail_vars["mail"].set(mail_txt)
+        self._detail_vars["mwst_std"].set("Brutto" if brutto_std else "Netto")
+
+        # Produkte & Dienstleistungen aus geladenem Cache füllen
+        positions = self._positions_by_kunde.get(kid, [])
+        self.pos_box.configure(text=f"Produkte & Dienstleistungen ({len(positions)})")
+        self.pos_tree.delete(*self.pos_tree.get_children())
+        for idx, pos in enumerate(positions):
+            art_disp = "DL" if pos["art"] == "dienstleistung" else "Produkt"
+            basis_val = float(pos["basis"])
+            delta_val = float(pos["delta_pct"])
+            pos_brutto = pos["brutto_aktiv"]
+            eff_brutto = brutto_std if pos_brutto is None else bool(pos_brutto)
+            mwst_pct = float(pos["mwst_pct"])
+            mwst_txt = f"{mwst_pct:.2f}% (Brutto)" if eff_brutto else "Netto"
+            self.pos_tree.insert(
+                "",
+                tk.END,
+                iid=f"pos_{kid}_{idx}",
+                values=(
+                    str(pos["label"]),
+                    art_disp,
+                    str(pos["gruppe"] or "–"),
+                    f"{basis_val:.2f}",
+                    f"{delta_val:+.2f}%",
+                    mwst_txt,
+                ),
+            )
 
         db_path = self.get_db_path()
         if not db_path or not Path(db_path).exists():
             self._detail_vars["rabatte"].set("–")
-            self._detail_vars["positionen"].set("–")
+            self._detail_vars["skonto"].set("–")
             self._detail_vars["historie"].set("–")
             return
 
-        rab_txt = "keine (0 %)"
+        rab_list: list[str] = []
+        skonto_list: list[str] = []
         try:
             groups = load_customer_discount_groups(Path(db_path), kid)
-            if groups:
-                rab_txt = ", ".join(f"{g.name} (-{g.prozent} %)" for g in groups)
+            for g in groups:
+                entry_txt = f"{g.name} (-{g.prozent} %)"
+                if str(g.typ or "").upper() == "SKONTO":
+                    skonto_list.append(entry_txt)
+                else:
+                    rab_list.append(entry_txt)
         except Exception:
             pass
-        self._detail_vars["rabatte"].set(rab_txt)
+        self._detail_vars["rabatte"].set(", ".join(rab_list) if rab_list else "keine")
+        self._detail_vars["skonto"].set(", ".join(skonto_list) if skonto_list else "keines")
 
-        pos_txt = "nicht erfasst"
         hist_txt = "keine Buchung"
         conn = self._connect(read_only=True)
         try:
             tbls = {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "kunden_preise" in tbls:
-                row = conn.execute("SELECT COUNT(*) AS cnt FROM kunden_preise WHERE kunde_id=?", (kid,)).fetchone()
-                cnt = int(row["cnt"] or 0) if row else 0
-                pos_txt = f"{cnt} Position(en)" if cnt > 0 else "0 Positionen"
             if "preis_historie" in tbls:
+                h_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(preis_historie)").fetchall()}
+                date_expr = "erstellt_am" if "erstellt_am" in h_cols else "'' AS erstellt_am"
                 h_row = conn.execute(
-                    "SELECT jahr, quelle FROM preis_historie WHERE kunde_id=? ORDER BY id DESC LIMIT 1",
+                    f"SELECT jahr, {date_expr} FROM preis_historie WHERE kunde_id=? ORDER BY id DESC LIMIT 1",
                     (kid,),
                 ).fetchone()
                 if h_row:
-                    parts = [p for p in (str(h_row["jahr"] or "").strip(), str(h_row["quelle"] or "").strip()) if p]
+                    jahr_str = str(h_row["jahr"] or "").strip()
+                    date_str = _format_db_date(h_row["erstellt_am"])
+                    parts = [p for p in (jahr_str, date_str) if p]
                     hist_txt = " · ".join(parts) if parts else "vorhanden"
         except Exception:
             pass
         finally:
             conn.close()
-        self._detail_vars["positionen"].set(pos_txt)
         self._detail_vars["historie"].set(hist_txt)
 
     def refresh_buffer_status(self) -> None:
@@ -545,10 +653,78 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.var_only_changed.set(False)
         self.header_filter.clear_all()
 
+    def _load_positions_cache(self, conn: sqlite3.Connection) -> dict[int, list[dict[str, object]]]:
+        grouped: dict[int, list[dict[str, object]]] = {}
+        tbls = {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "kunden_preise" not in tbls:
+            return grouped
+
+        kp_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden_preise)").fetchall()}
+        has_kat = "katalog" in tbls and "katalog_id" in kp_cols
+        has_pg = "preis_gruppen" in tbls and "gruppe_code" in kp_cols
+
+        grp_expr = "kp.gruppe_code" if "gruppe_code" in kp_cols else "NULL AS gruppe_code"
+        snap_expr = (
+            "COALESCE(kp.katalog_preis_snapshot, kp.base_price, 0)"
+            if "katalog_preis_snapshot" in kp_cols
+            else "COALESCE(kp.base_price, 0)"
+        )
+        delta_expr = "COALESCE(kp.kunden_delta_pct, 0)" if "kunden_delta_pct" in kp_cols else "0"
+        mwst_expr = "COALESCE(kp.mwst_pct, 0)" if "mwst_pct" in kp_cols else "0"
+        brutto_expr = "kp.brutto_aktiv" if "brutto_aktiv" in kp_cols else "NULL"
+
+        kat_art_expr = "k.art AS kat_art" if has_kat else "NULL AS kat_art"
+        kat_grp_expr = "k.gruppe_code AS kat_grp" if has_kat else "NULL AS kat_grp"
+        pg_art_expr = "pg.art AS pg_art" if has_pg else "NULL AS pg_art"
+
+        joins = []
+        if has_kat:
+            joins.append("LEFT JOIN katalog k ON k.id = kp.katalog_id")
+        if has_pg:
+            joins.append("LEFT JOIN preis_gruppen pg ON UPPER(pg.code) = UPPER(kp.gruppe_code)")
+        join_sql = "\n".join(joins)
+
+        rows = conn.execute(
+            f"""
+            SELECT kp.kunde_id,
+                   COALESCE(kp.position_label, 'Position') AS position_label,
+                   {grp_expr},
+                   {snap_expr} AS basis_preis,
+                   {delta_expr} AS delta_pct,
+                   {mwst_expr} AS mwst_pct,
+                   {brutto_expr} AS brutto_aktiv,
+                   {kat_art_expr},
+                   {kat_grp_expr},
+                   {pg_art_expr}
+            FROM kunden_preise kp
+            {join_sql}
+            ORDER BY kp.kunde_id, kp.sort_order, kp.id
+            """
+        ).fetchall()
+
+        for r in rows:
+            kid = int(r["kunde_id"])
+            grp_code = str(r["gruppe_code"] or r["kat_grp"] or "").strip().upper()
+            art = _classify_position_art(r["kat_art"], r["pg_art"], grp_code)
+            brutto_raw = r["brutto_aktiv"]
+            grouped.setdefault(kid, []).append(
+                {
+                    "label": str(r["position_label"] or "Position"),
+                    "art": art,
+                    "gruppe": grp_code,
+                    "basis": float(r["basis_preis"] or 0.0),
+                    "delta_pct": float(r["delta_pct"] or 0.0),
+                    "mwst_pct": float(r["mwst_pct"] or 0.0),
+                    "brutto_aktiv": None if brutto_raw is None else bool(brutto_raw),
+                }
+            )
+        return grouped
+
     def reload_data(self) -> None:
         db_path = self.get_db_path()
         if db_path is None or not Path(db_path).exists():
             self._rows = []
+            self._positions_by_kunde = {}
             self._render_tree()
             return
 
@@ -559,6 +735,18 @@ class PreiseAnpassungenTab(ttk.Frame):
                 with conn:
                     ensure_price_schema(conn)
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kunden)").fetchall()}
+            person_expr = "COALESCE(person, '')" if "person" in cols else "''"
+            plz_expr = "COALESCE(plz, '')" if "plz" in cols else "''"
+            ort_expr = "COALESCE(ort, '')" if "ort" in cols else "''"
+            if "mail" in cols and "email" in cols:
+                mail_expr = "COALESCE(NULLIF(TRIM(mail), ''), NULLIF(TRIM(email), ''), '')"
+            elif "mail" in cols:
+                mail_expr = "COALESCE(mail, '')"
+            elif "email" in cols:
+                mail_expr = "COALESCE(email, '')"
+            else:
+                mail_expr = "''"
+            brutto_expr = "COALESCE(brutto_aktiv, 0)" if "brutto_aktiv" in cols else "0"
             steig_expr = "COALESCE(steigerung_prozent, 0)" if "steigerung_prozent" in cols else "0"
             alt_expr = "COALESCE(alter_preis, 0)" if "alter_preis" in cols else "0"
             neu_expr = "COALESCE(neuer_preis, 0)" if "neuer_preis" in cols else "0"
@@ -567,7 +755,13 @@ class PreiseAnpassungenTab(ttk.Frame):
 
             rows = conn.execute(
                 f"""
-                SELECT id, COALESCE(firma, '') AS firma,
+                SELECT id,
+                       COALESCE(firma, '') AS firma,
+                       {person_expr} AS person,
+                       {plz_expr} AS plz,
+                       {ort_expr} AS ort,
+                       {mail_expr} AS mail,
+                       {brutto_expr} AS brutto_aktiv,
                        {klasse_expr} AS klasse,
                        {alt_expr} AS alt_preis,
                        {steig_expr} AS steigerung,
@@ -577,21 +771,34 @@ class PreiseAnpassungenTab(ttk.Frame):
                 ORDER BY firma COLLATE NOCASE, id
                 """
             ).fetchall()
+            self._positions_by_kunde = self._load_positions_cache(conn)
         finally:
             conn.close()
 
-        self._rows = [
-            {
-                "id": int(r["id"]),
-                "firma": str(r["firma"]),
-                "klasse": str(r["klasse"]),
-                "alt": float(r["alt_preis"] or 0.0),
-                "steigerung": float(r["steigerung"] or 0.0),
-                "neu": float(r["neuer_preis"] or 0.0),
-                "diff": float(r["differenz"] or 0.0),
-            }
-            for r in rows
-        ]
+        self._rows = []
+        for r in rows:
+            kid = int(r["id"])
+            positions = self._positions_by_kunde.get(kid, [])
+            prod_cnt = sum(1 for p in positions if p["art"] != "dienstleistung")
+            dl_cnt = sum(1 for p in positions if p["art"] == "dienstleistung")
+            self._rows.append(
+                {
+                    "id": kid,
+                    "firma": str(r["firma"]),
+                    "person": str(r["person"]),
+                    "plz": str(r["plz"]),
+                    "ort": str(r["ort"]),
+                    "mail": str(r["mail"]),
+                    "brutto_aktiv": bool(r["brutto_aktiv"]),
+                    "prod_cnt": prod_cnt,
+                    "dl_cnt": dl_cnt,
+                    "klasse": str(r["klasse"]),
+                    "alt": float(r["alt_preis"] or 0.0),
+                    "steigerung": float(r["steigerung"] or 0.0),
+                    "neu": float(r["neuer_preis"] or 0.0),
+                    "diff": float(r["differenz"] or 0.0),
+                }
+            )
         self._render_tree()
 
     def _render_tree(self) -> None:
@@ -608,17 +815,16 @@ class PreiseAnpassungenTab(ttk.Frame):
 
             if only_changed and not is_changed:
                 continue
-            if needle and needle not in str(r["firma"]).lower() and needle not in str(kid):
-                continue
+            if needle:
+                haystack = f"{r['firma']} {r['person']} {r['ort']} {kid}".lower()
+                if needle not in haystack:
+                    continue
 
             disp = {
-                "id": str(kid),
                 "firma": str(r["firma"]),
-                "klasse": str(r["klasse"]),
-                "alt": f"{float(r['alt']):.2f}",
-                "steigerung": f"{float(r['steigerung']):.2f}",
-                "neu": f"{float(r['neu']):.2f}",
-                "diff": f"{diff:+.2f}",
+                "person": str(r["person"]),
+                "prod_cnt": str(int(r["prod_cnt"])),
+                "dl_cnt": str(int(r["dl_cnt"])),
                 "vorgemerkt": "Ja" if is_staged else "Nein",
             }
             if not self.header_filter.matches(disp):
@@ -633,13 +839,13 @@ class PreiseAnpassungenTab(ttk.Frame):
 
         sort_col = self.header_filter.sort_col
         if sort_col:
-            numeric_cols = {"id", "klasse", "alt", "steigerung", "neu", "diff"}
+            numeric_cols = {"prod_cnt", "dl_cnt"}
 
             def sort_key(entry: tuple[dict[str, object], dict[str, str], list[str]]):
                 rec, disp, _ = entry
                 if sort_col in numeric_cols:
                     try:
-                        return Decimal(str(rec.get(sort_col, "0")).replace(",", "."))
+                        return Decimal(str(rec.get(sort_col, "0")))
                     except Exception:
                         return Decimal("0")
                 return disp.get(sort_col, "").lower()
@@ -655,13 +861,10 @@ class PreiseAnpassungenTab(ttk.Frame):
                 tk.END,
                 iid=str(kid),
                 values=(
-                    disp["id"],
                     disp["firma"],
-                    disp["klasse"],
-                    disp["alt"],
-                    disp["steigerung"],
-                    disp["neu"],
-                    disp["diff"],
+                    disp["person"],
+                    disp["prod_cnt"],
+                    disp["dl_cnt"],
                     disp["vorgemerkt"],
                 ),
                 tags=tags,
