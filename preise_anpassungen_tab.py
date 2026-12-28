@@ -399,7 +399,6 @@ class PreiseAnpassungenTab(ttk.Frame):
         self.paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         self.paned.grid(row=1, column=0, sticky="nsew")
 
-        # Master: schlanke Kundenliste links
         table_frame = ttk.LabelFrame(self.paned, text="Kunden-Übersicht", padding=6)
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(1, weight=1)
@@ -475,7 +474,6 @@ class PreiseAnpassungenTab(ttk.Frame):
         ysb.grid(row=1, column=1, sticky="ns")
         xsb.grid(row=2, column=0, sticky="ew")
 
-        # Detail: Kunden-Rahmendaten + Produkt-/DL-Tabelle rechts
         self.detail_panel = ttk.Frame(self.paned, padding=(8, 0, 0, 0), width=470)
         self.detail_panel.columnconfigure(0, weight=1)
         self.detail_panel.rowconfigure(2, weight=1)
@@ -562,7 +560,6 @@ class PreiseAnpassungenTab(ttk.Frame):
         pysb.grid(row=0, column=1, sticky="ns")
         pxsb.grid(row=1, column=0, sticky="ew")
 
-        # Dezente, flache Aktionsleiste am unteren Rand rechts
         pos_footer = ttk.Frame(self.pos_box)
         pos_footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
 
@@ -780,9 +777,9 @@ class PreiseAnpassungenTab(ttk.Frame):
                         INSERT INTO kunden_preise(
                             kunde_id, position_label, base_price, override_mode, override_raw,
                             gruppe_code, katalog_id, katalog_preis_snapshot,
-                            kunden_delta_pct, mwst_pct, brutto_aktiv, sort_order
+                            kunden_delta_pct, sonder_delta_prozent, mwst_pct, brutto_aktiv, sort_order
                         )
-                        VALUES(?, ?, ?, 'inherit', '', ?, ?, ?, ?, ?, ?, ?)
+                        VALUES(?, ?, ?, 'inherit', '', ?, ?, ?, ?, 0.0, ?, ?, ?)
                         """,
                         (
                             kid,
@@ -1070,7 +1067,7 @@ class PreiseAnpassungenTab(ttk.Frame):
                             UPDATE kunden_preise
                             SET position_label=?, gruppe_code=?, katalog_id=?,
                                 katalog_preis_snapshot=?, base_price=?,
-                                kunden_delta_pct=0.0, mwst_pct=?, brutto_aktiv=NULL
+                                kunden_delta_pct=0.0, sonder_delta_prozent=0.0, mwst_pct=?, brutto_aktiv=NULL
                             WHERE id=? AND kunde_id=?
                             """,
                             (new_lbl, new_grp, kat_id, snap_val, float(basis_4), float(mwst_2), pos_id, kid),
@@ -1234,6 +1231,7 @@ class PreiseAnpassungenTab(ttk.Frame):
             else "COALESCE(kp.base_price, 0)"
         )
         delta_expr = "COALESCE(kp.kunden_delta_pct, 0)" if "kunden_delta_pct" in kp_cols else "0"
+        sonder_expr = "COALESCE(kp.sonder_delta_prozent, 0)" if "sonder_delta_prozent" in kp_cols else "0"
         mwst_expr = "COALESCE(kp.mwst_pct, 0)" if "mwst_pct" in kp_cols else "0"
         brutto_expr = "kp.brutto_aktiv" if "brutto_aktiv" in kp_cols else "NULL"
 
@@ -1257,6 +1255,7 @@ class PreiseAnpassungenTab(ttk.Frame):
                    {kat_id_expr},
                    {snap_expr} AS basis_preis,
                    {delta_expr} AS delta_pct,
+                   {sonder_expr} AS sonder_delta_prozent,
                    {mwst_expr} AS mwst_pct,
                    {brutto_expr} AS brutto_aktiv,
                    {kat_art_expr},
@@ -1282,6 +1281,7 @@ class PreiseAnpassungenTab(ttk.Frame):
                     "gruppe": grp_code,
                     "basis": float(r["basis_preis"] or 0.0),
                     "delta_pct": float(r["delta_pct"] or 0.0),
+                    "sonder_delta_prozent": float(r["sonder_delta_prozent"] or 0.0),
                     "mwst_pct": float(r["mwst_pct"] or 0.0),
                     "brutto_aktiv": None if brutto_raw is None else bool(brutto_raw),
                 }
@@ -1546,6 +1546,7 @@ class PreiseAnpassungenTab(ttk.Frame):
                 "katalog_id": it.katalog_id,
                 "base_price": str(it.base_price),
                 "kunden_delta_pct": str(it.kunden_delta_pct),
+                "sonder_delta_prozent": str(it.sonder_delta_prozent),
                 "mwst_pct": str(it.mwst_pct),
                 "brutto_aktiv": it.brutto_aktiv,
             }
@@ -1628,3 +1629,6 @@ class PreiseAnpassungenTab(ttk.Frame):
     def _go_to_mail_tab(self) -> None:
         if self.on_open_mail_tab:
             self.on_open_mail_tab("price_change")
+```[cite: 10]
+
+Damit hast du jetzt alle drei Dateien komplett beisammen. Wenn beim Testen oder Bauen noch was hakt, sag einfach Bescheid!
