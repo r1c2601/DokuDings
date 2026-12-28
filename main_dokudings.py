@@ -292,8 +292,11 @@ class DokuDingsApp(tk.Tk):
         self._lock_db_path: Path | None = None
         self._lock_stop_evt = threading.Event()
         self._lock_thread: threading.Thread | None = None
+        self._skip_missing_data_db_dialog = False
 
-        if self.data_db_path and not self.data_db_path.exists():
+        if (not self._skip_missing_data_db_dialog) and (
+            self.data_db_path is None or not self.data_db_path.exists()
+        ):
             self._handle_missing_data_db_on_startup(cfg)
 
         if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
@@ -388,26 +391,36 @@ class DokuDingsApp(tk.Tk):
 
     def _handle_missing_data_db_on_startup(self, cfg: dict[str, Any]) -> None:
         missing_path = self.data_db_path
+        default_seed = self.data_dir / "data.db"
+        seed_path = missing_path if missing_path is not None else default_seed
+
         if missing_path is None:
-            return
-        write_log("WARN", f"Gespeicherte data.db nicht gefunden: {missing_path}")
+            write_log("WARN", f"Keine data.db in bootstrap.json gesetzt – zeige Kaltstart-Dialog (Vorschlag: {seed_path})")
+        else:
+            write_log("WARN", f"Gespeicherte data.db nicht gefunden: {missing_path}")
+
         self.withdraw()
         self.update_idletasks()
 
         dlg = tk.Toplevel(self)
-        dlg.title(f"{APP_NAME} – data.db nicht gefunden")
+        dlg.title(f"{APP_NAME} – data.db nicht gefunden / nicht gewählt")
         dlg.transient(self)
         dlg.resizable(False, False)
-        dlg.geometry("680x440")
+        dlg.geometry("690x450")
         dlg.configure(bg=PALETTE["bg_app"])
 
         frm = ttk.Frame(dlg, padding=16)
         frm.pack(fill=tk.BOTH, expand=True)
         frm.columnconfigure(1, weight=1)
 
+        hdr_text = (
+            "Es ist aktuell keine Team-Datenbank (data.db) verbunden."
+            if missing_path is None
+            else "Die gespeicherte Team-Datenbank (data.db) wurde nicht gefunden."
+        )
         ttk.Label(
             frm,
-            text="Die gespeicherte Team-Datenbank (data.db) wurde nicht gefunden.",
+            text=hdr_text,
             font=("Segoe UI", 11, "bold"),
             foreground=PALETTE["accent"],
         ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
@@ -419,7 +432,7 @@ class DokuDingsApp(tk.Tk):
                 "für Stammdaten, Katalog, Rabattgruppen und Preisberechnung wird sie benötigt. "
                 "Weitere Pfade und Vorlagen können jederzeit nachträglich unter „Profil, Pfade & Logos“ gesetzt werden."
             ),
-            wraplength=636,
+            wraplength=646,
             justify=tk.LEFT,
             style="Muted.TLabel",
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 12))
@@ -448,8 +461,7 @@ class DokuDingsApp(tk.Tk):
             value="skip",
         ).grid(row=2, column=0, sticky="w", pady=2)
 
-        default_target = missing_path
-        path_var = tk.StringVar(value=str(default_target))
+        path_var = tk.StringVar(value=str(seed_path))
         me_path_var = tk.StringVar(value=str(self.me_db_path))
         unlock_var = tk.BooleanVar(value=True)
 
@@ -462,11 +474,12 @@ class DokuDingsApp(tk.Tk):
         ent_data.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=3)
 
         def browse_target() -> None:
+            init_dir = str(seed_path.parent if seed_path.parent.exists() else self.data_dir)
             if action_var.get() == "select":
                 picked = filedialog.askopenfilename(
                     parent=dlg,
                     title="Bestehende data.db auswählen",
-                    initialdir=str(missing_path.parent if missing_path.parent.exists() else self.data_dir),
+                    initialdir=init_dir,
                     filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
                 )
                 if picked:
@@ -475,8 +488,8 @@ class DokuDingsApp(tk.Tk):
                 target = filedialog.asksaveasfilename(
                     parent=dlg,
                     title="Zielpfad für neue data.db festlegen",
-                    initialdir=str(missing_path.parent if missing_path.parent.exists() else self.data_dir),
-                    initialfile=missing_path.name,
+                    initialdir=init_dir,
+                    initialfile=seed_path.name,
                     defaultextension=".db",
                     confirmoverwrite=True,
                     filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
@@ -524,7 +537,7 @@ class DokuDingsApp(tk.Tk):
                 chk_unlock.configure(state=tk.DISABLED)
             else:
                 if not path_var.get().strip():
-                    path_var.set(str(default_target))
+                    path_var.set(str(seed_path))
                 ent_data.configure(state=tk.NORMAL)
                 btn_browse.configure(state=tk.NORMAL)
                 chk_unlock.configure(state=tk.NORMAL)
@@ -542,6 +555,7 @@ class DokuDingsApp(tk.Tk):
 
             mode = action_var.get()
             if mode == "skip":
+                self._skip_missing_data_db_dialog = True
                 self.data_db_path = None
                 self.data_db_readonly = True
                 cfg.pop("data_db_path", None)
