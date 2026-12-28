@@ -62,6 +62,7 @@ from brief_engine import (
 _trace_boot("IMPORT_BRIEF_ENGINE_OK")
 
 from db_core import (
+    APP_NAME,
     APP_VERSION,
     DEFAULT_LOCK_HEARTBEAT_SECONDS,
     DEFAULT_LOCK_TTL_SECONDS,
