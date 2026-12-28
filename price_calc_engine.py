@@ -184,6 +184,7 @@ class CustomerPriceItem:
     katalog_id: Optional[int] = None
     katalog_preis_snapshot: Optional[Decimal] = None
     kunden_delta_pct: Decimal = Decimal("0.0000")
+    sonder_delta_prozent: Decimal = Decimal("0.0000")
     mwst_pct: Decimal = Decimal("0.00")
     brutto_aktiv: Optional[bool] = None  # None = Kunden-Standard erben
 
@@ -193,6 +194,7 @@ class PositionPricingResult:
     group_pct: Decimal
     after_group_net_4: Decimal
     kunden_delta_pct: Decimal
+    sonder_delta_prozent: Decimal
     after_customer_net_4: Decimal
     discount_pct_effective: Decimal
     after_discount_net_4: Decimal
@@ -333,6 +335,7 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
             katalog_id INTEGER,
             katalog_preis_snapshot REAL,
             kunden_delta_pct REAL NOT NULL DEFAULT 0,
+            sonder_delta_prozent REAL NOT NULL DEFAULT 0,
             mwst_pct REAL NOT NULL DEFAULT 0,
             brutto_aktiv INTEGER,
             sort_order INTEGER NOT NULL DEFAULT 10,
@@ -369,6 +372,7 @@ def ensure_price_schema(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "kunden_preise", "katalog_id", "INTEGER")
     _ensure_column(conn, "kunden_preise", "katalog_preis_snapshot", "REAL")
     _ensure_column(conn, "kunden_preise", "kunden_delta_pct", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "kunden_preise", "sonder_delta_prozent", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "kunden_preise", "mwst_pct", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "kunden_preise", "brutto_aktiv", "INTEGER")
 
@@ -584,6 +588,13 @@ def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem
                 if "kunden_delta_pct" in keys
                 else Decimal("0.0000")
             )
+            sonder_delta = (
+                to_decimal(r["sonder_delta_prozent"]).quantize(
+                    RATE_PCT_QUANT, rounding=ROUND_HALF_UP
+                )
+                if "sonder_delta_prozent" in keys
+                else Decimal("0.0000")
+            )
             mwst = (
                 to_decimal(r["mwst_pct"]).quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
                 if "mwst_pct" in keys
@@ -606,6 +617,7 @@ def load_customer_prices(db_path: Path, kunde_id: int) -> list[CustomerPriceItem
                     katalog_id=kat_id,
                     katalog_preis_snapshot=snap,
                     kunden_delta_pct=delta,
+                    sonder_delta_prozent=sonder_delta,
                     mwst_pct=mwst,
                     brutto_aktiv=brutto_flag,
                 )
@@ -655,7 +667,7 @@ def compute_position_pricing_decimal(
     """Berechnet die vollständige Kette mit 4 Nachkommastellen intern.
 
     1. Basis (Snapshot falls vorhanden, sonst base_price) + Gruppen-/Override-%
-    2. Optionaler Kunden-Aufschlag/Abschlag (kunden_delta_pct)
+    2. Optionaler Kunden-Aufschlag/Abschlag (kunden_delta_pct) + sonder_delta_prozent
     3. Gestaffelte Kundenrabatte (typ='RABATT', multiplikativ nach reihenfolge)
     4. Skonto (typ='SKONTO', getrennt ausgewiesen als Zahlungsbedingung)
     5. Optionale MwSt. (nur wenn brutto_aktiv greift)
@@ -676,8 +688,11 @@ def compute_position_pricing_decimal(
     ).quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
 
     delta_pct = to_decimal(item.kunden_delta_pct, "0")
+    sonder_pct = to_decimal(item.sonder_delta_prozent, "0")
     after_customer_net_4 = (
-        after_group_net_4 * (Decimal("1") + (delta_pct / Decimal("100")))
+        after_group_net_4
+        * (Decimal("1") + (delta_pct / Decimal("100")))
+        * (Decimal("1") + (sonder_pct / Decimal("100")))
     ).quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
 
     # Gestaffelte Rabatte (multiplikativ)
@@ -764,6 +779,7 @@ def compute_position_pricing_decimal(
         group_pct=group_pct,
         after_group_net_4=after_group_net_4,
         kunden_delta_pct=delta_pct,
+        sonder_delta_prozent=sonder_pct,
         after_customer_net_4=after_customer_net_4,
         discount_pct_effective=discount_pct_effective,
         after_discount_net_4=after_discount_net_4,
@@ -797,6 +813,7 @@ def apply_catalog_price_update(
     new_basis_price: Decimal,
     old_basis_price: Optional[Decimal] = None,
 ) -> int:
+    """Aktualisiert den Katalog-Basispreis und führt sonder_delta_prozent bei überholendem Preis auf 0 zurück."""
     new_4 = to_decimal(new_basis_price, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
     old_4 = (
         to_decimal(old_basis_price, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
