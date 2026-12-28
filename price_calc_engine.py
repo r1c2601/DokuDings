@@ -789,3 +789,58 @@ def compute_item_new_price_decimal(
     """Rechnet exakt mit Decimal und rundet erst am Ende auf EUR_QUANT."""
     factor = Decimal("1") + (effective_pct / Decimal("100"))
     return (base_price * factor).quantize(EUR_QUANT, rounding=ROUND_HALF_UP)
+
+
+def apply_catalog_price_update(
+    conn: sqlite3.Connection,
+    catalog_id: int,
+    new_basis_price: Decimal,
+    old_basis_price: Optional[Decimal] = None,
+) -> int:
+    new_4 = to_decimal(new_basis_price, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+    old_4 = (
+        to_decimal(old_basis_price, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+        if old_basis_price is not None
+        else None
+    )
+    rows = conn.execute(
+        """
+        SELECT kp.id, kp.base_price, kp.katalog_preis_snapshot, kp.kunden_delta_pct,
+               kp.sonder_delta_prozent, COALESCE(k.brutto_aktiv, 0) AS kunde_brutto
+        FROM kunden_preise kp
+        LEFT JOIN kunden k ON k.id = kp.kunde_id
+        WHERE kp.katalog_id = ?
+        """,
+        (int(catalog_id),),
+    ).fetchall()
+    reset_count = 0
+    for r in rows:
+        pos_id = int(r["id"])
+        prev_snap = (
+            to_decimal(r["katalog_preis_snapshot"], "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+            if r["katalog_preis_snapshot"] is not None
+            else to_decimal(r["base_price"], "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+        )
+        delta_pct = to_decimal(r["kunden_delta_pct"], "0")
+        sonder_pct = to_decimal(r["sonder_delta_prozent"], "0")
+        if sonder_pct == Decimal("0"):
+            conn.execute(
+                "UPDATE kunden_preise SET base_price=?, katalog_preis_snapshot=? WHERE id=?",
+                (float(new_4), float(new_4), pos_id),
+            )
+            continue
+        old_target = prev_snap * (Decimal("1") + delta_pct / Decimal("100")) * (Decimal("1") + sonder_pct / Decimal("100"))
+        new_base_target = new_4 * (Decimal("1") + delta_pct / Decimal("100"))
+        catalog_rose = (old_4 is None and new_4 > prev_snap) or (old_4 is not None and new_4 > old_4)
+        if catalog_rose and new_base_target >= old_target:
+            conn.execute(
+                "UPDATE kunden_preise SET base_price=?, katalog_preis_snapshot=?, sonder_delta_prozent=0 WHERE id=?",
+                (float(new_4), float(new_4), pos_id),
+            )
+            reset_count += 1
+        else:
+            conn.execute(
+                "UPDATE kunden_preise SET katalog_preis_snapshot=? WHERE id=?",
+                (float(new_4), pos_id),
+            )
+    return reset_count
