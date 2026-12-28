@@ -393,39 +393,88 @@ class DokuDingsApp(tk.Tk):
         write_log("WARN", f"Gespeicherte data.db nicht gefunden: {missing_path}")
         self.withdraw()
         self.update_idletasks()
-        try:
-            choice = messagebox.askyesnocancel(
-                "data.db nicht gefunden",
-                f"Die gespeicherte Datenbank wurde nicht gefunden:\n{missing_path}\n\n"
-                "Hinweis: data.db ist optional für reinen CSV-/Excel-Briefversand & lokale me.db, "
-                "wird aber für Stammdaten, Katalog, Rabattgruppen und Preisberechnung benötigt.\n\n"
-                "• Ja: Bestehende data.db auswählen\n"
-                "• Nein: Neue data.db an Zielpfad anlegen (mit Schema & Sitzungs-Lock)\n"
-                "• Abbrechen: Ohne data.db fortfahren (später unter Profil, Pfade & Logos setzbar)",
-                parent=self,
-            )
-            if choice is True:
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"{APP_NAME} – data.db nicht gefunden")
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        dlg.geometry("680x440")
+        dlg.configure(bg=PALETTE["bg_app"])
+
+        frm = ttk.Frame(dlg, padding=16)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            frm,
+            text="Die gespeicherte Team-Datenbank (data.db) wurde nicht gefunden.",
+            font=("Segoe UI", 11, "bold"),
+            foreground=PALETTE["accent"],
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+        ttk.Label(
+            frm,
+            text=(
+                "Hinweis: data.db ist optional für reinen CSV-/Excel-Briefversand und lokale me.db; "
+                "für Stammdaten, Katalog, Rabattgruppen und Preisberechnung wird sie benötigt. "
+                "Weitere Pfade und Vorlagen können jederzeit nachträglich unter „Profil, Pfade & Logos“ gesetzt werden."
+            ),
+            wraplength=636,
+            justify=tk.LEFT,
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 12))
+
+        action_var = tk.StringVar(value="create")
+        mode_box = ttk.LabelFrame(frm, text="Aktion wählen", padding=10)
+        mode_box.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        mode_box.columnconfigure(0, weight=1)
+
+        ttk.Radiobutton(
+            mode_box,
+            text="Neue data.db anlegen (mit Schema & optionalem Sitzungs-Lock)",
+            variable=action_var,
+            value="create",
+        ).grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Radiobutton(
+            mode_box,
+            text="Bestehende data.db auswählen",
+            variable=action_var,
+            value="select",
+        ).grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Radiobutton(
+            mode_box,
+            text="Ohne data.db fortfahren (später setzen)",
+            variable=action_var,
+            value="skip",
+        ).grid(row=2, column=0, sticky="w", pady=2)
+
+        default_target = missing_path
+        path_var = tk.StringVar(value=str(default_target))
+        me_path_var = tk.StringVar(value=str(self.me_db_path))
+        unlock_var = tk.BooleanVar(value=True)
+
+        path_box = ttk.LabelFrame(frm, text="Pfade", padding=10)
+        path_box.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        path_box.columnconfigure(1, weight=1)
+
+        ttk.Label(path_box, text="data.db Pfad:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        ent_data = ttk.Entry(path_box, textvariable=path_var)
+        ent_data.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=3)
+
+        def browse_target() -> None:
+            if action_var.get() == "select":
                 picked = filedialog.askopenfilename(
-                    parent=self,
+                    parent=dlg,
                     title="Bestehende data.db auswählen",
                     initialdir=str(missing_path.parent if missing_path.parent.exists() else self.data_dir),
                     filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
                 )
                 if picked:
-                    p = Path(picked)
-                    self.data_db_path = p
-                    self.data_db_readonly = True
-                    cfg["data_db_path"] = str(p)
-                    cfg["data_db_readonly"] = True
-                    save_bootstrap(cfg)
-                else:
-                    self.data_db_path = None
-                    cfg.pop("data_db_path", None)
-                    save_bootstrap(cfg)
-            elif choice is False:
+                    path_var.set(picked)
+            else:
                 target = filedialog.asksaveasfilename(
-                    parent=self,
-                    title="Neue data.db anlegen",
+                    parent=dlg,
+                    title="Zielpfad für neue data.db festlegen",
                     initialdir=str(missing_path.parent if missing_path.parent.exists() else self.data_dir),
                     initialfile=missing_path.name,
                     defaultextension=".db",
@@ -433,34 +482,144 @@ class DokuDingsApp(tk.Tk):
                     filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
                 )
                 if target:
-                    new_db = Path(target)
-                    init_data_db(new_db)
-                    conn = connect_sqlite(new_db, read_only=False)
-                    try:
-                        with conn:
-                            ensure_price_schema(conn)
-                    finally:
-                        conn.close()
-                    self.data_db_path = new_db
-                    self.data_db_readonly = False
-                    cfg["data_db_path"] = str(new_db)
-                    cfg["data_db_readonly"] = True
-                    save_bootstrap(cfg)
-                    try:
-                        self._acquire_data_db_lock()
-                    except Exception as exc:
-                        write_log("WARN", f"Lock nach Neuaufbau fehlgeschlagen: {exc}")
-                    write_log("INFO", f"Neue data.db nach Auswahl angelegt: {new_db}")
-                else:
-                    self.data_db_path = None
-                    cfg.pop("data_db_path", None)
-                    save_bootstrap(cfg)
+                    path_var.set(target)
+
+        btn_browse = ttk.Button(path_box, text="Durchsuchen…", command=browse_target)
+        btn_browse.grid(row=0, column=2, pady=3)
+
+        ttk.Label(path_box, text="me.db (lokal):").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Entry(path_box, textvariable=me_path_var).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=3)
+
+        def browse_me() -> None:
+            picked = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="me.db festlegen",
+                initialdir=str(self.me_db_path.parent),
+                initialfile=self.me_db_path.name,
+                defaultextension=".db",
+                confirmoverwrite=False,
+                filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
+            )
+            if picked:
+                me_path_var.set(picked)
+
+        ttk.Button(path_box, text="me.db…", command=browse_me).grid(row=1, column=2, pady=3)
+
+        chk_unlock = ttk.Checkbutton(
+            path_box,
+            text="Neu angelegte data.db direkt für diese Sitzung entsperren (Lease-Lock)",
+            variable=unlock_var,
+        )
+        chk_unlock.grid(row=2, column=1, columnspan=2, sticky="w", pady=(4, 0))
+
+        def sync_action_state(*_a) -> None:
+            mode = action_var.get()
+            if mode == "skip":
+                ent_data.configure(state=tk.DISABLED)
+                btn_browse.configure(state=tk.DISABLED)
+                chk_unlock.configure(state=tk.DISABLED)
+            elif mode == "select":
+                ent_data.configure(state=tk.NORMAL)
+                btn_browse.configure(state=tk.NORMAL)
+                chk_unlock.configure(state=tk.DISABLED)
             else:
+                if not path_var.get().strip():
+                    path_var.set(str(default_target))
+                ent_data.configure(state=tk.NORMAL)
+                btn_browse.configure(state=tk.NORMAL)
+                chk_unlock.configure(state=tk.NORMAL)
+
+        action_var.trace_add("write", sync_action_state)
+        sync_action_state()
+
+        def apply_choice() -> None:
+            me_raw = me_path_var.get().strip()
+            if me_raw:
+                me_candidate = Path(me_raw)
+                init_me_db(me_candidate)
+                self.me_db_path = me_candidate
+                cfg["me_db_path"] = str(me_candidate)
+
+            mode = action_var.get()
+            if mode == "skip":
                 self.data_db_path = None
+                self.data_db_readonly = True
                 cfg.pop("data_db_path", None)
+                cfg["data_db_readonly"] = True
                 save_bootstrap(cfg)
-        finally:
-            self.deiconify()
+                write_log("INFO", "Kaltstart-Dialog: Ohne data.db fortgefahren.")
+                dlg.destroy()
+                return
+
+            raw_target = path_var.get().strip()
+            if not raw_target:
+                messagebox.showwarning("Pfad fehlt", "Bitte einen Pfad für data.db angeben.", parent=dlg)
+                return
+            target = Path(raw_target)
+
+            if mode == "select":
+                if not target.exists():
+                    messagebox.showwarning(
+                        "Datei nicht gefunden",
+                        f"Die gewählte data.db existiert nicht:\n{target}",
+                        parent=dlg,
+                    )
+                    return
+                self.data_db_path = target
+                self.data_db_readonly = True
+                cfg["data_db_path"] = str(target)
+                cfg["data_db_readonly"] = True
+                save_bootstrap(cfg)
+                write_log("INFO", f"Kaltstart-Dialog: Bestehende data.db gewählt: {target}")
+                dlg.destroy()
+                return
+
+            # mode == "create"
+            try:
+                init_data_db(target)
+                conn = connect_sqlite(target, read_only=False)
+                try:
+                    with conn:
+                        ensure_price_schema(conn)
+                finally:
+                    conn.close()
+            except Exception as exc:
+                messagebox.showerror("Fehler beim Anlegen", f"data.db konnte nicht angelegt werden:\n{exc}", parent=dlg)
+                return
+
+            self.data_db_path = target
+            cfg["data_db_path"] = str(target)
+            cfg["data_db_readonly"] = True
+            save_bootstrap(cfg)
+            if unlock_var.get():
+                self.data_db_readonly = False
+                try:
+                    self._acquire_data_db_lock()
+                except Exception as exc:
+                    write_log("WARN", f"Lock nach Kaltstart-Neuaufbau fehlgeschlagen: {exc}")
+            else:
+                self.data_db_readonly = True
+            write_log("INFO", f"Kaltstart-Dialog: Neue data.db angelegt: {target}")
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        ttk.Button(
+            btns,
+            text="Ohne data.db fortfahren",
+            command=lambda: (action_var.set("skip"), apply_choice()),
+        ).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Übernehmen", style="Primary.TButton", command=apply_choice).pack(side=tk.RIGHT)
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (action_var.set("skip"), apply_choice()))
+        dlg.update_idletasks()
+        try:
+            dlg.grab_set()
+            dlg.focus_force()
+        except tk.TclError:
+            pass
+        dlg.wait_window()
+        self.deiconify()
 
     # ------------------------------------------------------ DB-Lock & Heartbeat
     def _start_lock_heartbeat(self, db_path: Path, token: str) -> None:
