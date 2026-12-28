@@ -1571,9 +1571,52 @@ class PriceRecalcDialog(tk.Toplevel):
 
         tree.bind("<<TreeviewSelect>>", on_sel)
 
-        def save_catalog() -> None:
+        catalog_changed = {"flag": False}
+        lbl_cat_status = ttk.Label(edit_box, text="", style="Muted.TLabel")
+        lbl_cat_status.grid(row=2, column=0, columnspan=8, sticky="w", pady=(4, 0))
+
+        def reload_catalog_tree(select_code: Optional[str] = None) -> None:
+            tree.delete(*tree.get_children())
+            updated_items = load_catalog_items(self.db_path, only_active=False)
+            select_iid = None
+            for it in updated_items:
+                iid = str(it.id or it.code)
+                art_disp = "Dienstleistung" if str(it.art or "").strip().lower() in ("dienstleistung", "dl", "service") else "Produkt"
+                tree.insert(
+                    "",
+                    tk.END,
+                    iid=iid,
+                    values=(
+                        it.code,
+                        it.bezeichnung,
+                        art_disp,
+                        it.gruppe_code or "",
+                        f"{it.basis_preis:.4f}",
+                        f"{it.mwst_pct:.2f}",
+                        "Ja" if it.aktiv else "Nein",
+                    ),
+                )
+                if select_code and it.code.upper() == select_code.upper():
+                    select_iid = iid
+            if select_iid and tree.exists(select_iid):
+                tree.selection_set(select_iid)
+                tree.see(select_iid)
+
+        def clear_catalog_inputs() -> None:
+            tree.selection_remove(*tree.selection())
+            v_code.set("")
+            v_bez.set("")
+            v_art.set("Produkt")
+            v_grp.set("")
+            v_basis.set("0.0000")
+            v_mwst.set("19.00")
+            v_aktiv.set(True)
+            lbl_cat_status.configure(text="Bereit für das nächste Produkt.")
+
+        def save_catalog(close_after: bool = False) -> None:
             code = v_code.get().strip().upper()
             if not code:
+                messagebox.showwarning("Code fehlt", "Bitte einen Produkt-/Artikelcode eingeben.", parent=dlg)
                 return
             bez = v_bez.get().strip() or code
             art_raw = v_art.get().strip().lower()
@@ -1598,13 +1641,43 @@ class PriceRecalcDialog(tk.Toplevel):
                     )
             finally:
                 conn.close()
+            catalog_changed["flag"] = True
+            reload_catalog_tree(select_code=code)
+            if close_after:
+                dlg.destroy()
+                self._refresh_from_db(keep_checks=True)
+            else:
+                lbl_cat_status.configure(text=f"Gespeichert: {code} ({bez}) – bereit für den nächsten Eintrag.")
+
+        def close_catalog_dlg() -> None:
+            was_changed = catalog_changed["flag"]
             dlg.destroy()
-            self._refresh_from_db(keep_checks=True)
+            if was_changed:
+                self._refresh_from_db(keep_checks=True)
+
+        dlg.protocol("WM_DELETE_WINDOW", close_catalog_dlg)
 
         btn_bar = ttk.Frame(edit_box)
         btn_bar.grid(row=1, column=7, sticky="e")
-        ttk.Button(btn_bar, text="Schließen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 4))
-        ttk.Button(btn_bar, text="Speichern", style="Primary.TButton", command=save_catalog).pack(side=tk.RIGHT)
+        ttk.Button(btn_bar, text="Schließen", command=close_catalog_dlg).pack(side=tk.RIGHT, padx=(0, 4))
+        ttk.Button(btn_bar, text="Speichern & schließen", style="Primary.TButton", command=lambda: save_catalog(True)).pack(
+            side=tk.RIGHT, padx=(0, 4)
+        )
+        btn_save_next = tk.Button(
+            btn_bar,
+            text="✓ Speichern & nächstes",
+            command=lambda: (save_catalog(False), clear_catalog_inputs()),
+            bg="#15803d",
+            activebackground="#166534",
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=3,
+            cursor="hand2",
+        )
+        btn_save_next.pack(side=tk.RIGHT)
         dlg.grab_set()
 
     def _open_discount_groups_dialog(self) -> None:
