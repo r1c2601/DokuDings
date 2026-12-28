@@ -161,6 +161,8 @@ def run_first_start_wizard(parent: tk.Misc) -> bool:
     ttk.Button(frm, text="Wählen…", command=browse_tpl).grid(row=4, column=2, padx=(8, 0), pady=6)
 
     hint = (
+        f"Hinweis zu data.db: Optional für reinen CSV-/Excel-Briefversand & lokale me.db; "
+        f"für Stammdaten, Katalog, Rabattgruppen und Preisberechnung erforderlich.\n"
         f"Standard-Ordner: {default_data_dir}\n"
         f"Bilder-Ordner:   {default_images_dir}"
     )

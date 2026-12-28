@@ -87,6 +87,7 @@ from db_core import (
 _trace_boot("IMPORT_DB_CORE_OK")
 
 from image_utils import remove_white_background
+from price_calc_engine import ensure_price_schema
 from preise_anpassungen_tab import PreiseAnpassungenTab, VersandPuffer
 from stammdaten_view import StammdatenView
 from ui_dialogs import (
@@ -286,13 +287,17 @@ class DokuDingsApp(tk.Tk):
         if cfg.get("data_db_readonly") is not True:
             cfg["data_db_readonly"] = True
             save_bootstrap(cfg)
-        if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
-            init_data_db(self.data_db_path)
 
         self._lock_token: str | None = None
         self._lock_db_path: Path | None = None
         self._lock_stop_evt = threading.Event()
         self._lock_thread: threading.Thread | None = None
+
+        if self.data_db_path and not self.data_db_path.exists():
+            self._handle_missing_data_db_on_startup(cfg)
+
+        if self.data_db_path and self.data_db_path.exists() and not self.data_db_readonly:
+            init_data_db(self.data_db_path)
 
         saved_tpl = cfg.get("vorlage_path")
         self.tpl_path: Path | None = Path(saved_tpl) if saved_tpl else None
@@ -380,6 +385,82 @@ class DokuDingsApp(tk.Tk):
             self.stamm_view.reload_data()
         elif hasattr(self.stamm_view, "reload"):
             self.stamm_view.reload()
+
+    def _handle_missing_data_db_on_startup(self, cfg: dict[str, Any]) -> None:
+        missing_path = self.data_db_path
+        if missing_path is None:
+            return
+        write_log("WARN", f"Gespeicherte data.db nicht gefunden: {missing_path}")
+        self.withdraw()
+        self.update_idletasks()
+        try:
+            choice = messagebox.askyesnocancel(
+                "data.db nicht gefunden",
+                f"Die gespeicherte Datenbank wurde nicht gefunden:\n{missing_path}\n\n"
+                "Hinweis: data.db ist optional für reinen CSV-/Excel-Briefversand & lokale me.db, "
+                "wird aber für Stammdaten, Katalog, Rabattgruppen und Preisberechnung benötigt.\n\n"
+                "• Ja: Bestehende data.db auswählen\n"
+                "• Nein: Neue data.db an Zielpfad anlegen (mit Schema & Sitzungs-Lock)\n"
+                "• Abbrechen: Ohne data.db fortfahren (später unter Profil, Pfade & Logos setzbar)",
+                parent=self,
+            )
+            if choice is True:
+                picked = filedialog.askopenfilename(
+                    parent=self,
+                    title="Bestehende data.db auswählen",
+                    initialdir=str(missing_path.parent if missing_path.parent.exists() else self.data_dir),
+                    filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
+                )
+                if picked:
+                    p = Path(picked)
+                    self.data_db_path = p
+                    self.data_db_readonly = True
+                    cfg["data_db_path"] = str(p)
+                    cfg["data_db_readonly"] = True
+                    save_bootstrap(cfg)
+                else:
+                    self.data_db_path = None
+                    cfg.pop("data_db_path", None)
+                    save_bootstrap(cfg)
+            elif choice is False:
+                target = filedialog.asksaveasfilename(
+                    parent=self,
+                    title="Neue data.db anlegen",
+                    initialdir=str(missing_path.parent if missing_path.parent.exists() else self.data_dir),
+                    initialfile=missing_path.name,
+                    defaultextension=".db",
+                    confirmoverwrite=True,
+                    filetypes=[("SQLite Datenbank", "*.db"), ("Alle Dateien", "*.*")],
+                )
+                if target:
+                    new_db = Path(target)
+                    init_data_db(new_db)
+                    conn = connect_sqlite(new_db, read_only=False)
+                    try:
+                        with conn:
+                            ensure_price_schema(conn)
+                    finally:
+                        conn.close()
+                    self.data_db_path = new_db
+                    self.data_db_readonly = False
+                    cfg["data_db_path"] = str(new_db)
+                    cfg["data_db_readonly"] = True
+                    save_bootstrap(cfg)
+                    try:
+                        self._acquire_data_db_lock()
+                    except Exception as exc:
+                        write_log("WARN", f"Lock nach Neuaufbau fehlgeschlagen: {exc}")
+                    write_log("INFO", f"Neue data.db nach Auswahl angelegt: {new_db}")
+                else:
+                    self.data_db_path = None
+                    cfg.pop("data_db_path", None)
+                    save_bootstrap(cfg)
+            else:
+                self.data_db_path = None
+                cfg.pop("data_db_path", None)
+                save_bootstrap(cfg)
+        finally:
+            self.deiconify()
 
     # ------------------------------------------------------ DB-Lock & Heartbeat
     def _start_lock_heartbeat(self, db_path: Path, token: str) -> None:
