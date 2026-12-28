@@ -932,6 +932,7 @@ class DokuDingsApp(tk.Tk):
             get_db_path=lambda: self.data_db_path,
             on_status=self.status_var_set,
             get_read_only=lambda: self.data_db_readonly,
+            on_data_changed=self._on_customers_changed_from_stamm,
             on_groups_changed=self._on_groups_changed_from_stamm,
             get_versand_puffer=lambda: self.versand_puffer,
             on_versand_puffer_changed=self._on_versand_puffer_changed,
@@ -1020,6 +1021,12 @@ class DokuDingsApp(tk.Tk):
                 text="Quelle: Standard (Stammdaten / Gruppen / CSV)",
                 foreground=PALETTE["text_muted"],
             )
+
+    def _on_customers_changed_from_stamm(self) -> None:
+        if self.v_source_mode.get() == "Datenbank (data.db)":
+            self._load_records_from_db(preserve_selection=True)
+        if hasattr(self, "preise_tab"):
+            self.preise_tab.reload_data()
 
     def _on_groups_changed_from_stamm(self) -> None:
         self._reload_groups_ui()

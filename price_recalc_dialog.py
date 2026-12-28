@@ -1526,7 +1526,7 @@ class PriceRecalcDialog(tk.Toplevel):
 
         v_code = tk.StringVar()
         v_bez = tk.StringVar()
-        v_art = tk.StringVar(value="produkt")
+        v_art = tk.StringVar(value="Produkt")
         grp_vals = [""] + [g.code for g in load_price_groups(self.db_path, only_active=False)]
         v_grp = tk.StringVar(value="")
         v_basis = tk.StringVar(value="0.0000")
@@ -1540,7 +1540,7 @@ class PriceRecalcDialog(tk.Toplevel):
         ttk.Entry(edit_box, textvariable=v_bez).grid(row=1, column=1, sticky="ew", padx=(0, 4))
 
         ttk.Label(edit_box, text="Art").grid(row=0, column=2, sticky="w", padx=(0, 4))
-        ttk.Combobox(edit_box, textvariable=v_art, values=["produkt", "dienstleistung"], state="readonly", width=13).grid(
+        ttk.Combobox(edit_box, textvariable=v_art, values=["Produkt", "Dienstleistung"], state="readonly", width=13).grid(
             row=1, column=2, sticky="w", padx=(0, 4)
         )
 
@@ -1562,7 +1562,8 @@ class PriceRecalcDialog(tk.Toplevel):
             vals = tree.item(sel[0], "values")
             v_code.set(vals[0])
             v_bez.set(vals[1])
-            v_art.set(vals[2])
+            art_raw = str(vals[2] or "").strip().lower()
+            v_art.set("Dienstleistung" if art_raw in ("dienstleistung", "dl", "service") else "Produkt")
             v_grp.set(vals[3])
             v_basis.set(vals[4])
             v_mwst.set(vals[5])
@@ -1575,7 +1576,8 @@ class PriceRecalcDialog(tk.Toplevel):
             if not code:
                 return
             bez = v_bez.get().strip() or code
-            art = v_art.get().strip() or "produkt"
+            art_raw = v_art.get().strip().lower()
+            art = "dienstleistung" if art_raw in ("dienstleistung", "dl", "service") else "produkt"
             grp = v_grp.get().strip().upper() or None
             basis = to_decimal(v_basis.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
             mwst = to_decimal(v_mwst.get(), "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
