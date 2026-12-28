@@ -400,9 +400,6 @@ class DokuDingsApp(tk.Tk):
         else:
             write_log("WARN", f"Gespeicherte data.db nicht gefunden: {missing_path}")
 
-        self.withdraw()
-        self.update_idletasks()
-
         dlg = tk.Toplevel(self)
         dlg.title(f"{APP_NAME} – data.db nicht gefunden / nicht gewählt")
         dlg.transient(self)
@@ -634,7 +631,6 @@ class DokuDingsApp(tk.Tk):
         except tk.TclError:
             pass
         dlg.wait_window()
-        self.deiconify()
 
     # ------------------------------------------------------ DB-Lock & Heartbeat
     def _start_lock_heartbeat(self, db_path: Path, token: str) -> None:
