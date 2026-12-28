@@ -1629,6 +1629,3 @@ class PreiseAnpassungenTab(ttk.Frame):
     def _go_to_mail_tab(self) -> None:
         if self.on_open_mail_tab:
             self.on_open_mail_tab("price_change")
-```[cite: 10]
-
-Damit hast du jetzt alle drei Dateien komplett beisammen. Wenn beim Testen oder Bauen noch was hakt, sag einfach Bescheid!
