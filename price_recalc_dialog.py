@@ -580,12 +580,12 @@ class PriceRecalcDialog(tk.Toplevel):
                     conn.execute(
                         """
                         INSERT INTO kunden_preise(
-                            kunde_id, position_label, base_price, last_base_price,
+                            kunde_id, position_label, base_price,
                             override_mode, override_raw, gruppe_code,
                             katalog_id, katalog_preis_snapshot, kunden_delta_pct, mwst_pct, brutto_aktiv,
                             sort_order
                         )
-                        VALUES(?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             kunde_id,

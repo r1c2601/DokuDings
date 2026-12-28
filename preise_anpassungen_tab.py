@@ -5,7 +5,7 @@ import tkinter as tk
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Callable, Optional
@@ -13,9 +13,36 @@ from typing import Callable, Optional
 from brief_engine import write_log
 from csv_studio_dialog import CsvStudioDialog
 from db_core import connect_sqlite
-from price_calc_engine import CustomerPriceItem, ensure_price_schema, load_customer_discount_groups
+from price_calc_engine import (
+    CALC_EUR_QUANT,
+    CustomerPriceItem,
+    PCT_QUANT,
+    RATE_PCT_QUANT,
+    ensure_price_schema,
+    load_catalog_items,
+    load_customer_discount_groups,
+    load_price_groups,
+    load_vat_rates,
+    to_decimal,
+)
 from price_recalc_dialog import PriceRecalcDialog
 from ui_theme import FlatScrollbar, PALETTE
+
+VAT_INHERIT_OPTIONS = ["Kunde (Standard)", "Ja", "Nein"]
+
+
+def _brutto_flag_to_option(flag: Optional[bool]) -> str:
+    if flag is None:
+        return "Kunde (Standard)"
+    return "Ja" if flag else "Nein"
+
+
+def _option_to_brutto_flag(opt: str) -> Optional[bool]:
+    if opt == "Ja":
+        return True
+    if opt == "Nein":
+        return False
+    return None
 
 
 def _format_db_date(raw: object) -> str:
@@ -242,7 +269,7 @@ class _PriceTabHeaderFilter:
 
 
 class PreiseAnpassungenTab(ttk.Frame):
-    """Master-Detail-Tab für Kundenübersicht, zugeordnete Produkte/DL, Vormerken und Sprung zum Preis-Serienbrief."""
+    """Master-Detail-Tab für Kundenübersicht, zugeordnete Produkte/DL, Schnellbearbeitung und Versand-Vormerkung."""
 
     COLUMNS = ["firma", "person", "prod_cnt", "dl_cnt", "vorgemerkt"]
     HEADERS = {
@@ -314,6 +341,7 @@ class PreiseAnpassungenTab(ttk.Frame):
         style = ttk.Style(self)
         style.configure("Compact.TMenubutton", padding=(7, 3))
         style.configure("Compact.TButton", padding=(7, 3))
+        style.configure("SubtleFlat.TButton", padding=(8, 2), relief="flat", borderwidth=0)
 
         bar = ttk.LabelFrame(self, text="Aktionen", padding=8)
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
@@ -525,11 +553,544 @@ class PreiseAnpassungenTab(ttk.Frame):
             )
 
         self.pos_tree.grid(row=0, column=0, sticky="nsew")
+        self.pos_tree.bind("<Double-1>", self._on_pos_double_click)
+        self.pos_tree.bind("<Button-3>", self._on_pos_context_menu)
+
         pysb = FlatScrollbar(self.pos_box, orient="vertical", command=self.pos_tree.yview)
         pxsb = FlatScrollbar(self.pos_box, orient="horizontal", command=self.pos_tree.xview)
         self.pos_tree.configure(yscrollcommand=pysb.set, xscrollcommand=pxsb.set)
         pysb.grid(row=0, column=1, sticky="ns")
         pxsb.grid(row=1, column=0, sticky="ew")
+
+        # Dezente, flache Aktionsleiste am unteren Rand rechts
+        pos_footer = ttk.Frame(self.pos_box)
+        pos_footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+
+        self.btn_pos_remove = ttk.Button(
+            pos_footer,
+            text="- Produkt",
+            style="SubtleFlat.TButton",
+            command=self._quick_remove_product,
+        )
+        self.btn_pos_remove.pack(side=tk.RIGHT, padx=(4, 0))
+        self._register_write(self.btn_pos_remove)
+
+        self.btn_pos_add = ttk.Button(
+            pos_footer,
+            text="+ Produkt",
+            style="SubtleFlat.TButton",
+            command=self._quick_add_product,
+        )
+        self.btn_pos_add.pack(side=tk.RIGHT)
+        self._register_write(self.btn_pos_add)
+
+    def _selected_customer_record(self) -> Optional[dict[str, object]]:
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        try:
+            kid = int(sel[0])
+        except ValueError:
+            return None
+        return next((r for r in self._rows if int(r["id"]) == kid), None)
+
+    def _selected_position_record(self) -> Optional[dict[str, object]]:
+        rec = self._selected_customer_record()
+        if not rec:
+            return None
+        psel = self.pos_tree.selection()
+        if not psel:
+            return None
+        try:
+            pos_id = int(psel[0])
+        except ValueError:
+            return None
+        for pos in self._positions_by_kunde.get(int(rec["id"]), []):
+            if int(pos["id"]) == pos_id:
+                return pos
+        return None
+
+    def _guard_write_ready(self) -> Optional[Path]:
+        if self.get_read_only():
+            messagebox.showinfo(
+                "Nur lesend",
+                "Bitte data.db zuerst entsperren (Aktionen → DaBa entsperren…).",
+                parent=self.winfo_toplevel(),
+            )
+            return None
+        db_path = self.get_db_path()
+        if not db_path or not Path(db_path).exists():
+            messagebox.showinfo("Hinweis", "Keine data.db verbunden.", parent=self.winfo_toplevel())
+            return None
+        return Path(db_path)
+
+    def _on_pos_double_click(self, event: tk.Event) -> None:
+        if self.pos_tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return
+        iid = self.pos_tree.identify_row(event.y)
+        if not iid:
+            return
+        self.pos_tree.selection_set(iid)
+        self._edit_customer_condition_dialog()
+
+    def _on_pos_context_menu(self, event: tk.Event) -> None:
+        iid = self.pos_tree.identify_row(event.y)
+        if iid:
+            self.pos_tree.selection_set(iid)
+        ro = bool(self.get_read_only())
+        st_write = tk.DISABLED if ro else tk.NORMAL
+        has_pos = bool(iid) and (self._selected_position_record() is not None)
+        st_pos = tk.NORMAL if (has_pos and not ro) else tk.DISABLED
+
+        menu = tk.Menu(self.pos_tree, tearoff=False)
+        menu.add_command(
+            label="Kundenkondition ändern…",
+            command=self._edit_customer_condition_dialog,
+            state=st_pos,
+        )
+        menu.add_command(
+            label="Produkt ändern…",
+            command=self._edit_position_product_dialog,
+            state=st_pos,
+        )
+        menu.add_separator()
+        menu.add_command(
+            label="+ Produkt aus Katalog hinzufügen…",
+            command=self._quick_add_product,
+            state=st_write,
+        )
+        menu.add_command(
+            label="- Produkt entfernen",
+            command=self._quick_remove_product,
+            state=st_pos,
+        )
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _quick_add_product(self) -> None:
+        db_path = self._guard_write_ready()
+        if db_path is None:
+            return
+        rec = self._selected_customer_record()
+        if not rec:
+            messagebox.showinfo("Hinweis", "Bitte zuerst links einen Kunden auswählen.", parent=self.winfo_toplevel())
+            return
+
+        kid = int(rec["id"])
+        firma = str(rec["firma"] or f"Kunde #{kid}")
+        brutto_std = bool(rec.get("brutto_aktiv", False))
+
+        cat_items = load_catalog_items(db_path, only_active=True)
+        if not cat_items:
+            messagebox.showinfo(
+                "Katalog leer",
+                "Im Katalog sind aktuell keine aktiven Produkte/Dienstleistungen vorhanden.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        cat_by_label = {
+            f"{c.code} – {c.bezeichnung} ({'DL' if c.art == 'dienstleistung' else 'Prod.'} · {c.basis_preis:.2f} €)": c
+            for c in cat_items
+        }
+        all_labels = list(cat_by_label.keys())
+
+        dlg = tk.Toplevel(self.winfo_toplevel())
+        dlg.title(f"+ Produkt hinzufügen – {firma}")
+        dlg.transient(self.winfo_toplevel())
+        dlg.resizable(False, False)
+        dlg.configure(bg=PALETTE["bg_app"])
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(frm, text="Katalog filtern:").grid(row=0, column=0, sticky="w", pady=(0, 4), padx=(0, 8))
+        v_filter = tk.StringVar()
+        ent_filter = ttk.Entry(frm, textvariable=v_filter, width=42)
+        ent_filter.grid(row=0, column=1, sticky="ew", pady=(0, 4))
+
+        ttk.Label(frm, text="Produkt / DL:").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+        v_cat = tk.StringVar(value=all_labels[0])
+        cmb_cat = ttk.Combobox(frm, textvariable=v_cat, values=all_labels, state="readonly", width=44)
+        cmb_cat.grid(row=1, column=1, sticky="ew", pady=4)
+
+        v_info = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=v_info, style="Muted.TLabel").grid(
+            row=2, column=1, sticky="w", pady=(0, 6)
+        )
+
+        ttk.Label(frm, text="Kunde Δ% (optional):").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
+        v_delta = tk.StringVar(value="0.00")
+        ttk.Entry(frm, textvariable=v_delta, width=12, justify="right").grid(row=3, column=1, sticky="w", pady=4)
+
+        ttk.Label(frm, text="MwSt. aktiv:").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
+        v_brutto = tk.StringVar(value=VAT_INHERIT_OPTIONS[0])
+        ttk.Combobox(frm, textvariable=v_brutto, values=VAT_INHERIT_OPTIONS, state="readonly", width=18).grid(
+            row=4, column=1, sticky="w", pady=4
+        )
+
+        def update_info(*_a) -> None:
+            cat = cat_by_label.get(v_cat.get())
+            if not cat:
+                v_info.set("")
+                return
+            art_txt = "Dienstleistung" if cat.art == "dienstleistung" else "Produkt"
+            std_txt = "Brutto" if brutto_std else "Netto"
+            v_info.set(
+                f"{art_txt} · Gruppe: {cat.gruppe_code or '–'} · Basis: {cat.basis_preis:.2f} € · "
+                f"MwSt.: {cat.mwst_pct:.2f}% (Kunde-Std.: {std_txt})"
+            )
+
+        def on_filter(*_a) -> None:
+            needle = v_filter.get().strip().lower()
+            filtered = [lbl for lbl in all_labels if needle in lbl.lower()] if needle else all_labels
+            cmb_cat["values"] = filtered
+            if filtered and v_cat.get() not in filtered:
+                v_cat.set(filtered[0])
+            elif not filtered:
+                v_cat.set("")
+            update_info()
+
+        v_filter.trace_add("write", on_filter)
+        v_cat.trace_add("write", update_info)
+        update_info()
+
+        def do_add() -> None:
+            cat = cat_by_label.get(v_cat.get())
+            if not cat:
+                messagebox.showwarning("Auswahl fehlt", "Bitte ein Produkt aus dem Katalog wählen.", parent=dlg)
+                return
+            delta_4 = to_decimal(v_delta.get(), "0").quantize(RATE_PCT_QUANT, rounding=ROUND_HALF_UP)
+            brutto_flag = _option_to_brutto_flag(v_brutto.get())
+            brutto_int = None if brutto_flag is None else (1 if brutto_flag else 0)
+            basis_4 = to_decimal(cat.basis_preis, "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+            mwst_2 = to_decimal(cat.mwst_pct, "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+            grp_code = (cat.gruppe_code or "").strip().upper() or None
+
+            conn = self._connect(read_only=False)
+            try:
+                with conn:
+                    row_sort = conn.execute(
+                        "SELECT COALESCE(MAX(sort_order), 0) AS mx FROM kunden_preise WHERE kunde_id=?",
+                        (kid,),
+                    ).fetchone()
+                    next_sort = int(row_sort["mx"] or 0) + 10
+                    conn.execute(
+                        """
+                        INSERT INTO kunden_preise(
+                            kunde_id, position_label, base_price, override_mode, override_raw,
+                            gruppe_code, katalog_id, katalog_preis_snapshot,
+                            kunden_delta_pct, mwst_pct, brutto_aktiv, sort_order
+                        )
+                        VALUES(?, ?, ?, 'inherit', '', ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            kid,
+                            cat.bezeichnung,
+                            float(basis_4),
+                            grp_code,
+                            cat.id,
+                            float(basis_4),
+                            float(delta_4),
+                            float(mwst_2),
+                            brutto_int,
+                            next_sort,
+                        ),
+                    )
+            except Exception as exc:
+                messagebox.showerror("Schreibfehler", f"Produkt konnte nicht hinzugefügt werden:\n{exc}", parent=dlg)
+                return
+            finally:
+                conn.close()
+
+            dlg.destroy()
+            self._after_recalc()
+
+        bbar = ttk.Frame(frm)
+        bbar.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(bbar, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(bbar, text="Hinzufügen", style="Primary.TButton", command=do_add).pack(side=tk.RIGHT)
+
+        ent_filter.focus_set()
+        dlg.bind("<Return>", lambda _e: do_add())
+        dlg.grab_set()
+
+    def _quick_remove_product(self) -> None:
+        db_path = self._guard_write_ready()
+        if db_path is None:
+            return
+        rec = self._selected_customer_record()
+        pos = self._selected_position_record()
+        if not rec or not pos:
+            messagebox.showinfo(
+                "Hinweis",
+                "Bitte zuerst rechts eine Position auswählen, die entfernt werden soll.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        kid = int(rec["id"])
+        pos_id = int(pos["id"])
+        label = str(pos["label"])
+        firma = str(rec["firma"] or f"Kunde #{kid}")
+
+        if not messagebox.askyesno(
+            "Produkt entfernen",
+            f"Soll „{label}“ wirklich bei „{firma}“ entfernt werden?\n\n(Der Katalog selbst bleibt unverändert.)",
+            parent=self.winfo_toplevel(),
+        ):
+            return
+
+        conn = self._connect(read_only=False)
+        try:
+            with conn:
+                conn.execute("DELETE FROM kunden_preise WHERE id=? AND kunde_id=?", (pos_id, kid))
+        except Exception as exc:
+            messagebox.showerror("Schreibfehler", f"Position konnte nicht entfernt werden:\n{exc}", parent=self.winfo_toplevel())
+            return
+        finally:
+            conn.close()
+
+        self._after_recalc()
+
+    def _edit_customer_condition_dialog(self) -> None:
+        db_path = self._guard_write_ready()
+        if db_path is None:
+            return
+        rec = self._selected_customer_record()
+        pos = self._selected_position_record()
+        if not rec or not pos:
+            messagebox.showinfo(
+                "Hinweis",
+                "Bitte zuerst rechts eine Position auswählen.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        kid = int(rec["id"])
+        pos_id = int(pos["id"])
+        firma = str(rec["firma"] or f"Kunde #{kid}")
+        brutto_std = bool(rec.get("brutto_aktiv", False))
+
+        vat_rates = load_vat_rates(db_path, only_active=True)
+        vat_labels = [f"{v.rate_pct:.2f}%" for v in vat_rates] or ["19.00%", "7.00%", "0.00%"]
+
+        dlg = tk.Toplevel(self.winfo_toplevel())
+        dlg.title(f"Kundenkondition ändern – {firma}")
+        dlg.transient(self.winfo_toplevel())
+        dlg.resizable(False, False)
+        dlg.configure(bg=PALETTE["bg_app"])
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(frm, text="Position:", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6), padx=(0, 8))
+        ttk.Label(frm, text=str(pos["label"]), font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=1, sticky="w", pady=(0, 6)
+        )
+
+        v_basis = tk.StringVar(value=f"{float(pos['basis']):.4f}")
+        v_delta = tk.StringVar(value=f"{float(pos['delta_pct']):.4f}")
+        v_brutto = tk.StringVar(value=_brutto_flag_to_option(pos["brutto_aktiv"]))
+        cur_mwst = f"{float(pos['mwst_pct']):.2f}%"
+        if cur_mwst not in vat_labels:
+            vat_labels.append(cur_mwst)
+        v_mwst = tk.StringVar(value=cur_mwst)
+
+        ttk.Label(frm, text="Basispreis (€):").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+        ent_basis = ttk.Entry(frm, textvariable=v_basis, width=14, justify="right")
+        ent_basis.grid(row=1, column=1, sticky="w", pady=4)
+
+        ttk.Label(frm, text="Kunde Δ% (Zu-/Abschlag):").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
+        ent_delta = ttk.Entry(frm, textvariable=v_delta, width=14, justify="right")
+        ent_delta.grid(row=2, column=1, sticky="w", pady=4)
+
+        ttk.Label(frm, text="MwSt. aktiv:").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Combobox(frm, textvariable=v_brutto, values=VAT_INHERIT_OPTIONS, state="readonly", width=18).grid(
+            row=3, column=1, sticky="w", pady=4
+        )
+
+        ttk.Label(frm, text="MwSt.-Satz:").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
+        cmb_mwst = ttk.Combobox(frm, textvariable=v_mwst, values=vat_labels, width=12)
+        cmb_mwst.grid(row=4, column=1, sticky="w", pady=4)
+
+        ttk.Label(
+            frm,
+            text=f"Kunden-Standard: {'Brutto' if brutto_std else 'Netto'}",
+            style="Muted.TLabel",
+        ).grid(row=5, column=1, sticky="w", pady=(2, 6))
+
+        def sync_vat_state(*_a) -> None:
+            flag = _option_to_brutto_flag(v_brutto.get())
+            eff = brutto_std if flag is None else flag
+            cmb_mwst.configure(state="readonly" if eff else "disabled")
+
+        v_brutto.trace_add("write", sync_vat_state)
+        sync_vat_state()
+
+        def do_save() -> None:
+            basis_4 = to_decimal(v_basis.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+            delta_4 = to_decimal(v_delta.get(), "0").quantize(RATE_PCT_QUANT, rounding=ROUND_HALF_UP)
+            mwst_2 = to_decimal(v_mwst.get().replace("%", ""), "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+            brutto_flag = _option_to_brutto_flag(v_brutto.get())
+            brutto_int = None if brutto_flag is None else (1 if brutto_flag else 0)
+            snap_val = float(basis_4) if pos.get("katalog_id") is not None else None
+
+            conn = self._connect(read_only=False)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE kunden_preise
+                        SET base_price=?, katalog_preis_snapshot=?, kunden_delta_pct=?, mwst_pct=?, brutto_aktiv=?
+                        WHERE id=? AND kunde_id=?
+                        """,
+                        (float(basis_4), snap_val, float(delta_4), float(mwst_2), brutto_int, pos_id, kid),
+                    )
+            except Exception as exc:
+                messagebox.showerror("Schreibfehler", f"Konditionen konnten nicht gespeichert werden:\n{exc}", parent=dlg)
+                return
+            finally:
+                conn.close()
+
+            dlg.destroy()
+            self._after_recalc()
+
+        bbar = ttk.Frame(frm)
+        bbar.grid(row=6, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(bbar, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(bbar, text="Speichern", style="Primary.TButton", command=do_save).pack(side=tk.RIGHT)
+
+        ent_delta.focus_set()
+        ent_delta.selection_range(0, tk.END)
+        dlg.bind("<Return>", lambda _e: do_save())
+        dlg.grab_set()
+
+    def _edit_position_product_dialog(self) -> None:
+        db_path = self._guard_write_ready()
+        if db_path is None:
+            return
+        rec = self._selected_customer_record()
+        pos = self._selected_position_record()
+        if not rec or not pos:
+            messagebox.showinfo(
+                "Hinweis",
+                "Bitte zuerst rechts eine Position auswählen.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        kid = int(rec["id"])
+        pos_id = int(pos["id"])
+        firma = str(rec["firma"] or f"Kunde #{kid}")
+
+        cat_items = load_catalog_items(db_path, only_active=True)
+        cat_by_label = {
+            f"{c.code} – {c.bezeichnung} ({'DL' if c.art == 'dienstleistung' else 'Prod.'} · {c.basis_preis:.2f} €)": c
+            for c in cat_items
+        }
+        cat_labels = ["(Aktuelles Produkt behalten)"] + list(cat_by_label.keys())
+        group_codes = [""] + [g.code for g in load_price_groups(db_path, only_active=False)]
+
+        dlg = tk.Toplevel(self.winfo_toplevel())
+        dlg.title(f"Produkt ändern – {firma}")
+        dlg.transient(self.winfo_toplevel())
+        dlg.resizable(False, False)
+        dlg.configure(bg=PALETTE["bg_app"])
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(frm, text="Aus Katalog ersetzen:").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 8))
+        v_cat = tk.StringVar(value=cat_labels[0])
+        ttk.Combobox(frm, textvariable=v_cat, values=cat_labels, state="readonly", width=44).grid(
+            row=0, column=1, sticky="ew", pady=4
+        )
+
+        v_label = tk.StringVar(value=str(pos["label"]))
+        v_grp = tk.StringVar(value=str(pos["gruppe"] or ""))
+        v_basis = tk.StringVar(value=f"{float(pos['basis']):.4f}")
+        v_keep_cond = tk.BooleanVar(value=True)
+        selected_cat_id: dict[str, Optional[int]] = {"id": pos.get("katalog_id")}
+        selected_mwst: dict[str, float] = {"val": float(pos["mwst_pct"])}
+
+        ttk.Label(frm, text="Bezeichnung:").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Entry(frm, textvariable=v_label, width=38).grid(row=1, column=1, sticky="ew", pady=4)
+
+        ttk.Label(frm, text="Gruppe:").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Combobox(frm, textvariable=v_grp, values=group_codes, width=14).grid(row=2, column=1, sticky="w", pady=4)
+
+        ttk.Label(frm, text="Basispreis (€):").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Entry(frm, textvariable=v_basis, width=14, justify="right").grid(row=3, column=1, sticky="w", pady=4)
+
+        ttk.Checkbutton(
+            frm,
+            text="Kundenkondition (Δ% & MwSt.-Override) beibehalten",
+            variable=v_keep_cond,
+        ).grid(row=4, column=1, sticky="w", pady=(4, 6))
+
+        def on_cat_change(*_a) -> None:
+            cat = cat_by_label.get(v_cat.get())
+            if not cat:
+                return
+            selected_cat_id["id"] = cat.id
+            selected_mwst["val"] = float(cat.mwst_pct)
+            v_label.set(cat.bezeichnung)
+            v_grp.set(cat.gruppe_code or "")
+            v_basis.set(f"{cat.basis_preis:.4f}")
+
+        v_cat.trace_add("write", on_cat_change)
+
+        def do_save() -> None:
+            new_lbl = v_label.get().strip() or str(pos["label"])
+            new_grp = v_grp.get().strip().upper() or None
+            basis_4 = to_decimal(v_basis.get(), "0").quantize(CALC_EUR_QUANT, rounding=ROUND_HALF_UP)
+            kat_id = selected_cat_id["id"]
+            snap_val = float(basis_4) if kat_id is not None else None
+            mwst_2 = to_decimal(selected_mwst["val"], "0").quantize(PCT_QUANT, rounding=ROUND_HALF_UP)
+
+            conn = self._connect(read_only=False)
+            try:
+                with conn:
+                    if v_keep_cond.get():
+                        conn.execute(
+                            """
+                            UPDATE kunden_preise
+                            SET position_label=?, gruppe_code=?, katalog_id=?,
+                                katalog_preis_snapshot=?, base_price=?, mwst_pct=?
+                            WHERE id=? AND kunde_id=?
+                            """,
+                            (new_lbl, new_grp, kat_id, snap_val, float(basis_4), float(mwst_2), pos_id, kid),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE kunden_preise
+                            SET position_label=?, gruppe_code=?, katalog_id=?,
+                                katalog_preis_snapshot=?, base_price=?,
+                                kunden_delta_pct=0.0, mwst_pct=?, brutto_aktiv=NULL
+                            WHERE id=? AND kunde_id=?
+                            """,
+                            (new_lbl, new_grp, kat_id, snap_val, float(basis_4), float(mwst_2), pos_id, kid),
+                        )
+            except Exception as exc:
+                messagebox.showerror("Schreibfehler", f"Produkt konnte nicht geändert werden:\n{exc}", parent=dlg)
+                return
+            finally:
+                conn.close()
+
+            dlg.destroy()
+            self._after_recalc()
+
+        bbar = ttk.Frame(frm)
+        bbar.grid(row=5, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(bbar, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(bbar, text="Speichern", style="Primary.TButton", command=do_save).pack(side=tk.RIGHT)
+
+        dlg.bind("<Return>", lambda _e: do_save())
+        dlg.grab_set()
 
     def _toggle_detail_panel(self) -> None:
         if self._detail_visible:
@@ -572,11 +1133,11 @@ class PreiseAnpassungenTab(ttk.Frame):
         self._detail_vars["mail"].set(mail_txt)
         self._detail_vars["mwst_std"].set("Brutto" if brutto_std else "Netto")
 
-        # Produkte & Dienstleistungen aus geladenem Cache füllen
+        prev_pos_sel = self.pos_tree.selection()
         positions = self._positions_by_kunde.get(kid, [])
         self.pos_box.configure(text=f"Produkte & Dienstleistungen ({len(positions)})")
         self.pos_tree.delete(*self.pos_tree.get_children())
-        for idx, pos in enumerate(positions):
+        for pos in positions:
             art_disp = "DL" if pos["art"] == "dienstleistung" else "Produkt"
             basis_val = float(pos["basis"])
             delta_val = float(pos["delta_pct"])
@@ -587,7 +1148,7 @@ class PreiseAnpassungenTab(ttk.Frame):
             self.pos_tree.insert(
                 "",
                 tk.END,
-                iid=f"pos_{kid}_{idx}",
+                iid=str(pos["id"]),
                 values=(
                     str(pos["label"]),
                     art_disp,
@@ -597,6 +1158,8 @@ class PreiseAnpassungenTab(ttk.Frame):
                     mwst_txt,
                 ),
             )
+        if prev_pos_sel and self.pos_tree.exists(prev_pos_sel[0]):
+            self.pos_tree.selection_set(prev_pos_sel[0])
 
         db_path = self.get_db_path()
         if not db_path or not Path(db_path).exists():
@@ -664,6 +1227,7 @@ class PreiseAnpassungenTab(ttk.Frame):
         has_pg = "preis_gruppen" in tbls and "gruppe_code" in kp_cols
 
         grp_expr = "kp.gruppe_code" if "gruppe_code" in kp_cols else "NULL AS gruppe_code"
+        kat_id_expr = "kp.katalog_id" if "katalog_id" in kp_cols else "NULL AS katalog_id"
         snap_expr = (
             "COALESCE(kp.katalog_preis_snapshot, kp.base_price, 0)"
             if "katalog_preis_snapshot" in kp_cols
@@ -686,9 +1250,11 @@ class PreiseAnpassungenTab(ttk.Frame):
 
         rows = conn.execute(
             f"""
-            SELECT kp.kunde_id,
+            SELECT kp.id,
+                   kp.kunde_id,
                    COALESCE(kp.position_label, 'Position') AS position_label,
                    {grp_expr},
+                   {kat_id_expr},
                    {snap_expr} AS basis_preis,
                    {delta_expr} AS delta_pct,
                    {mwst_expr} AS mwst_pct,
@@ -709,6 +1275,8 @@ class PreiseAnpassungenTab(ttk.Frame):
             brutto_raw = r["brutto_aktiv"]
             grouped.setdefault(kid, []).append(
                 {
+                    "id": int(r["id"]),
+                    "katalog_id": int(r["katalog_id"]) if r["katalog_id"] is not None else None,
                     "label": str(r["position_label"] or "Position"),
                     "art": art,
                     "gruppe": grp_code,
