@@ -1,0 +1,139 @@
+name: Build DokuDings 2.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Versionskennzeichen (z. B. v2.2)"
+        required: false
+        default: "v2.2"
+        type: string
+      clean_build:
+        description: "Vorher build/, dist/ und PyInstaller-Cache komplett löschen"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: build-dokudings-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-onedir:
+    runs-on: windows-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: APP_VERSION in db_core.py synchronisieren
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.app_version }}".Trim()
+          if ($ver) {
+            $dbCore = Get-Content "db_core.py" -Raw
+            $dbCore = [regex]::Replace($dbCore, '(?m)^APP_VERSION\s*=\s*".*"', "APP_VERSION = `"$ver`"")
+            Set-Content "db_core.py" -Value $dbCore -NoNewline -Encoding UTF8
+          }
+
+      - name: Diagnose brief_engine.py
+        shell: pwsh
+        run: |
+          python -c "import brief_engine; print('FILE:', brief_engine.__file__); print('HAS_WRITE_LOG:', hasattr(brief_engine, 'write_log'))"
+
+      - name: Syntax- & Modul-Check
+        shell: pwsh
+        run: |
+          $modules = @(
+            "main_dokudings.py",
+            "brief_engine.py",
+            "image_utils.py",
+            "stammdaten_view.py",
+            "price_recalc_dialog.py",
+            "setup_wizard.py",
+            "preise_anpassungen_tab.py",
+            "price_calc_engine.py",
+            "ui_dialogs.py",
+            "ui_theme.py",
+            "db_core.py",
+            "main_dokudings_bootstrap_hook.py",
+            "runtime_boot_hook.py"
+          )
+          python -m py_compile @modules
+          python -c "import importlib; [importlib.import_module(m[:-3]) for m in ('brief_engine.py','image_utils.py','stammdaten_view.py','price_recalc_dialog.py','setup_wizard.py','preise_anpassungen_tab.py','price_calc_engine.py','ui_dialogs.py','ui_theme.py','db_core.py','main_dokudings_bootstrap_hook.py')]"
+
+      - name: Alte Build-Artefakte & Cache aufräumen
+        if: inputs.clean_build
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, dist, *.spec, __pycache__, .pytest_cache
+          $pyiCache = Join-Path $env:LOCALAPPDATA "pyinstaller"
+          if (Test-Path $pyiCache) {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $pyiCache
+          }
+
+      - name: DokuDings (--onedir) bauen
+        shell: pwsh
+        run: |
+          $addDataArgs = @()
+          foreach ($f in @("piepmatz_button.ico", "mailvorlage.oft", "placeholders.json")) {
+            if (Test-Path $f) {
+              $addDataArgs += @("--add-data", "$f;.")
+            }
+          }
+
+          $iconArgs = @()
+          if (Test-Path "piepmatz_button.ico") {
+            $iconArgs = @("--icon", "piepmatz_button.ico")
+          }
+
+          $modeFlag = "--windowed"
+
+          pyinstaller `
+            --clean `
+            --noconfirm `
+            --onedir `
+            $modeFlag `
+            --name "DokuDings" `
+            --paths "." `
+            --runtime-hook "runtime_boot_hook.py" `
+            --collect-all "PIL" `
+            --hidden-import "win32com.client" `
+            --hidden-import "win32print" `
+            --hidden-import "win32api" `
+            --hidden-import "pypdf" `
+            --hidden-import "csv_studio_dialog" `
+            --hidden-import "setup_wizard" `
+            --hidden-import "preise_anpassungen_tab" `
+            --hidden-import "price_calc_engine" `
+            --hidden-import "price_recalc_dialog" `
+            --hidden-import "stammdaten_view" `
+            --hidden-import "ui_dialogs" `
+            --hidden-import "ui_theme" `
+            --exclude-module "matplotlib" `
+            --exclude-module "scipy" `
+            --exclude-module "pandas" `
+            @iconArgs `
+            @addDataArgs `
+            main_dokudings.py
+
+          New-Item -ItemType Directory -Force -Path "dist/DokuDings/company_images" | Out-Null
+
+      - name: Ordner als Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: DokuDings-${{ inputs.app_version }}-win64-onedir
+          path: dist/DokuDings
+          if-no-files-found: error

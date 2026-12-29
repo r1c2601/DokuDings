@@ -93,6 +93,8 @@ class CsvStudioDialog(tk.Toplevel):
         self.v_delimiter = tk.StringVar(value=";")
         self.v_encoding = tk.StringVar(value="utf-8-sig")
         self.v_conflict = tk.StringVar(value="upsert")
+        self.v_export_header = tk.BooleanVar(value=True)
+        self.blank_export_headers: list[bool] = []
         self.v_show_legacy = tk.BooleanVar(value=False)
         self.v_schema_name = tk.StringVar(value="")
         self.v_status = tk.StringVar(value="Bereit.")
@@ -301,6 +303,16 @@ class CsvStudioDialog(tk.Toplevel):
         actions_menu.add_separator()
         actions_menu.add_command(label="Alle aktivieren (☑)", command=lambda: self._set_all_col_checks(True))
         actions_menu.add_command(label="Alle deaktivieren (☐)", command=lambda: self._set_all_col_checks(False))
+        actions_menu.add_separator()
+        actions_menu.add_command(label="+ Leerspalte…", command=self._open_add_blank_column_dialog)
+        if self.mode == "export":
+            actions_menu.add_checkbutton(
+                label="Kopfzeile exportieren",
+                variable=self.v_export_header,
+                command=lambda: self.v_status.set(
+                    "Export: Kopfzeile aktiv." if self.v_export_header.get() else "Export: ohne Kopfzeile."
+                ),
+            )
         actions_btn["menu"] = actions_menu
         actions_btn.pack(side=tk.LEFT, padx=(0, 10))
 
@@ -911,10 +923,28 @@ class CsvStudioDialog(tk.Toplevel):
         if not reader:
             messagebox.showwarning("Leer", "Die CSV-Datei enthaelt keine Daten.", parent=self)
             return
-        headers = [h.strip() or f"spalte_{i+1}" for i, h in enumerate(reader[0])]
-        data_rows = [[(c or "").strip() for c in r] for r in reader[1:] if any((c or "").strip() for c in r)]
+        raw_headers = list(reader[0])
+        while raw_headers and not (raw_headers[-1] or "").strip():
+            raw_headers.pop()
+        headers: list[str] = []
+        seen: dict[str, int] = {}
+        for i, h in enumerate(raw_headers, start=1):
+            clean = (h or "").strip() or f"spalte_{i}"
+            if clean in seen:
+                seen[clean] += 1
+                clean = f"{clean}_{seen[clean]}"
+            else:
+                seen[clean] = 1
+            headers.append(clean)
+        col_len = len(headers)
+        data_rows = [
+            [(r[i] if i < len(r) else "").strip() for i in range(col_len)]
+            for r in reader[1:]
+            if any((c or "").strip() for c in r)
+        ]
         self.columns = headers
         self.rows = data_rows
+        self.blank_export_headers = [False] * col_len
         self._rebuild_column_studio_and_tree()
         self.update_idletasks()
         write_log("INFO", f"CsvStudio import loaded {Path(path).name}: rows={len(self.rows)} cols={len(self.columns)}")
@@ -1147,6 +1177,100 @@ class CsvStudioDialog(tk.Toplevel):
             write_log("ERROR", f"CsvStudio _rebuild_tree Fehler: {exc}")
             messagebox.showerror("Vorschau-Fehler", f"Datenvorschau konnte nicht aufgebaut werden:\n{exc}", parent=self)
 
+    def _ensure_blank_export_flags(self) -> None:
+        if len(self.blank_export_headers) < len(self.columns):
+            self.blank_export_headers.extend([False] * (len(self.columns) - len(self.blank_export_headers)))
+        elif len(self.blank_export_headers) > len(self.columns):
+            self.blank_export_headers = self.blank_export_headers[: len(self.columns)]
+
+    def _open_add_blank_column_dialog(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Leerspalte hinzufügen")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        dlg.configure(bg=PALETTE["bg_app"])
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        default_name = f"leer_{len(self.columns) + 1}"
+        v_name = tk.StringVar(value=default_name)
+        v_default_val = tk.StringVar(value="")
+        v_pos = tk.StringVar(value="hinten")
+        v_blank_hdr = tk.BooleanVar(value=False)
+        v_enabled = tk.BooleanVar(value=(self.mode == "export"))
+
+        ttk.Label(frm, text="Spaltenname (intern/Schema):").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Entry(frm, textvariable=v_name, width=28).grid(row=0, column=1, sticky="ew", pady=3)
+
+        ttk.Label(frm, text="Standardwert (leer/Text):").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Entry(frm, textvariable=v_default_val, width=28).grid(row=1, column=1, sticky="ew", pady=3)
+
+        ttk.Label(frm, text="Position:").grid(row=2, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Combobox(frm, textvariable=v_pos, values=["vorn", "hinten"], state="readonly", width=12).grid(
+            row=2, column=1, sticky="w", pady=3
+        )
+
+        ttk.Checkbutton(
+            frm,
+            text="Name im Export-Header leer lassen (echte Leerspalte)",
+            variable=v_blank_hdr,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
+
+        ttk.Checkbutton(
+            frm,
+            text="Spalte direkt aktivieren (☑)",
+            variable=v_enabled,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 8))
+
+        def apply_blank_col() -> None:
+            raw_name = v_name.get().strip() or f"leer_{len(self.columns) + 1}"
+            existing = {c.lower() for c in self.columns}
+            name = raw_name
+            n = 2
+            while name.lower() in existing:
+                name = f"{raw_name}_{n}"
+                n += 1
+
+            fill_val = v_default_val.get()
+            at_front = v_pos.get() == "vorn"
+            self._ensure_blank_export_flags()
+            prev_names = [
+                (self.header_vars[i].get().strip() or self.columns[i]) for i in range(len(self.columns))
+            ]
+            prev_enabled = [
+                bool(self.header_enabled_vars[i].get()) for i in range(len(self.columns))
+            ]
+            prev_blank = list(self.blank_export_headers)
+
+            if at_front:
+                self.columns = [name] + prev_names
+                self.rows = [[fill_val] + list(r) for r in self.rows]
+                next_enabled = [bool(v_enabled.get())] + prev_enabled
+                self.blank_export_headers = [bool(v_blank_hdr.get())] + prev_blank
+            else:
+                self.columns = prev_names + [name]
+                self.rows = [list(r) + [fill_val] for r in self.rows]
+                next_enabled = prev_enabled + [bool(v_enabled.get())]
+                self.blank_export_headers = prev_blank + [bool(v_blank_hdr.get())]
+
+            self._rebuild_column_studio_and_tree()
+            for i, flag in enumerate(next_enabled):
+                if i < len(self.header_enabled_vars):
+                    self.header_enabled_vars[i].set(flag)
+            self._validate_headers()
+            self.v_status.set(f"Leerspalte „{name}“ hinzugefügt.")
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=5, column=0, columnspan=2, sticky="e")
+        ttk.Button(btns, text="Abbrechen", command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="Einfügen", style="Primary.TButton", command=apply_blank_col).pack(side=tk.RIGHT)
+        dlg.bind("<Return>", lambda _e: apply_blank_col())
+        dlg.wait_window()
+
     def _selected_column_indices(self) -> list[int]:
         return [i for i, var in enumerate(self.header_enabled_vars) if bool(var.get())]
 
@@ -1155,7 +1279,11 @@ class CsvStudioDialog(tk.Toplevel):
         if not idxs:
             messagebox.showwarning("Keine Spalten", "Bitte mindestens eine Spalte ankreuzen.", parent=self)
             return
-        target_cols = [self.header_vars[i].get().strip() or self.columns[i] for i in idxs]
+        self._ensure_blank_export_flags()
+        target_cols = [
+            "" if self.blank_export_headers[i] else (self.header_vars[i].get().strip() or self.columns[i])
+            for i in idxs
+        ]
         out_path = filedialog.asksaveasfilename(
             parent=self,
             title="CSV exportieren",
@@ -1170,7 +1298,8 @@ class CsvStudioDialog(tk.Toplevel):
         try:
             with Path(out_path).open("w", encoding=enc, newline="") as f:
                 writer = csv.writer(f, delimiter=delim)
-                writer.writerow(target_cols)
+                if self.v_export_header.get():
+                    writer.writerow(target_cols)
                 for row in self.rows:
                     writer.writerow([row[i] if i < len(row) else "" for i in idxs])
         except Exception as exc:
