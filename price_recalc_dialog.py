@@ -465,6 +465,8 @@ class PriceRecalcDialog(tk.Toplevel):
         self._booked_in_session: bool = False
         self._pos_checked_by_kunde: dict[int, dict[str, bool]] = {}
         self._pos_master_var = tk.BooleanVar(value=True)
+        self._booked_customer_ids: set[int] = set()
+        self._rate_sync_after_id: Optional[str] = None
         self.protocol("WM_DELETE_WINDOW", self._request_close_dialog)
 
         self._build_ui()
@@ -519,9 +521,9 @@ class PriceRecalcDialog(tk.Toplevel):
             parts.append(f"• {preview_cnt} Kunde(n) mit berechneter Preisänderung in der Vorschau (noch nicht gebucht)")
 
         msg = (
-            "Es liegen noch Einträge für Preisänderungen bzw. ein laufender Vorgang vor:\n\n"
+            "Dies verwirft alle geänderten Daten (Vorschau, Haken-Auswahl und Vormerkungen).\n\n"
             + "\n".join(parts)
-            + "\n\nBeim Schließen geht die aktuelle Dialog-Vorschau verloren. "
+            + "\n\nBereits übernommene Werte in der Datenbank bleiben erhalten. "
             "Mit „Abbrechen“ bleibt der Dialog geöffnet."
         )
         ttk.Label(frm, text=msg, justify=tk.LEFT, wraplength=430).pack(anchor=tk.W, pady=(0, 14))
@@ -555,6 +557,34 @@ class PriceRecalcDialog(tk.Toplevel):
         except tk.TclError:
             pass
         self.update_idletasks()
+
+    def _load_booked_customer_ids(self) -> set[int]:
+        booked: set[int] = set()
+        try:
+            jahr_val = int(self.v_year.get().strip())
+        except Exception:
+            jahr_val = None
+        conn = self._open_db(read_only=True)
+        try:
+            tbls = {
+                str(r["name"])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "preis_historie" not in tbls:
+                return booked
+            if jahr_val is not None:
+                rows = conn.execute(
+                    "SELECT DISTINCT kunde_id FROM preis_historie WHERE jahr = ?",
+                    (jahr_val,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT DISTINCT kunde_id FROM preis_historie").fetchall()
+            booked = {int(r["kunde_id"]) for r in rows if r["kunde_id"] is not None}
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return booked
 
     def _open_db(self, read_only: bool = False) -> sqlite3.Connection:
         return connect_sqlite(self.db_path, read_only=read_only)
@@ -853,20 +883,20 @@ class PriceRecalcDialog(tk.Toplevel):
             "weiter": "Weiterreichen",
         }
         widths = {
-            "chk": 36,
-            "id": 46,
-            "firma": 185,
-            "person": 125,
-            "ort": 105,
-            "klasse": 44,
-            "stufe": 122,
-            "pos": 76,
-            "alt": 72,
-            "neu": 72,
-            "diff": 72,
-            "mwst_std": 78,
-            "aktiv": 52,
-            "weiter": 88,
+            "chk": 34,
+            "id": 42,
+            "firma": 168,
+            "person": 118,
+            "ort": 98,
+            "klasse": 40,
+            "stufe": 114,
+            "pos": 72,
+            "alt": 68,
+            "neu": 68,
+            "diff": 68,
+            "mwst_std": 74,
+            "aktiv": 48,
+            "weiter": 96,
         }
         for c in cols:
             self.tree.heading(c, text=headers[c])
@@ -920,6 +950,8 @@ class PriceRecalcDialog(tk.Toplevel):
         pcols = ("chk", "nr", "label", "grp", "base", "delta", "sonder", "vat", "eff", "new", "diff", "status")
         self.pos_tree = ttk.Treeview(pos_box, columns=pcols, show="headings", height=5, selectmode="browse")
         self.pos_tree.tag_configure("changed_pos", background="#fef3c7", foreground="#78350f")
+        self.pos_tree.tag_configure("preview_changed", background="#fef2f2", foreground="#b91c1c")
+        self.pos_tree.tag_configure("booked_changed", background="#ecfdf5", foreground="#15803d")
         self.pos_tree.tag_configure("unchecked_pos", foreground="#64748b")
         for c, h, w in (
             ("chk", "☑", 42),
@@ -1041,7 +1073,7 @@ class PriceRecalcDialog(tk.Toplevel):
         target = False if all(vals) else True
         for idx, it in enumerate(items):
             store[self._pos_key(it, idx)] = target
-        self._render_positions_panel()
+        self._recalc_preview()
 
     def _on_pos_tree_click(self, event: tk.Event) -> None:
         if self.pos_tree.identify_region(event.x, event.y) != "cell":
@@ -1056,7 +1088,7 @@ class PriceRecalcDialog(tk.Toplevel):
         store = self._get_pos_checks(row.kunde_id, items)
         cur = bool(store.get(iid, True))
         store[iid] = not cur
-        self._render_positions_panel()
+        self._recalc_preview()
 
     def _item_basis_4(self, item: CustomerPriceItem) -> Decimal:
         basis = item.katalog_preis_snapshot if item.katalog_preis_snapshot is not None else item.base_price
@@ -1071,8 +1103,12 @@ class PriceRecalcDialog(tk.Toplevel):
     ) -> list[CustomerPriceItem]:
         rates = group_rates if group_rates is not None else self._current_group_rates_pct()
         disc = self.discounts_map.get(row.kunde_id, [])
+        items = self.prices_map.get(row.kunde_id, [])
+        store = self._get_pos_checks(row.kunde_id, items)
         changed: list[CustomerPriceItem] = []
-        for it in self.prices_map.get(row.kunde_id, []):
+        for idx, it in enumerate(items):
+            if not bool(store.get(self._pos_key(it, idx), True)):
+                continue
             res = compute_position_pricing_decimal(
                 it,
                 tier,
@@ -1384,17 +1420,22 @@ class PriceRecalcDialog(tk.Toplevel):
             tiers = self._tiers_map()
             self.prices_map = self._load_all_customer_prices_map()
             self.discounts_map = self._load_all_customer_discounts_map()
+            self._booked_customer_ids = self._load_booked_customer_ids()
 
             for r in self.rows_data:
                 tier = tiers.get(r.tier_code) or _make_quality_tier(code=r.tier_code, label=r.tier_code)
                 items = self.prices_map.get(r.kunde_id, [])
                 disc = self.discounts_map.get(r.kunde_id, [])
-                r.pos_count = len(items)
+                store = self._get_pos_checks(r.kunde_id, items) if items else {}
+                active_items = [
+                    it for idx, it in enumerate(items) if bool(store.get(self._pos_key(it, idx), True))
+                ]
+                r.pos_count = len(active_items)
                 changed_cnt = 0
                 pos_old_sum = Decimal("0.00")
                 pos_out_sum = Decimal("0.00")
 
-                for it in items:
+                for it in active_items:
                     res = compute_position_pricing_decimal(
                         it,
                         tier,
@@ -1545,8 +1586,12 @@ class PriceRecalcDialog(tk.Toplevel):
             is_changed = diff != Decimal("0.00")
             if is_changed and is_checked:
                 changed_total += 1
+            is_booked = row.kunde_id in self._booked_customer_ids
             vat_txt = f"{res.vat_pct:.2f}% (Brutto)" if res.vat_applied else "Netto"
-            status_txt = "Geändert" if is_changed else "Unverändert"
+            if is_changed:
+                status_txt = "Geändert" if is_booked else "Geändert (Vorschau)"
+            else:
+                status_txt = "Unverändert"
             if not is_checked:
                 status_txt = f"Aus ({status_txt})"
             if res.skonto_pct > Decimal("0"):
@@ -1554,7 +1599,7 @@ class PriceRecalcDialog(tk.Toplevel):
                 skonto_info = f" · Skonto (getrennt): -{res.skonto_pct}% (Zahlungsbedingung)"
             tags = []
             if is_changed and is_checked:
-                tags.append("changed_pos")
+                tags.append("booked_changed" if is_booked else "preview_changed")
             if not is_checked:
                 tags.append("unchecked_pos")
             self.pos_tree.insert(
@@ -2750,9 +2795,13 @@ class PriceRecalcDialog(tk.Toplevel):
             disc = self.discounts_map.get(r.kunde_id, [])
             items = self.prices_map.get(r.kunde_id, [])
 
-            if items:
+            store = self._get_pos_checks(r.kunde_id, items) if items else {}
+            active_items = [
+                it for idx, it in enumerate(items) if bool(store.get(self._pos_key(it, idx), True))
+            ]
+            if active_items:
                 pct_values: list[Decimal] = []
-                for it in items:
+                for it in active_items:
                     res = compute_position_pricing_decimal(
                         it,
                         tier,
@@ -2830,9 +2879,11 @@ class PriceRecalcDialog(tk.Toplevel):
             conn.close()
 
         self._booked_in_session = True
+        for r in selected:
+            self._booked_customer_ids.add(r.kunde_id)
         self._bookmarked_customer_ids.clear()
         self.status_var.set(f"4/4 abgeschlossen · Backup: {backup_file.name}")
-        self._refresh_start_ampel()
+        self._recalc_preview()
         if self.on_completed:
             self.on_completed()
         messagebox.showinfo(
